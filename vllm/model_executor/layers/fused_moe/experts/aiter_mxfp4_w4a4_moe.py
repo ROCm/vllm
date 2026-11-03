@@ -159,6 +159,10 @@ def aiter_triton_kernel_w4a4_moe_forward(
     except ImportError:
         from aiter.ops.triton.moe_routing import routing as _routing_mod
 
+    from vllm.platforms.rocm import on_gfx1250
+
+    if on_gfx1250():
+        _routing_mod.is_tdm_avail = lambda: False
     aiter_routing = _routing_mod.routing
 
     gating_output = torch.nan_to_num(gating_output, nan=0.0, posinf=0.0, neginf=0.0)
