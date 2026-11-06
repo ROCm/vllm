@@ -447,6 +447,13 @@ def test_measured_sizing_counts_reclaimable_memory_on_integrated_gpu(monkeypatch
     monkeypatch.setattr(
         mem_utils.current_platform, "is_integrated_gpu", lambda *args: True
     )
+    # Use the default (NVIDIA) UMA correction; platforms such as ROCm
+    # override it based on the real device.
+    monkeypatch.setattr(
+        mem_utils.current_platform,
+        "get_integrated_gpu_memory_info",
+        Platform.get_integrated_gpu_memory_info,
+    )
     monkeypatch.setattr(
         mem_utils.psutil,
         "virtual_memory",
