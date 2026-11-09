@@ -21,7 +21,7 @@ namespace octave {
 
 // sum_i a.i8[i] * b.i8[i] + c, signed bytes on both sides.
 __device__ __forceinline__ int dot4_i8(int a, int b, int c) {
-#if defined(__GFX11__) || defined(__GFX12__)
+#if defined(__GFX11__) || defined(__GFX12__) || defined(__gfx1250_strict__)
   return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
 #elif defined(__gfx942__)
   return __builtin_amdgcn_sdot4(a, b, c, false);
