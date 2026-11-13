@@ -520,6 +520,17 @@ def test_window_covering_max_model_len_runs_kernels(vllm_runner, monkeypatch):
     assert fallback == 0
 
 
+def test_rdna_prefers_built_page_size():
+    """Runs without --block-size get the pages the kernels are built for."""
+    _skip_unless_rdna35_or_rdna4()
+    from vllm.config.cache import CacheConfig
+    from vllm.v1.attention.backends import rocm_rdna_attn as rdna
+
+    backend = rdna.RocmRdnaAttentionBackend
+    assert backend.get_preferred_block_size(CacheConfig.DEFAULT_BLOCK_SIZE) == 16
+    assert any(v.page_size == 16 for v in hip.variants())
+
+
 # ---------------------------------------------------------------- prefill
 
 
