@@ -539,6 +539,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                 g1_spec, beta_spec = g1, beta
                 mixed_qkv_ns = g1_ns = beta_ns = None
             elif num_spec_tokens is not None:
+                # Spec tokens lead the batch: split with views, no gathers
                 s = num_spec_tokens
                 mixed_qkv_spec, mixed_qkv_ns = mixed_qkv[:s], mixed_qkv[s:]
                 g1_spec, g1_ns = g1[:, :s], g1[:, s:]
@@ -595,7 +596,8 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                 and q_spec.shape[1] != m.num_spec_decodes * uniform_sequence_length
             ):
                 uniform_sequence_length = None
-            # Spec-only batches write directly into core_attn_out.
+            # Spec-only batches and batches with leading spec tokens write
+            # directly into core_attn_out.
             spec_out = (
                 core_attn_out[:, : q_spec.shape[1]]
                 if (m.num_prefills == 0 and m.num_decodes == 0)
@@ -679,6 +681,12 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                 # peel cannot apply and the chunk kernel takes them.
                 core_attn_out_decode = None
                 split_non_spec = spec_sequence_masks is None and m.num_decodes > 0
+                # The non-spec tokens are core_attn_out[:, non_spec_start:
+                # num_actual_tokens] in order when there is no spec split
+                # (non_spec_start = 0) or the spec tokens lead the batch
+                # (non_spec_start = num_spec_tokens), so both kernels can write
+                # their slice straight into it. Otherwise the tokens are
+                # interleaved and have to be scattered by index afterwards.
                 direct = spec_sequence_masks is None or num_spec_tokens is not None
                 non_spec_start = num_spec_tokens or 0
                 if split_non_spec:
@@ -817,6 +825,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
 
         # ---------- merge spec and non-spec outputs ----------
         if core_attn_out_spec is not None and core_attn_out_non_spec is not None:
+            # With leading spec tokens both paths already wrote core_attn_out
             if num_spec_tokens is None:
                 merged = core_attn_out[:, :num_actual_tokens]
                 merged.index_copy_(1, spec_token_indx, core_attn_out_spec)
