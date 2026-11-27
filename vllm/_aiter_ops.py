@@ -919,6 +919,41 @@ def _rocm_aiter_w8a8_gemm_fake(
     return Y
 
 
+def _rocm_aiter_gluon_ptpc_w8a8_gemm_impl(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    As: torch.Tensor,
+    Bs: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    output_dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    from aiter.ops.triton.gemm.basic.gemm_a8w8 import gemm_a8w8
+
+    # gfx1250 Gluon PTPC GEMM: A [M, K] fp8, B [N, K] fp8 with its K tail
+    # pre-negated (gemm_a8w8_negate_w_k_tail), As [M, 1] and Bs [N] fp32 scales.
+    return gemm_a8w8(
+        A,
+        B,
+        As,
+        Bs.view(1, -1),
+        bias,
+        output_dtype,
+        backend="gluon",
+        w_k_tail_negated=True,
+    )
+
+
+def _rocm_aiter_gluon_ptpc_w8a8_gemm_fake(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    As: torch.Tensor,
+    Bs: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    output_dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    return torch.empty(A.shape[0], B.shape[0], dtype=output_dtype, device=A.device)
+
+
 def _rocm_aiter_preshuffled_per_token_w8a8_gemm_impl(
     A: torch.Tensor,
     B: torch.Tensor,
@@ -3281,6 +3316,12 @@ class rocm_aiter_ops:
             )
 
             direct_register_custom_op(
+                op_name="rocm_aiter_gluon_ptpc_w8a8_gemm",
+                op_func=_rocm_aiter_gluon_ptpc_w8a8_gemm_impl,
+                fake_impl=_rocm_aiter_gluon_ptpc_w8a8_gemm_fake,
+            )
+
+            direct_register_custom_op(
                 op_name="_rocm_aiter_preshuffled_per_token_w8a8_gemm",
                 op_func=_rocm_aiter_preshuffled_per_token_w8a8_gemm_impl,
                 fake_impl=_rocm_aiter_preshuffled_per_token_w8a8_gemm_fake,
@@ -3606,6 +3647,32 @@ class rocm_aiter_ops:
         output_dtype: torch.dtype = torch.float16,
     ) -> torch.Tensor:
         return torch.ops.vllm.rocm_aiter_w8a8_gemm(A, B, As, Bs, bias, output_dtype)
+
+    @staticmethod
+    def gluon_ptpc_w8a8_gemm(
+        A: torch.Tensor,
+        B: torch.Tensor,
+        As: torch.Tensor,
+        Bs: torch.Tensor,
+        bias: torch.Tensor | None = None,
+        output_dtype: torch.dtype = torch.bfloat16,
+    ) -> torch.Tensor:
+        return torch.ops.vllm.rocm_aiter_gluon_ptpc_w8a8_gemm(
+            A, B, As, Bs, bias, output_dtype
+        )
+
+    @staticmethod
+    @functools.cache
+    def is_gluon_ptpc_gemm_available() -> bool:
+        """Whether aiter has the gfx1250 Gluon FP8 PTPC GEMM (gemm_a8w8 with
+        backend="gluon" and a pre-negated weight K tail)."""
+        try:
+            from aiter.ops.triton.gemm.basic.gemm_a8w8 import (  # noqa: F401
+                gemm_a8w8_negate_w_k_tail,
+            )
+        except ImportError:
+            return False
+        return True
 
     @staticmethod
     def preshuffled_per_token_w8a8_gemm(
