@@ -1113,12 +1113,21 @@ def mqa_logits_module():
     return None
 
 
+@functools.cache
+def _mqa_logits_takes_max_window(fp8_mqa_logits: Callable) -> bool:
+    try:
+        return "max_window" in inspect.signature(fp8_mqa_logits).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 def rocm_fp8_mqa_logits(
     q: torch.Tensor,
     kv: tuple[torch.Tensor, torch.Tensor],
     weights: torch.Tensor,
     cu_seqlen_ks: torch.Tensor,
     cu_seqlen_ke: torch.Tensor,
+    max_window: int | None = None,
 ) -> torch.Tensor:
     """Compute FP8 MQA logits for a single sequence without KV paging.
 
@@ -1133,6 +1142,9 @@ def rocm_fp8_mqa_logits(
             shape [M], dtype int32.
         cu_seqlen_ke: End indices (exclusive) for valid K per query position,
             shape [M], dtype int32.
+        max_window: Optional host upper bound on cu_seqlen_ke - cu_seqlen_ks.
+            An AITER fp8_mqa_logits that takes it uses it only to pick the
+            kernel and the KV split (short windows); the logits are unchanged.
 
     Returns:
         Logits tensor of shape [M, N], dtype `torch.float32`.
@@ -1162,8 +1174,18 @@ def rocm_fp8_mqa_logits(
 
     if aiter_mqa_logits_module is not None:
         fp8_mqa_logits = aiter_mqa_logits_module.fp8_mqa_logits
+        hint = {}
+        if max_window is not None and _mqa_logits_takes_max_window(fp8_mqa_logits):
+            hint["max_window"] = max_window
         return fp8_mqa_logits(
-            q, k_fp8, scale, weights, cu_seqlen_ks, cu_seqlen_ke, clean_logits=False
+            q,
+            k_fp8,
+            scale,
+            weights,
+            cu_seqlen_ks,
+            cu_seqlen_ke,
+            clean_logits=False,
+            **hint,
         )
     else:
         return fp8_mqa_logits_torch(q, kv, weights, cu_seqlen_ks, cu_seqlen_ke)
@@ -1737,6 +1759,7 @@ def rocm_aiter_sparse_attn_indexer(
                 prefill_weights[chunk.token_start : chunk.token_end],
                 chunk.cu_seqlen_ks,
                 chunk.cu_seqlen_ke,
+                max_window=chunk.max_seqlen_k,
             )
             if candidate_blocks is not None:
                 from vllm.model_executor.layers.sparse_attn_indexer import (
