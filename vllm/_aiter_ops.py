@@ -4046,6 +4046,7 @@ class rocm_aiter_ops:
         dot_precision: str | None = None,
         kv_format: str | None = None,
         keys_per_row: int | None = None,
+        req_topk: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor | None:
         """Sparse MLA read straight from the KV cache, for prefill and decode.
 
@@ -4062,7 +4063,11 @@ class rocm_aiter_ops:
         selected from q's dtype. kv_format names a cache format that cannot be
         inferred from the shape (fp8_k3_mla_640). keys_per_row is the
         fp8_k3_mla_640 split-K hint: the expected keys per row when the CSR
-        rows are shorter than the top-k (DCP).
+        rows are shorter than the top-k (DCP). req_topk = (request-local
+        top-k positions, req_id_per_token, block_table) makes fp8_k3_mla_640
+        map the positions to slots itself, fusing
+        triton_convert_req_index_to_global_index; kv_indices is then unused
+        and kv_buffer is the paged [num_blocks, block_size, 640] cache.
 
         With VLLM_ROCM_USE_AITER_FLYDSL_SPARSE_MLA, the calls the FlyDSL
         kernel supports (bf16 q, fp8_ds_mla, no scales/sink/extra) run there.
@@ -4081,6 +4086,7 @@ class rocm_aiter_ops:
             and inv_rope_cos_sin_cache is None
             and kv_format is None
             and keys_per_row is None
+            and req_topk is None
         )
         if flydsl_eligible:
             handled, lse = rocm_aiter_ops._flydsl_sparse_mla_fwd(
@@ -4130,8 +4136,20 @@ class rocm_aiter_ops:
             return_lse=return_lse,
             **({} if kv_format is None else {"kv_format": kv_format}),
             **({} if keys_per_row is None else {"keys_per_row": keys_per_row}),
+            **({} if req_topk is None else {"req_topk": req_topk}),
         )
         return lse
+
+    @staticmethod
+    @functools.cache
+    def sparse_mla_takes_req_topk() -> bool:
+        """Whether aiter's sparse_mla_fwd fuses the request-local top-k to
+        slot conversion (req_topk, fp8_k3_mla_640)."""
+        try:
+            from aiter.ops.triton.attention.sparse_mla import sparse_mla_fwd
+        except ImportError:
+            return False
+        return "req_topk" in inspect.signature(sparse_mla_fwd).parameters
 
     @staticmethod
     @functools.cache

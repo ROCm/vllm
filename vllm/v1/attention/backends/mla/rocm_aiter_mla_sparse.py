@@ -1083,6 +1083,15 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                     "kv_cache_dtype=fp8_k3_mla_640 requires gfx1250."
                 )
             rocm_aiter_ops.k3_mla_640()
+        # fp8_k3_mla_640 maps the request-local top-k through the block table
+        # inside the attention kernel when aiter can (req_topk), so
+        # triton_convert_req_index_to_global_index does not run. Bit-identical
+        # to the convert + attention pair. DCP keeps its own index filter.
+        self.fuse_req_topk = (
+            self.kv_cache_dtype == "fp8_k3_mla_640"
+            and self.dcp_world_size == 1
+            and rocm_aiter_ops.sparse_mla_takes_req_topk()
+        )
         # Dense-MHA prefill gathers cache rows into a bf16 workspace and would
         # misread packed mxfp4_mla rows.
         self.supports_dense_mha_prefill = (  # type: ignore[misc]
@@ -1491,6 +1500,37 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                     ops.concat_mla_q(ql_nope, q_pe, q)
 
         num_actual_toks = q.shape[0]
+
+        if self.fuse_req_topk:
+            assert self.topk_indices_buffer is not None
+            assert self.sinks is None, "fp8_k3_mla_640 does not take attention sinks"
+            output = torch.empty(
+                [q.shape[0], q.shape[1], self.kv_lora_rank],
+                dtype=attn_metadata.attn_out_dtype,
+                device=q.device,
+            )
+            topk_indices = fit_kpool_indices_to_aiter(
+                self.topk_indices_buffer[:num_actual_toks], attn_metadata.topk_tokens
+            )
+            rocm_aiter_ops.triton_sparse_mla_fwd(
+                q,
+                kv_c_and_k_pe_cache.view(torch.uint8),
+                output,
+                self.scale,
+                attn_metadata.paged_kv_indptr,
+                attn_metadata.paged_kv_indices,  # unused with req_topk
+                kv_lora_rank=self.kv_lora_rank,
+                qk_rope_head_dim=self.qk_rope_head_dim,
+                # As the ROCm convert: an invalid top-k entry reads slot 0.
+                has_invalid=False,
+                kv_format=self.kv_cache_dtype,
+                req_topk=(
+                    topk_indices,
+                    attn_metadata.req_id_per_token[:num_actual_toks],
+                    attn_metadata.block_table,
+                ),
+            )
+            return output, None
 
         kv_c_and_k_pe_cache, block_stride_rows = flat_kv_row_view(
             kv_c_and_k_pe_cache, attn_metadata.block_size
