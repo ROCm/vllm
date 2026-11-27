@@ -2800,13 +2800,23 @@ class rocm_aiter_ops:
         """
         from vllm.platforms.rocm import get_cdna_version, on_gfx1250
 
-        # Not yet validated for Kimi-K3 on gfx1250, which keeps the Triton
-        # decode there.
+        # On gfx1250 the KDA states sit in the packed DSA page at a slot pitch
+        # that is not a whole state row, which only an aiter whose
+        # fused_recurrent_kda declares supports_unaligned_state_stride reads.
         return (
             cls._AITER_ENABLED
             and get_cdna_version() >= 4
-            and not on_gfx1250()
             and cls._kda_gluon_decode_importable()
+            and (not on_gfx1250() or cls._kda_gluon_decode_takes_strided_state())
+        )
+
+    @staticmethod
+    @functools.cache
+    def _kda_gluon_decode_takes_strided_state() -> bool:
+        from aiter.ops.triton.attention.kda import fused_recurrent_kda
+
+        return bool(
+            getattr(fused_recurrent_kda, "supports_unaligned_state_stride", False)
         )
 
     @classmethod
