@@ -141,10 +141,15 @@ def _symmetric_int32_weights(E: int, N: int, K: int, group_size: int):
 @pytest.mark.parametrize(
     "make_weights", [_awq_weights, _symmetric_int32_weights], ids=["awq", "sym"]
 )
-def test_aiter_rdna_experts(m: int, group_size: int, make_weights):
+@pytest.mark.parametrize("pad", [0, 2])
+def test_aiter_rdna_experts(m: int, group_size: int, make_weights, pad: int):
     """Checkpoint weights repacked by _process_weights_aiter_rdna and run by
     AiterRdnaWNA16Experts match dequantize-then-matmul, on the path for up to
-    5 tokens and on the grouped path above."""
+    5 tokens and on the grouped path above.
+
+    ``pad`` rows follow the real ones like CUDA-graph padding with
+    VLLM_MOE_SKIP_PADDING: expert ids -1, weights 0 and NaN activations. They
+    must not change the real rows and come out as zeros."""
     set_random_seed(0)
     device = torch.device("cuda")
     dtype = torch.bfloat16
@@ -179,6 +184,9 @@ def test_aiter_rdna_experts(m: int, group_size: int, make_weights):
     x = torch.randn(m, K, device=device, dtype=dtype) / 10
     scores = torch.randn(m, E, device=device, dtype=dtype)
     topk_weights, topk_ids, _ = fused_topk(x, scores, topk, False)
+    x_in = torch.cat([x, x.new_full((pad, K), float("nan"))])
+    w_in = torch.cat([topk_weights, topk_weights.new_zeros(pad, topk)])
+    ids_in = torch.cat([topk_ids, topk_ids.new_full((pad, topk), -1)])
     init_workspace_manager(device)
     with set_current_vllm_config(VllmConfig()):
         ref = torch_experts(
@@ -190,17 +198,18 @@ def test_aiter_rdna_experts(m: int, group_size: int, make_weights):
             global_num_experts=E,
         )
         out = kernel.apply(
-            hidden_states=x,
+            hidden_states=x_in,
             w1=w13_p,
             w2=w2_p,
-            topk_weights=topk_weights,
-            topk_ids=topk_ids,
+            topk_weights=w_in,
+            topk_ids=ids_in,
             global_num_experts=E,
             expert_map=None,
             activation=MoEActivation.SILU,
             apply_router_weight_on_input=False,
         )
-    out, ref = out.float(), ref.float()
+    assert torch.equal(out[m:], torch.zeros_like(out[m:]))
+    out, ref = out[:m].float(), ref.float()
     # Both round the GEMM1 output to bf16, at different points: a few
     # elements near zero differ by up to ~5% of the output's std. A wrong
     # weight layout gives errors of the size of the outputs everywhere.
