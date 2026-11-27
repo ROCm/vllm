@@ -1501,7 +1501,9 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
 
         num_actual_toks = q.shape[0]
 
-        if self.fuse_req_topk:
+        # the fused kernel indexes blocks with shifts: power-of-two block sizes only
+        bs = attn_metadata.block_size
+        if self.fuse_req_topk and bs & (bs - 1) == 0:
             assert self.topk_indices_buffer is not None
             assert self.sinks is None, "fp8_k3_mla_640 does not take attention sinks"
             output = torch.empty(
