@@ -845,5 +845,5 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         elif num_unfused:
             # FlashKDA normed the prefill rows; norm the spec and peeled decodes.
             core_attn_out[:, :num_unfused] = self.o_norm(
-                core_attn_out[:, :num_unfused], g2[:num_unfused].unsqueeze(0)
+                core_attn_out[:, :num_unfused].clone(), g2[:num_unfused].unsqueeze(0)
             )
