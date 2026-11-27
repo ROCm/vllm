@@ -161,13 +161,15 @@ def _gluon_prefill_top_k_fn():
 
 
 def _gluon_prefill_top_k(topk_tokens: int, max_seqlen_k: int):
-    """aiter's gfx1250 Gluon prefill top-k (same contract as torch.ops._C.top_k_per_row_prefill)
-    or None. VLLM_ROCM_DSA_GLUON_TOPK:
+    """The gfx1250 Gluon prefill top-k of aiter (same contract as
+    torch.ops._C.top_k_per_row_prefill) or None. VLLM_ROCM_DSA_GLUON_TOPK:
 
-    * auto (default): only chunks whose rows all fit in topk_tokens (packed or short prompts),
-      where it is 1.4-1.9x faster than the C++ kernel on any logits;
-    * 1: every prefill chunk. Its speed does not depend on the logit values: 8-28x faster on
-      tied logits (e.g. many exact zeros), but 0.5-1.1x on fully distinct ones;
+    * auto (default): only chunks whose rows all fit in topk_tokens (packed or
+      short prompts), where it is 1.4-1.9x faster than the C++ kernel on any
+      logits;
+    * 1: every prefill chunk. Its speed does not depend on the logit values:
+      8-28x faster on tied logits (e.g. many exact zeros), but 0.5-1.1x on
+      fully distinct ones;
     * 0: off.
     """
     import os
@@ -183,7 +185,9 @@ def _gluon_prefill_top_k(topk_tokens: int, max_seqlen_k: int):
         return None
     fn = _gluon_prefill_top_k_fn()
     if fn is None and mode == "1":
-        logger.warning_once("VLLM_ROCM_DSA_GLUON_TOPK=1 but aiter has no Gluon prefill top-k")
+        logger.warning_once(
+            "VLLM_ROCM_DSA_GLUON_TOPK=1 but aiter has no Gluon prefill top-k"
+        )
     return fn
 
 
