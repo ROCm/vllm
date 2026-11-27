@@ -201,6 +201,7 @@ from vllm.model_executor.kernels.linear.scaled_mm import (
 )
 from vllm.model_executor.kernels.linear.scaled_mm.aiter import (
     AiterFp8BlockScaledMMKernel,
+    AiterGluonPtpcFp8ScaledMMLinearKernel,
     AiterHipbMMPerTokenFp8ScaledMMLinearKernel,
     AiterInt8ScaledMMLinearKernel,
     AiterPerTokenFp8ScaledMMLinearKernel,
@@ -394,6 +395,9 @@ _LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type[LinearKernel]]] = {
         AiterTritonMxfp8LinearKernel,
         AiterMxfp4LinearKernel,
     },
+    "aiter_gluon": {
+        AiterGluonPtpcFp8ScaledMMLinearKernel,
+    },
     "machete": {
         MacheteLinearKernel,
     },
@@ -507,6 +511,8 @@ _POSSIBLE_FP8_KERNELS: dict[PlatformEnum, list[type[FP8ScaledMMLinearKernel]]] =
         PerTensorTorchFP8ScaledMMLinearKernel,
         RowWiseTorchFP8ScaledMMLinearKernel,
         ChannelWiseTorchFP8ScaledMMLinearKernel,
+        # Last: chosen through --linear-backend aiter_gluon only.
+        AiterGluonPtpcFp8ScaledMMLinearKernel,
     ],
     PlatformEnum.CPU: [
         CPUFP8W8A8ScaledMMLinearKernel,
@@ -1523,6 +1529,7 @@ __all__ = [
     "AiterPreshuffledPerTokenFp8ScaledMMLinearKernel",
     "AiterPerTokenFp8ScaledMMLinearKernel",
     "AiterTritonPerTensorFp8ScaledMMLinearKernel",
+    "AiterGluonPtpcFp8ScaledMMLinearKernel",
     "NvFp4LinearKernel",
     "NvFp4LinearLayerConfig",
     "AiterInt8ScaledMMLinearKernel",

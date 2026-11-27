@@ -286,6 +286,7 @@ LinearBackend = Literal[
     "deep_gemm",
     "torch",
     "aiter",
+    "aiter_gluon",
     "machete",
     "fbgemm",
     "conch",
@@ -468,6 +469,8 @@ class KernelConfig:
     - "deep_gemm": Use DeepGEMM kernels
     - "torch": Use PyTorch native scaled_mm kernels
     - "aiter": Use AMD AITer kernels (ROCm only)
+    - "aiter_gluon": Use AMD AITer Gluon kernels (gfx1250 only): the FP8
+      per-token x per-channel (PTPC) GEMM
     - "machete": Use Machete kernels (mixed-precision)
     - "fbgemm": Use FBGEMM kernels
     - "conch": Use Conch mixed-precision kernels

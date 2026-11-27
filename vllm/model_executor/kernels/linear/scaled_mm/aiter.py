@@ -340,6 +340,77 @@ class AiterHipbMMPerTokenFp8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
         )
 
 
+class AiterGluonPtpcFp8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
+    """gfx1250: aiter's Gluon FP8 PTPC GEMM (gemm_a8w8, backend="gluon").
+
+    The FP8 WMMA of gfx1250 truncates its products toward -inf; the kernel
+    cancels the bias by running the second half of K negated. The weight's K
+    tail is negated once here at load time, so a call is a single kernel.
+
+    Selected only through the `aiter_gluon` linear backend
+    (`--linear-backend aiter_gluon`, or
+    `linear_backend_per_quant={"fp8_w8a8": "aiter_gluon"}`): it is last in the
+    ROCm FP8 kernel list, so automatic selection keeps the other kernels.
+    """
+
+    @classmethod
+    def is_supported(
+        cls, compute_capability: int | None = None
+    ) -> tuple[bool, str | None]:
+        if not current_platform.is_rocm():
+            return False, "requires ROCm."
+        from vllm.platforms.rocm import on_gfx1250
+
+        if not on_gfx1250():
+            return False, "requires gfx1250."
+        if not rocm_aiter_ops.is_gluon_ptpc_gemm_available():
+            return False, "requires aiter with the gfx1250 Gluon PTPC GEMM."
+        return True, None
+
+    def input_quant_key(self) -> QuantKey | None:
+        return kFp8DynamicTokenSym
+
+    @classmethod
+    def can_implement(cls, c: FP8ScaledMMLinearLayerConfig) -> tuple[bool, str | None]:
+        if not (
+            c.activation_quant_key.scale.group_shape.is_per_token()
+            and c.weight_quant_key.scale.group_shape.is_per_channel()
+        ):
+            return False, "requires per-token activation and per-channel weight scales."
+        if c.weight_shape is None:
+            return False, "weight_shape is required for Aiter kernels"
+        if c.out_dtype is not torch.bfloat16:
+            return False, "requires bfloat16 output dtype."
+        if current_platform.fp8_dtype() != torch.float8_e4m3fn:
+            return False, "requires OCP FP8 E4M3."
+        return True, None
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        from aiter.ops.triton.gemm.basic.gemm_a8w8 import gemm_a8w8_negate_w_k_tail
+
+        w_name, *_ = self.layer_param_names
+        w, *_ = self._get_layer_params(layer)  # [K, N] view of the [N, K] weight
+        w_neg = gemm_a8w8_negate_w_k_tail(w.t().contiguous())
+        # keep the [K, N] view: apply_weights reads N from w.shape[1]
+        replace_parameter(
+            layer, w_name, torch.nn.Parameter(w_neg.t(), requires_grad=False)
+        )
+
+    def apply_scaled_mm(
+        self,
+        *,
+        A: torch.Tensor,
+        B: torch.Tensor,
+        out_dtype: torch.dtype,
+        As: torch.Tensor,
+        Bs: torch.Tensor,
+        bias: torch.Tensor | None,
+        output_shape: list,
+    ) -> torch.Tensor:
+        out = rocm_aiter_ops.gluon_ptpc_w8a8_gemm(A, B.t(), As, Bs, bias, out_dtype)
+        return out.view(*output_shape)
+
+
 class AiterPerTokenFp8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
     """Per-token FP8 activations x per-channel FP8 weights on AITER: the CK
     `gemm_a8w8` for (N, K) with tuned CSV rows, else the Triton
