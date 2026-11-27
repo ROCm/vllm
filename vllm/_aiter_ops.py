@@ -5364,6 +5364,32 @@ class rocm_aiter_ops:
             return False
 
     @staticmethod
+    @functools.cache
+    def is_batched_gemm_bf16_available() -> bool:
+        """Whether aiter has batched_gemm_bf16 (Gluon on gfx1250)."""
+        try:
+            from aiter.ops.triton.gemm.batched.batched_gemm_bf16 import (  # noqa: F401
+                batched_gemm_bf16,
+            )
+        except ImportError:
+            return False
+        return True
+
+    @staticmethod
+    def batched_gemm_bf16(
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        out: torch.Tensor,
+    ) -> None:
+        """Computes torch.bmm(x, weight, out=out) on aiter's batched_gemm_bf16,
+        for weight [B, K, N]. `out` is written in place through its strides."""
+        from aiter.ops.triton.gemm.batched.batched_gemm_bf16 import (
+            batched_gemm_bf16,
+        )
+
+        batched_gemm_bf16(x, weight.transpose(1, 2), dtype=out.dtype, YQ=out)
+
+    @staticmethod
     def triton_fp8_bmm(
         X: torch.Tensor,
         WQ: torch.Tensor,
