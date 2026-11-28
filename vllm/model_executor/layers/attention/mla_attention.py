@@ -2203,7 +2203,7 @@ def backend_supports_prefill_query_quantization() -> bool:
     - Non-GB200 devices (FP8 prefill requires device capability 100)
 
     On ROCm gfx1250, FlashAttention runs FP8 prefill on aiter's
-    mha_fwd_mla_varlen when the KV cache is FP8.
+    mha_varlen_fwd when the KV cache is FP8.
     """
     from vllm.config import get_current_vllm_config
     from vllm.v1.attention.backends.mla.prefill import get_mla_prefill_backend

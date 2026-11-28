@@ -460,7 +460,7 @@ class FA4SplitKVCombineKernel(VllmJitKernel["FA4SplitKVCombineKernel.CompileKey"
 def _aiter_fp8_mla_varlen_importable() -> bool:
     try:
         from aiter.ops.triton.attention.mha_fp8 import (  # noqa: F401
-            mha_fwd_mla_varlen,
+            mha_varlen_fwd,
         )
     except ImportError:
         return False
@@ -488,7 +488,7 @@ def is_kimi_k3_on_gfx1250(vllm_config: "VllmConfig") -> bool:
 
 
 def aiter_fp8_mla_prefill_available(vllm_config: "VllmConfig") -> bool:
-    """Whether MLA prefill runs in FP8 on aiter's mha_fwd_mla_varlen: Kimi-K3 on
+    """Whether MLA prefill runs in FP8 on aiter's mha_varlen_fwd: Kimi-K3 on
     gfx1250 with an FP8 KV cache and an aiter that has the kernel."""
     return (
         is_kimi_k3_on_gfx1250(vllm_config)
@@ -727,25 +727,30 @@ class FlashAttnPrefillBackend(MLAPrefillBackend):
         lse_init: torch.Tensor | None = None,
         return_lse: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        from aiter.ops.triton.attention.mha_fp8 import mha_fwd_mla_varlen
+        from aiter.ops.triton.attention.mha_fp8 import mha_varlen_fwd
 
-        return mha_fwd_mla_varlen(
+        # no descales: the fp8 q, k, v are unscaled; a passed lse buffer is filled in place
+        res = mha_varlen_fwd(
             q,
             k,
             v,
-            k_pe,
             cu_seqlens_q,
             cu_seqlens_k,
             max_seqlen_q,
             max_seqlen_k,
-            sm_scale=self.scale,
+            None,
+            None,
+            None,
+            softmax_scale=self.scale,
             causal=causal,
-            out=out,
-            lse_out=lse_out,
             return_lse=return_lse,
+            out=out,
+            lse=lse_out,
+            k_pe=k_pe,
             o_init=o_init,
             lse_init=lse_init,
         )
+        return res if return_lse else (res, lse_out)
 
     def run_prefill_new_tokens(
         self,
