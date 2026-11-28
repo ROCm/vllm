@@ -8,6 +8,8 @@
 # Copyright (c) 2023-2026, Songlin Yang, Yu Zhang, Zhiyuan Li
 
 
+import functools
+
 import torch
 
 from vllm.model_executor.layers.quantization.utils.quant_utils import get_fp8_min_max
@@ -147,6 +149,31 @@ def _attn_res_kernel(
     )
 
 
+@functools.cache
+def _gluon_attn_res_importable() -> bool:
+    try:
+        from aiter.ops.triton.gluon.attn_res_gluon import attn_res  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def _use_gluon_attn_res(
+    prefix: torch.Tensor, blocks: torch.Tensor, num_blocks: int
+) -> bool:
+    """gfx1250 Gluon AttnRes (ROCm/aiter): bf16, hidden 7168, up to 8 blocks."""
+    from vllm.platforms.rocm import on_gfx1250
+
+    return (
+        on_gfx1250()
+        and prefix.dtype == torch.bfloat16
+        and prefix.shape[1] == 7168
+        and num_blocks <= 8
+        and blocks.stride(1) == prefix.shape[1]
+        and _gluon_attn_res_importable()
+    )
+
+
 def attn_res(
     prefix: torch.Tensor,
     delta: torch.Tensor | None,
@@ -170,6 +197,22 @@ def attn_res(
     assert output_norm_weight is None or output_norm_weight.stride(-1) == 1
     if quant_dtype is not None:
         assert quant_dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+    if _use_gluon_attn_res(prefix, blocks, num_blocks):
+        from aiter.ops.triton.gluon.attn_res_gluon import attn_res as gluon_attn_res
+
+        return gluon_attn_res(
+            prefix,
+            delta,
+            blocks,
+            norm_weight,
+            qk_weight,
+            output_norm_weight,
+            num_blocks,
+            block_write_idx,
+            eps,
+            output_norm_eps,
+            quant_dtype=quant_dtype,
+        )
     output = torch.empty_like(
         prefix, dtype=quant_dtype or prefix.dtype, memory_format=torch.contiguous_format
     )

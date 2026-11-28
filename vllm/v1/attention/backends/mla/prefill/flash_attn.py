@@ -729,7 +729,7 @@ class FlashAttnPrefillBackend(MLAPrefillBackend):
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         from aiter.ops.triton.attention.mha_fp8 import mha_varlen_fwd
 
-        # no descales: the fp8 q, k, v are unscaled; a passed lse buffer is filled in place
+        # no descales (fp8 q, k, v unscaled); a passed lse buffer is filled in place
         res = mha_varlen_fwd(
             q,
             k,
