@@ -358,8 +358,10 @@ class CudaGraphManager:
             prefill_sizes, self.lora_capture_cases
         ):
             # recoverSSM cannot capture a dummy query wider than its workspace.
+            # ROCm Kimi-K3 replay keeps its records in the state slots: no workspace cap
             if mixed_mode and (
                 not self.vllm_config.cache_config.use_kda_recoverssm
+                or current_platform.is_rocm()
                 or num_tokens <= max_decode_tokens
             ):
                 # for PIECEWISE graphs there is no limit on requests when replaying
