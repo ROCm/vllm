@@ -187,6 +187,8 @@ def attn_res(
     output_norm_eps: float,
     *,
     quant_dtype: torch.dtype | None = None,
+    schedule: dict | None = None,
+    call_idx: int | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     num_tokens, hidden_size = prefix.shape
     assert prefix.stride(-1) == 1
@@ -198,6 +200,24 @@ def attn_res(
     if quant_dtype is not None:
         assert quant_dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
     if _use_gluon_attn_res(prefix, blocks, num_blocks):
+        if schedule is not None:  # mix-ahead: later calls read one mixture row
+            from aiter.ops.triton.fusions.attn_res import attn_res_inplace
+
+            return attn_res_inplace(
+                prefix,
+                delta,
+                blocks,
+                norm_weight,
+                qk_weight,
+                output_norm_weight,
+                num_blocks,
+                block_write_idx,
+                eps,
+                output_norm_eps,
+                quant_dtype=quant_dtype,
+                schedule=schedule,
+                call_idx=call_idx,
+            )
         from aiter.ops.triton.gluon.attn_res_gluon import attn_res as gluon_attn_res
 
         return gluon_attn_res(

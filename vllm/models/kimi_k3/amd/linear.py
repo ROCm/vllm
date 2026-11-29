@@ -260,6 +260,8 @@ def _apply_attn_res(
     output_norm: RMSNorm | None = None,
     block_write_idx: int = -1,
     quant_key: QuantKey | None = None,
+    schedule: dict | None = None,
+    call_idx: int | None = None,
 ) -> torch.Tensor | QuantizedActivation:
     fuse_quant = quant_key == kFp8DynamicTokenSym and not envs.VLLM_BATCH_INVARIANT
     result = attn_res(
@@ -276,6 +278,8 @@ def _apply_attn_res(
         quant_dtype=cast(torch.dtype, kFp8DynamicTokenSym.dtype)
         if fuse_quant
         else None,
+        schedule=schedule,
+        call_idx=call_idx,
     )
     if fuse_quant:
         assert isinstance(result, tuple)
@@ -773,6 +777,9 @@ class KimiDecoderLayer(nn.Module):
                 quant_config=None,
                 prefix=f"{prefix}.mlp_res_proj",
             )
+            # set by the model's AttnRes schedule (aiter mix-ahead), None until then
+            self.attn_res_schedule: dict | None = None
+            self.attn_res_call: int | None = None
 
     def _run_self_attn(
         self,
@@ -839,6 +846,8 @@ class KimiDecoderLayer(nn.Module):
             output_norm=self.input_layernorm,
             block_write_idx=(self.block_write_idx if self.is_block_write_layer else -1),
             quant_key=attention_quant_key,
+            schedule=self.attn_res_schedule,
+            call_idx=self.attn_res_call,
         )
 
         if self.is_block_write_layer:
@@ -868,6 +877,8 @@ class KimiDecoderLayer(nn.Module):
                 if isinstance(self.mlp, KimiMLP)
                 else None
             ),
+            schedule=self.attn_res_schedule,
+            call_idx=None if self.attn_res_call is None else self.attn_res_call + 1,
         )
 
         hidden_states = self.mlp(hidden_states)
@@ -917,6 +928,7 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
                 topk_indices_buffer=self.topk_indices_buffer,
             )
 
+        self.attn_res_schedule: dict | None = None  # built on the first forward
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers,
             get_layer,
@@ -965,6 +977,75 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
         self.max_num_batched_tokens = (
             vllm_config.scheduler_config.max_num_batched_tokens
         )
+
+    def _build_attn_res_schedule(self, final_blocks: int) -> dict:
+        """The AITER AttnRes mix-ahead schedule: pre-attn, pre-MLP per layer, output."""
+        from aiter.ops.triton.fusions.attn_res import attn_res_schedule
+
+        fp8 = cast(torch.dtype, kFp8DynamicTokenSym.dtype)
+
+        def entry(n, widx, quant_key, norm, proj, out_norm):
+            fuse = quant_key == kFp8DynamicTokenSym and not envs.VLLM_BATCH_INVARIANT
+            return dict(
+                n=n,
+                block_write_idx=widx,
+                quant_dtype=fp8 if fuse else None,
+                norm_weight=norm.weight,
+                qk_weight=proj.weight.squeeze(0),
+                output_norm_weight=None if out_norm is None else out_norm.weight,
+                eps=norm.variance_epsilon,
+                output_norm_eps=0.0 if out_norm is None else out_norm.variance_epsilon,
+                store_prefix=True,
+            )
+
+        calls, layers = [], self.layers[self.start_layer : self.end_layer]
+        for layer in layers:
+            attn_key = (
+                layer.self_attn.get_input_quant_key()
+                if isinstance(layer.self_attn, (KimiK3DeltaAttention, KimiMLAAttention))
+                else None
+            )
+            mlp_key = (
+                layer.mlp.get_input_quant_key()
+                if isinstance(layer.mlp, KimiMLP)
+                else None
+            )
+            bw = layer.is_block_write_layer
+            calls.append(
+                entry(
+                    layer.prev_valid_blocks,
+                    layer.block_write_idx if bw else -1,
+                    attn_key,
+                    layer.self_attention_res_norm,
+                    layer.self_attention_res_proj,
+                    layer.input_layernorm,
+                )
+            )
+            calls.append(
+                entry(
+                    layer.prev_valid_blocks + (1 if bw else 0),
+                    -1,
+                    mlp_key,
+                    layer.mlp_res_norm,
+                    layer.mlp_res_proj,
+                    layer.post_attention_layernorm,
+                )
+            )
+        calls.append(
+            entry(
+                final_blocks,
+                -1,
+                None,
+                self.output_attn_res_norm,
+                self.output_attn_res_proj,
+                None,
+            )
+        )
+        schedule = attn_res_schedule(calls) or {}
+        for i, layer in enumerate(layers):
+            layer.attn_res_schedule = schedule or None
+            layer.attn_res_call = 2 * i if schedule else None
+        return schedule
 
     def _new_block_residual(
         self, hidden_states: torch.Tensor, num_blocks: int
@@ -1071,6 +1152,8 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
             return hidden_states
 
         attn_res_block_num = cdiv(self.end_layer, self.config.attn_res_block_size)
+        if self.attn_res_schedule is None and get_pp_group().is_last_rank:
+            self.attn_res_schedule = self._build_attn_res_schedule(attn_res_block_num)
         block_residual = self._new_block_residual(hidden_states, attn_res_block_num)
         if residual is not None:
             block_residual[:, : residual.size(1), :].copy_(residual)
@@ -1106,6 +1189,8 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
             self.output_attn_res_norm,
             attn_res_block_num,
             delta=prefix_delta,
+            schedule=self.attn_res_schedule or None,
+            call_idx=2 * (self.end_layer - self.start_layer),
         )
         # NOTE: the final norm is applied in compute_logits instead of here.
         if aux_hidden_states:
