@@ -12,6 +12,7 @@ import functools
 
 import torch
 
+from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.model_executor.layers.quantization.utils.quant_utils import get_fp8_min_max
 from vllm.triton_utils import tl, triton
 
@@ -174,6 +175,46 @@ def _use_gluon_attn_res(
     )
 
 
+@eager_break_during_capture
+def _gluon_attn_res_eager(
+    prefix: torch.Tensor,
+    delta: torch.Tensor | None,
+    blocks: torch.Tensor,
+    norm_weight: torch.Tensor,
+    qk_weight: torch.Tensor,
+    output_norm_weight: torch.Tensor | None,
+    num_blocks: int,
+    block_write_idx: int,
+    eps: float,
+    output_norm_eps: float,
+    quant_dtype: torch.dtype | None,
+    schedule: dict | None,
+    call_idx: int | None,
+    out: torch.Tensor,
+    out_scale: torch.Tensor | None,
+) -> None:
+    """Gluon AttnRes (mix-ahead with a schedule) outside CUDA graphs, into out."""
+    from aiter.ops.triton.fusions.attn_res import attn_res_inplace
+
+    attn_res_inplace(
+        prefix,
+        delta,
+        blocks,
+        norm_weight,
+        qk_weight,
+        output_norm_weight,
+        num_blocks,
+        block_write_idx,
+        eps,
+        output_norm_eps,
+        quant_dtype=quant_dtype,
+        schedule=schedule,
+        call_idx=call_idx,
+        out=out,
+        out_scale=out_scale,
+    )
+
+
 def attn_res(
     prefix: torch.Tensor,
     delta: torch.Tensor | None,
@@ -199,28 +240,18 @@ def attn_res(
     assert output_norm_weight is None or output_norm_weight.stride(-1) == 1
     if quant_dtype is not None:
         assert quant_dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+    output = torch.empty_like(
+        prefix, dtype=quant_dtype or prefix.dtype, memory_format=torch.contiguous_format
+    )
+    scale = (
+        torch.empty((num_tokens, 1), device=prefix.device, dtype=torch.float32)
+        if quant_dtype is not None
+        else None
+    )
+    if num_tokens == 0:
+        return output if scale is None else (output, scale)
     if _use_gluon_attn_res(prefix, blocks, num_blocks):
-        if schedule is not None:  # mix-ahead: later calls read one mixture row
-            from aiter.ops.triton.fusions.attn_res import attn_res_inplace
-
-            return attn_res_inplace(
-                prefix,
-                delta,
-                blocks,
-                norm_weight,
-                qk_weight,
-                output_norm_weight,
-                num_blocks,
-                block_write_idx,
-                eps,
-                output_norm_eps,
-                quant_dtype=quant_dtype,
-                schedule=schedule,
-                call_idx=call_idx,
-            )
-        from aiter.ops.triton.gluon.attn_res_gluon import attn_res as gluon_attn_res
-
-        return gluon_attn_res(
+        _gluon_attn_res_eager(
             prefix,
             delta,
             blocks,
@@ -231,17 +262,12 @@ def attn_res(
             block_write_idx,
             eps,
             output_norm_eps,
-            quant_dtype=quant_dtype,
+            quant_dtype,
+            schedule,
+            call_idx,
+            output,
+            scale,
         )
-    output = torch.empty_like(
-        prefix, dtype=quant_dtype or prefix.dtype, memory_format=torch.contiguous_format
-    )
-    scale = (
-        torch.empty((num_tokens, 1), device=prefix.device, dtype=torch.float32)
-        if quant_dtype is not None
-        else None
-    )
-    if num_tokens == 0:
         return output if scale is None else (output, scale)
 
     # Source tiling helps decode, while one-source tiles scale better for prefill.
