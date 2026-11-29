@@ -8,6 +8,7 @@ import torch
 
 from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backend import AttentionBackend
@@ -116,7 +117,9 @@ def get_mamba_num_speculative_blocks(vllm_config: VllmConfig) -> int:
     """State blocks each request reserves for draft tokens."""
     # ReplaySSM verifies the whole window off one checkpoint, so it never
     # writes the baseline's per-draft-token state slots.
-    if vllm_config.cache_config.use_replayssm:
+    # ROCm Kimi-K3 replay stores its (a, k, err) records in the draft-token slots.
+    cc = vllm_config.cache_config
+    if cc.use_replayssm and not (cc.use_kda_recoverssm and current_platform.is_rocm()):
         return 0
     return vllm_config.num_speculative_tokens
 
