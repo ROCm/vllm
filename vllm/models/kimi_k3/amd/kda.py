@@ -214,10 +214,10 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             logger.info_once("Fused KDA decode kernel (conv+KDA+norm) is enabled.")
         # --use-replayssm: spec verify stores one state slab plus per-token (a, k, err)
         # records; the next verify replays the accepted ones (aiter cache_state_updates)
-        self.use_replayssm = (
+        self.use_kda_replay = (
             vllm_config.cache_config.use_replayssm and self.num_spec > 0
         )
-        if self.use_replayssm:
+        if self.use_kda_replay:
             if not self.use_aiter_decode:
                 raise ValueError(
                     "--use-replayssm on ROCm Kimi-K3 needs the AITER Gluon KDA decode "
@@ -472,7 +472,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             )
             return
 
-        if self.use_replayssm and not use_aiter_decode:
+        if self.use_kda_replay and not use_aiter_decode:
             raise RuntimeError(
                 "ReplaySSM needs the AITER KDA decode, but the recurrent state stride "
                 "is unsupported by the installed AITER"
@@ -505,7 +505,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                 norm_weight=self.o_norm.weight,
                 norm_eps=self.o_norm.eps,
                 out=core_attn_out[:, :n_spec],
-                cache_state_updates=self.use_replayssm,
+                cache_state_updates=self.use_kda_replay,
             )
             return
 
@@ -620,7 +620,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                 or num_spec_tokens is not None
                 else None
             )
-            if self.use_replayssm:
+            if self.use_kda_replay:
                 # the replay records are only understood by the AITER kernel
                 from aiter.ops.triton.attention.kda import (
                     fused_recurrent_kda as aiter_kda,
