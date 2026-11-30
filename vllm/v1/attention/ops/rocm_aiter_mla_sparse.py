@@ -1844,20 +1844,24 @@ def rocm_aiter_sparse_attn_indexer(
         else:
             max_compressed_seq_len = layer_attn_metadata.max_seq_len // compress_ratio
         if (
-            k31
-            and rocm_aiter_ops.is_enabled()
-            and num_rows <= 256
-            and logits.shape[1] >= 32768
-        ) or rocm_aiter_ops.is_indexer_top_k_supported(
-            is_prefill=False,
-            compress_ratio=compress_ratio,
-            num_rows=num_rows,
-            max_valid_seq_len=max_compressed_seq_len,
-            topk_tokens=topk_tokens,
-        ) and not rocm_aiter_ops.dsv4_indexer_prefers_native_top_k(
-            num_rows=num_rows,
-            num_columns=logits.shape[1],
-            topk_tokens=topk_tokens,
+            (
+                k31
+                and rocm_aiter_ops.is_enabled()
+                and num_rows <= 256
+                and logits.shape[1] >= 32768
+            )
+            or rocm_aiter_ops.is_indexer_top_k_supported(
+                is_prefill=False,
+                compress_ratio=compress_ratio,
+                num_rows=num_rows,
+                max_valid_seq_len=max_compressed_seq_len,
+                topk_tokens=topk_tokens,
+            )
+            and not rocm_aiter_ops.dsv4_indexer_prefers_native_top_k(
+                num_rows=num_rows,
+                num_columns=logits.shape[1],
+                topk_tokens=topk_tokens,
+            )
         ):
             rocm_aiter_ops.indexer_top_k_decode(
                 logits,
