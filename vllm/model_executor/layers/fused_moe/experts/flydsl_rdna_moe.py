@@ -102,7 +102,11 @@ class AiterRdnaWNA16Experts(mk.FusedMoEExpertsModular):
 
         from vllm.platforms.rocm import on_gfx115x
 
-        return on_gfx115x() and aiter_rdna_moe() is not None
+        if not on_gfx115x():
+            return False
+        # AITER's kernels cover only part of gfx115x.
+        module = aiter_rdna_moe()
+        return module is not None and module.flydsl_rdna_moe_supported()
 
     @staticmethod
     def _supports_no_act_and_mul() -> bool:

@@ -87,6 +87,15 @@ def test_aiter_rdna_needs_aiter(monkeypatch: pytest.MonkeyPatch):
     assert _select(512, 128) != AITER_RDNA
 
 
+@pytest.mark.skipif(not _on_gfx115x(), reason="needs gfx115x")
+def test_aiter_rdna_needs_a_supported_gfx115x(monkeypatch: pytest.MonkeyPatch):
+    """AITER's kernels run on gfx1150 and gfx1151 only; on the rest of
+    gfx115x the backend is not selected."""
+    module = types.SimpleNamespace(flydsl_rdna_moe_supported=lambda: False)
+    monkeypatch.setattr(flydsl_rdna_moe, "aiter_rdna_moe", lambda: module)
+    assert _select(512, 128) != AITER_RDNA
+
+
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="needs ROCm")
 def test_aiter_rdna_checks_the_gpu_before_importing_aiter(
     monkeypatch: pytest.MonkeyPatch,
@@ -142,10 +151,10 @@ def _check_experts(
     pad: int,
     topk: int = 2,
     on_input: bool = False,
+    dtype: torch.dtype = torch.bfloat16,
 ):
     set_random_seed(0)
     device = torch.device("cuda")
-    dtype = torch.bfloat16
     E, K, N = 8, 256, 128
 
     w13, s13, z13, w13_ref = make_weights(E, 2 * N, K, group_size)
@@ -218,7 +227,10 @@ def _check_experts(
     "make_weights", [_awq_weights, _symmetric_int32_weights], ids=["awq", "sym"]
 )
 @pytest.mark.parametrize("pad", [0, 2])
-def test_aiter_rdna_experts(m: int, group_size: int, make_weights, pad: int):
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_aiter_rdna_experts(
+    m: int, group_size: int, make_weights, pad: int, dtype: torch.dtype
+):
     """Checkpoint weights repacked by _process_weights_aiter_rdna and run by
     AiterRdnaWNA16Experts match dequantize-then-matmul, on the path for up to
     5 tokens and on the grouped path above.
@@ -226,7 +238,7 @@ def test_aiter_rdna_experts(m: int, group_size: int, make_weights, pad: int):
     ``pad`` rows follow the real ones like CUDA-graph padding with
     VLLM_MOE_SKIP_PADDING: expert ids -1, weights 0 and NaN activations. They
     must not change the real rows and come out as zeros."""
-    _check_experts(m, group_size, make_weights, pad)
+    _check_experts(m, group_size, make_weights, pad, dtype=dtype)
 
 
 @needs_aiter_rdna

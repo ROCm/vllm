@@ -195,6 +195,8 @@ def _backend_incompatibility_reason(
             return "only bfloat16 and float16 activations are supported"
         if moe_config.moe_parallel_config.use_ep:
             return "expert parallelism is not supported"
+        if moe_config.num_experts > 1024:
+            return "at most 1024 experts are supported"
         TILE_N = rdna_moe().TILE_N
         hidden = moe_config.hidden_dim
         inter = moe_config.intermediate_size_per_partition
