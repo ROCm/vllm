@@ -2766,6 +2766,17 @@ class VllmConfig:
                         compile_range_end,
                     )
 
+        from vllm.model_executor.kernels.linear.mixed_precision import aiter_w4a16
+
+        # AITER's W4A16 GEMM reads row-padded activations in prefill only, so
+        # the decode batches get their own graphs.
+        if (
+            aiter_w4a16.pads_activation_rows()
+            and compile_range_end is not None
+            and compile_range_end > aiter_w4a16.MAX_DENSE_ACTIVATION_M
+        ):
+            computed_compile_ranges_endpoints.append(aiter_w4a16.MAX_DENSE_ACTIVATION_M)
+
         if compilation_config.compile_ranges_endpoints is not None:
             for x in compilation_config.compile_ranges_endpoints:
                 assert isinstance(x, int)

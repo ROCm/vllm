@@ -224,6 +224,17 @@ class PostGradPassManager(CustomGraphPass):  # type: ignore[misc]
                 self.passes += [SplitCoalescingPass(config)]
                 self.passes += [QKNormRoPEFusionPass(config)]
 
+            from vllm.model_executor.kernels.linear.mixed_precision import (
+                aiter_w4a16,
+            )
+
+            if aiter_w4a16.pads_activation_rows():
+                from .utility.aiter_w4a16_dense_decode import (
+                    AiterW4A16DenseDecodePass,
+                )
+
+                self.passes += [AiterW4A16DenseDecodePass(config)]
+
             self.ir_lowering = VllmIRLoweringPass(config)
             self.clone_elimination = UnsafeCloneEliminationPass(config)
             self.post_cleanup = PostCleanupPass(config)
