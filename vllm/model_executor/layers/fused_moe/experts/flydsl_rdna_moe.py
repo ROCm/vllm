@@ -30,6 +30,9 @@ from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
 
+# AITER's kernels use 32-bit byte offsets into every intermediate.
+_MAX_SPAN_BYTES = 2**31
+
 
 @functools.cache
 def aiter_rdna_moe() -> ModuleType | None:
@@ -172,28 +175,38 @@ class AiterRdnaWNA16Experts(mk.FusedMoEExpertsModular):
         apply_router_weight_on_input: bool,
     ) -> None:
         assert self.w1_scale is not None and self.w2_scale is not None
-        assert not apply_router_weight_on_input
         assert expert_map is None, "expert parallelism is not supported"
+        if apply_router_weight_on_input:
+            # prepare() already scaled the input by the routing weights.
+            topk_weights = torch.ones_like(topk_weights)
 
         E, M, N, K, top_k = self.moe_problem_size(hidden_states, w1, w2, topk_ids)
         if global_num_experts == -1:
             global_num_experts = E
 
         assert self.block_shape is not None
-        rdna_moe().flydsl_rdna_moe(
-            output,
-            hidden_states,
-            w1,
-            self.w1_scale,
-            w2,
-            self.w2_scale,
-            topk_weights,
-            topk_ids,
-            workspace2,
-            self.block_shape[1],
-            global_num_experts,
-            N,
-            None if self._silu_mul else functools.partial(self.activation, activation),
-            self._w1_pairs,
-            self._w2_pairs,
+        module = rdna_moe()
+        widest = max(w1.size(1) * module.TILE_N, N, K)
+        chunk = max(
+            1, (_MAX_SPAN_BYTES - 1) // (top_k * widest * workspace2.element_size())
         )
+        act = None if self._silu_mul else functools.partial(self.activation, activation)
+        for m0 in range(0, M, chunk):
+            rows = slice(m0, m0 + chunk)
+            module.flydsl_rdna_moe(
+                output[rows],
+                hidden_states[rows],
+                w1,
+                self.w1_scale,
+                w2,
+                self.w2_scale,
+                topk_weights[rows],
+                topk_ids[rows],
+                workspace2,
+                self.block_shape[1],
+                global_num_experts,
+                N,
+                act,
+                self._w1_pairs,
+                self._w2_pairs,
+            )

@@ -135,25 +135,18 @@ def _symmetric_int32_weights(E: int, N: int, K: int, group_size: int):
     return packed, scales, None, ref
 
 
-@needs_aiter_rdna
-@pytest.mark.parametrize("m", [1, 5, 6, 64])
-@pytest.mark.parametrize("group_size", [32, 128])
-@pytest.mark.parametrize(
-    "make_weights", [_awq_weights, _symmetric_int32_weights], ids=["awq", "sym"]
-)
-@pytest.mark.parametrize("pad", [0, 2])
-def test_aiter_rdna_experts(m: int, group_size: int, make_weights, pad: int):
-    """Checkpoint weights repacked by _process_weights_aiter_rdna and run by
-    AiterRdnaWNA16Experts match dequantize-then-matmul, on the path for up to
-    5 tokens and on the grouped path above.
-
-    ``pad`` rows follow the real ones like CUDA-graph padding with
-    VLLM_MOE_SKIP_PADDING: expert ids -1, weights 0 and NaN activations. They
-    must not change the real rows and come out as zeros."""
+def _check_experts(
+    m: int,
+    group_size: int,
+    make_weights,
+    pad: int,
+    topk: int = 2,
+    on_input: bool = False,
+):
     set_random_seed(0)
     device = torch.device("cuda")
     dtype = torch.bfloat16
-    E, topk, K, N = 8, 2, 256, 128
+    E, K, N = 8, 256, 128
 
     w13, s13, z13, w13_ref = make_weights(E, 2 * N, K, group_size)
     w2, s2, z2, w2_ref = make_weights(E, K, N, group_size)
@@ -196,6 +189,7 @@ def test_aiter_rdna_experts(m: int, group_size: int, make_weights, pad: int):
             topk_weight=topk_weights,
             topk_ids=topk_ids,
             global_num_experts=E,
+            apply_router_weights_on_input=on_input,
         )
         out = kernel.apply(
             hidden_states=x_in,
@@ -206,7 +200,7 @@ def test_aiter_rdna_experts(m: int, group_size: int, make_weights, pad: int):
             global_num_experts=E,
             expert_map=None,
             activation=MoEActivation.SILU,
-            apply_router_weight_on_input=False,
+            apply_router_weight_on_input=on_input,
         )
     assert torch.equal(out[m:], torch.zeros_like(out[m:]))
     out, ref = out[:m].float(), ref.float()
@@ -215,3 +209,57 @@ def test_aiter_rdna_experts(m: int, group_size: int, make_weights, pad: int):
     # weight layout gives errors of the size of the outputs everywhere.
     assert (out - ref).norm() < 1e-2 * ref.norm()
     torch.testing.assert_close(out, ref, rtol=2e-2, atol=0.1 * ref.std().item())
+
+
+@needs_aiter_rdna
+@pytest.mark.parametrize("m", [1, 5, 6, 64])
+@pytest.mark.parametrize("group_size", [32, 128])
+@pytest.mark.parametrize(
+    "make_weights", [_awq_weights, _symmetric_int32_weights], ids=["awq", "sym"]
+)
+@pytest.mark.parametrize("pad", [0, 2])
+def test_aiter_rdna_experts(m: int, group_size: int, make_weights, pad: int):
+    """Checkpoint weights repacked by _process_weights_aiter_rdna and run by
+    AiterRdnaWNA16Experts match dequantize-then-matmul, on the path for up to
+    5 tokens and on the grouped path above.
+
+    ``pad`` rows follow the real ones like CUDA-graph padding with
+    VLLM_MOE_SKIP_PADDING: expert ids -1, weights 0 and NaN activations. They
+    must not change the real rows and come out as zeros."""
+    _check_experts(m, group_size, make_weights, pad)
+
+
+@needs_aiter_rdna
+@pytest.mark.parametrize("m", [5, 64])
+@pytest.mark.parametrize("topk,on_input", [(1, True), (1, False), (2, False)])
+@pytest.mark.parametrize("chunk", [None, 3])
+def test_aiter_rdna_experts_top1_and_chunks(
+    monkeypatch: pytest.MonkeyPatch,
+    m: int,
+    topk: int,
+    on_input: bool,
+    chunk: int | None,
+):
+    """Routing weights applied to the input (Llama 4), and batches split into
+    chunks of ``chunk`` tokens to keep AITER's intermediates below 2 GiB."""
+    if chunk is not None:
+        # Bytes of one token's widest intermediate: top_k rows of 2 N = 256.
+        per_token = topk * 256 * 2
+        monkeypatch.setattr(flydsl_rdna_moe, "_MAX_SPAN_BYTES", chunk * per_token + 1)
+        calls: list[int] = []
+        module = flydsl_rdna_moe.rdna_moe()
+
+        class _Spy:
+            def __getattr__(self, name):
+                return getattr(module, name)
+
+            def flydsl_rdna_moe(self, out, *args):
+                calls.append(out.size(0))
+                return module.flydsl_rdna_moe(out, *args)
+
+        spy = _Spy()
+        monkeypatch.setattr(flydsl_rdna_moe, "rdna_moe", lambda: spy)
+    _check_experts(m, 32, _awq_weights, 2, topk, on_input)
+    if chunk is not None:
+        total = m + 2
+        assert calls == [min(chunk, total - i) for i in range(0, total, chunk)]

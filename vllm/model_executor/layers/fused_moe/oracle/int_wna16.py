@@ -1501,10 +1501,12 @@ def _process_weights_aiter_rdna(
         )
 
     def _pack(w, scale, qzeros, order=None):
-        # Chunked over experts to bound the unpacked intermediates.
+        # Chunked over experts to bound the unpacked intermediates (~18 bytes
+        # per weight).
         packed = []
-        for i in range(0, w.size(0), 8):
-            sl = slice(i, i + 8)
+        step = max(1, 2**26 // (w[0].numel() * w.element_size() * 2))
+        for i in range(0, w.size(0), step):
+            sl = slice(i, i + step)
             parts = [_nibbles(w[sl], 2), scale[sl]]
             if qzeros is not None:
                 parts.append(_nibbles(qzeros[sl], 1))
