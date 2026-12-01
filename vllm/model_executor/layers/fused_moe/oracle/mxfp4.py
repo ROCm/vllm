@@ -134,6 +134,8 @@ class Mxfp4MoeBackend(Enum):
     AITER_TRITON_MXFP4_BF16 = "AITER_TRITON_MXFP4_BF16"
     AITER_MXFP4_FP8 = "AITER_MXFP4_FP8"  # W4A8: triton kernel
     AITER_MXFP4_MXFP4 = "AITER_MXFP4_MXFP4"  # W4A4: CK kernel
+    # ROCm RDNA3.5 pure-Triton W4A16 backend (gfx115x)
+    RDNA3_TRITON = "RDNA3_TRITON"
     # Triton
     TRITON = "TRITON"
     TRITON_UNFUSED = "TRITON_UNFUSED"
@@ -274,6 +276,13 @@ def backend_to_kernel_cls(
 
         return [AiterExperts]
 
+    elif backend == Mxfp4MoeBackend.RDNA3_TRITON:
+        from vllm.model_executor.layers.fused_moe.experts.rdna3_triton_mxfp4_moe import (  # noqa: E501
+            Rdna3TritonMxfp4Experts,
+        )
+
+        return [Rdna3TritonMxfp4Experts]
+
     elif backend == Mxfp4MoeBackend.XPU:
         from vllm.model_executor.layers.fused_moe.experts.xpu_moe import XPUExpertsMxFp4
 
@@ -327,6 +336,7 @@ def map_mxfp4_backend(runner_backend: MoEBackend) -> list[Mxfp4MoeBackend]:
         "aiter_triton_mxfp4_bf16": [Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16],
         "aiter_mxfp4_fp8": [Mxfp4MoeBackend.AITER_MXFP4_FP8],
         "aiter_mxfp4_mxfp4": [Mxfp4MoeBackend.AITER_MXFP4_MXFP4],
+        "rdna3_triton": [Mxfp4MoeBackend.RDNA3_TRITON],
         "xpu": [Mxfp4MoeBackend.XPU],
         "cpu": [Mxfp4MoeBackend.CPU],
         "emulation": [Mxfp4MoeBackend.EMULATION],
@@ -349,6 +359,7 @@ def _get_priority_backends_for_gpt_oss() -> list[Mxfp4MoeBackend]:
         Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16,
         Mxfp4MoeBackend.AITER_MXFP4_FP8,
         Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
+        Mxfp4MoeBackend.RDNA3_TRITON,
         Mxfp4MoeBackend.TRITON,
         Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_BF16,
         Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8,
@@ -372,6 +383,7 @@ def _get_priority_backends() -> list[Mxfp4MoeBackend]:
     if current_platform.is_rocm():
         return [
             Mxfp4MoeBackend.AITER_MXFP4_BF16,
+            Mxfp4MoeBackend.RDNA3_TRITON,
             Mxfp4MoeBackend.EMULATION,
         ]
     if current_platform.is_xpu():
@@ -705,6 +717,7 @@ def select_deepseek_v4_mxfp4_moe_backend(
     ):
         priority_backends = [
             Mxfp4MoeBackend.AITER_MXFP4_BF16,
+            Mxfp4MoeBackend.RDNA3_TRITON,
             Mxfp4MoeBackend.TRITON_UNFUSED,
         ]
     else:
@@ -739,10 +752,10 @@ def mxfp4_round_up_hidden_size_and_intermediate_size(
         # b12x plans for the exact model dimensions. B12xExperts validates the
         # required MXFP4 block alignment before selecting the backend.
         return hidden_size, intermediate_size
-    if backend == Mxfp4MoeBackend.EMULATION:
-        # Emulation has no kernel tile; it only needs OCP MX block alignment so the
-        # per-block scale buffers (`dim // OCP_MX_BLOCK_SIZE`) aren't floor-truncated
-        # by a non-block-aligned TP/DP shard (e.g. 2880 // 4 = 720).
+    if backend in (Mxfp4MoeBackend.EMULATION, Mxfp4MoeBackend.RDNA3_TRITON):
+        # Emulation and RDNA3 Triton have no 256-wide kernel tile constraint;
+        # align only to the 32-element OCP MX block size to avoid padding
+        # overhead on shapes like 2880.
         intermediate_size = round_up(intermediate_size, OCP_MX_BLOCK_SIZE)
         hidden_size = round_up(hidden_size, OCP_MX_BLOCK_SIZE)
     elif backend == Mxfp4MoeBackend.DEEPGEMM_MXFP4:
@@ -1297,8 +1310,8 @@ def convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
             w13_bias,
             w2_bias,
         )
-    elif mxfp4_backend == Mxfp4MoeBackend.XPU:
-        # No additional transformation needed for XPU backend
+    elif mxfp4_backend in (Mxfp4MoeBackend.XPU, Mxfp4MoeBackend.RDNA3_TRITON):
+        # No additional transformation needed: consumes checkpoint layout directly
         return (
             w13_weight,
             w2_weight,
@@ -1801,9 +1814,10 @@ def convert_weight_to_mxfp4_moe_kernel_format(
     elif mxfp4_backend in (
         Mxfp4MoeBackend.XPU,
         Mxfp4MoeBackend.EMULATION,
+        Mxfp4MoeBackend.RDNA3_TRITON,
     ):
-        # No additional transformation is needed: XPU consumes the checkpoint
-        # layout directly, while emulation dequantizes that layout at runtime.
+        # No additional transformation is needed: XPU and RDNA3 Triton consume
+        # the checkpoint layout directly, while emulation dequantizes at runtime.
         return (
             w13_weight,
             w2_weight,
@@ -1960,6 +1974,7 @@ def make_mxfp4_moe_quant_config(
         Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_BF16,
         Mxfp4MoeBackend.AITER_MXFP4_BF16,
         Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16,
+        Mxfp4MoeBackend.RDNA3_TRITON,
         Mxfp4MoeBackend.CPU,
     ):
         return mxfp4_w4a16_moe_quant_config(
