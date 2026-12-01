@@ -1399,6 +1399,10 @@ def get_vllm_version() -> str:
         else:
             raise RuntimeError("Unknown runtime environment")
 
+    # Keeps fork wheels from being mistaken for (or resolved as) upstream ones.
+    sep = "." if "+" in version else "+"
+    version += f"{sep}rdna3.prototype"
+
     return version
 
 
@@ -1470,6 +1474,17 @@ def _check_requirements_preinstalled(requirements: list[str]) -> None:
         )
 
 
+def get_torch_version_constraint() -> str:
+    """Pin the wheel to the torch major.minor it was built against.
+
+    The C extensions are ABI-tied to that torch; differing local versions
+    (e.g. +rocm7.12.0a2026...) are still accepted.
+    """
+    parsed = parse(torch.__version__.split("+")[0])
+    major, minor, patch = parsed.major, parsed.minor, parsed.micro
+    return f"torch>={major}.{minor}.{patch},<{major}.{minor + 1}.0"
+
+
 def get_requirements() -> list[str]:
     """Get Python package dependencies from requirements.txt."""
     requirements_dir = ROOT_DIR / "requirements"
@@ -1525,6 +1540,10 @@ def get_requirements() -> list[str]:
         requirements = _read_requirements("xpu.txt")
     else:
         raise ValueError("Unsupported platform, please use CUDA, ROCm, or CPU.")
+
+    requirements = [r for r in requirements if not r.strip().startswith("torch")]
+    requirements.append(get_torch_version_constraint())
+
     return requirements
 
 
@@ -1726,6 +1745,13 @@ setup(
     rust_extensions=rust_extensions,
     install_requires=get_requirements(),
     extras_require={
+        # vllm[device-...] pulls in the associated torch extra.
+        # https://github.com/ROCm/TheRock/blob/main/RELEASES.md#multi-arch-releases
+        **{
+            f"device-{arch}": [f"torch[device-{arch}]"]
+            for arch in os.environ.get("PYTORCH_ROCM_ARCH", "").split(";")
+            if arch
+        },
         # AMD Zen CPU optimizations via zentorch
         "zen": ["zentorch==2.14.0.2"],
         "bench": ["pandas", "matplotlib", "seaborn", "datasets", "scipy", "plotly"],

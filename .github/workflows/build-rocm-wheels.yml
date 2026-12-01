@@ -1,0 +1,283 @@
+name: Build RDNA3/3.5 prototype wheels
+
+on:
+  push:
+    branches:
+      - gfx11
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      pytorch_index:
+        description: 'PyTorch index URL for ROCm nightly wheels'
+        default: 'https://nightly.repo.amd.com/rocm/whl-next'
+        required: false
+      rocm_arch:
+        description: 'ROCm architecture (e.g., gfx1103;gfx1150;gfx1151)'
+        default: 'gfx1103;gfx1150;gfx1151'
+        required: false
+
+concurrency:
+  group: build-wheels-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  PYTORCH_INDEX_URL: ${{ github.event.inputs.pytorch_index || 'https://nightly.repo.amd.com/rocm/whl-next' }}
+  PYTORCH_ROCM_ARCH: ${{ github.event.inputs.rocm_arch || 'gfx1103;gfx1150;gfx1151' }}
+  CI_IMAGE: ghcr.io/rocm/vllm/gfx11-ci:latest
+
+jobs:
+  build-wheel:
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/rocm/vllm/gfx11-ci:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    permissions:
+      actions: write
+      contents: read
+      packages: read
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Fetch upstream tags for versioning
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git remote add upstream https://github.com/vllm-project/vllm.git || true
+          git fetch upstream --tags || echo "Warning: could not fetch upstream tags"
+          git describe --tags --always || echo "Warning: git describe failed"
+
+      - name: Install build dependencies
+        run: |
+          # Resolve torch alone on the ROCm nightly index, then derive
+          # matching torchvision/torchaudio pins.  These must match to
+          # avoid failed assertions or ABI mismatches on import.
+          grep '^torch\>' requirements/build/rocm-gfx11.txt > constraints.in
+          # --no-deps: torch pins exact rocm[libraries]/triton versions
+          # in its metadata (e.g. rocm[libraries]==7.14.0a..., triton==
+          # 3.7.0+rocm...); we don't want those locked in constraints.
+          uv pip compile constraints.in \
+            --index-url ${{ env.PYTORCH_INDEX_URL }} \
+            --prerelease allow \
+            --no-header --no-annotate --no-deps \
+            -o constraints.txt
+          # Synthesize torchvision/torchaudio entries with the same
+          # +rocm local version uv just picked for torch.
+          TORCH_LOCAL=$(sed -nE 's/^torch==.*\+(.*)$/\1/p' constraints.txt)
+          TORCHAUDIO_VER=$(sed -nE 's/^torchaudio==([^+]*).*/\1/p' requirements/build/rocm-gfx11.txt)
+          TORCHVISION_VER=$(sed -nE 's/^torchvision==([^+]*).*/\1/p' requirements/build/rocm-gfx11.txt)
+          echo "torchaudio==${TORCHAUDIO_VER}+${TORCH_LOCAL}" >> constraints.txt
+          echo "torchvision==${TORCHVISION_VER}+${TORCH_LOCAL}" >> constraints.txt
+          cat constraints.txt
+          # unsafe-best-match: uv defaults to stopping at the first
+          # index that has a given package name, so PyPI (extra-index)
+          # would otherwise win for torch. We need it to consider both
+          # indexes and let the +rocm constraint pick the nightly wheel.
+          # --prerelease=allow: rocm-sdk transitive deps are alpha-tagged
+          # nightlies (e.g. rocm==7.14.0a20260518).
+          # Device extras (torch[device-gfx*]) pull GPU runtime libraries
+          # that are only needed to run on a GPU, not to compile vllm.
+          # Skip them to save ~2 GB of disk on the GitHub-hosted runner.
+          uv pip install --system --break-system-packages --link-mode=copy \
+            -c constraints.txt \
+            "rocm[devel,libraries]" \
+            torch \
+            torchvision \
+            -r requirements/build/rocm-gfx11.txt \
+            --index-url ${{ env.PYTORCH_INDEX_URL }} \
+            --extra-index-url https://pypi.org/simple/ \
+            --index-strategy unsafe-best-match \
+            --prerelease allow
+          # rocm-sdk-devel ships a tarball that must be unpacked after install
+          rocm-sdk init
+          # Stash constraints.txt for the test workflow so it pins the same
+          # torch/torchvision/torchaudio +rocm build that the wheel was built
+          # against. Lives next to the wheel in the uploaded artifact.
+          mkdir -p dist
+          cp constraints.txt dist/
+
+      - name: Expose GitHub Actions cache env vars
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        with:
+          script: |
+            core.exportVariable('ACTIONS_CACHE_SERVICE_V2', 'true')
+            core.exportVariable('ACTIONS_RESULTS_URL', process.env['ACTIONS_RESULTS_URL'])
+            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env['ACTIONS_RUNTIME_TOKEN'])
+
+      # TODO: Remove this step once the gfx11-ci image is rebuilt with sccache v0.14.0
+      - name: Upgrade sccache
+        run: |
+          curl -L "https://github.com/mozilla/sccache/releases/download/v0.14.0/sccache-v0.14.0-x86_64-unknown-linux-musl.tar.gz" \
+            | tar xz --strip-components=1 -C /usr/local/bin --wildcards '*/sccache'
+          sccache --version
+
+      - name: Build wheel
+        env:
+          PYTORCH_ROCM_ARCH: ${{ env.PYTORCH_ROCM_ARCH }}
+          VLLM_TARGET_DEVICE: rocm
+          MAX_JOBS: 2
+          SCCACHE_GHA_ENABLED: "true"
+          SCCACHE_IDLE_TIMEOUT: 0
+        run: |
+          echo "=== Environment ==="
+          echo "ROCM_PATH=$ROCM_PATH"
+          echo "PYTORCH_ROCM_ARCH=$PYTORCH_ROCM_ARCH"
+          hipcc --version
+          sccache --show-stats || true
+          echo ""
+          echo "=== Building wheel ==="
+          python setup.py bdist_wheel --dist-dir=dist
+          echo ""
+          sccache --show-stats || true
+          ls -la dist/
+
+      - name: Rename wheel for manylinux compliance
+        run: |
+          cd dist
+          for wheel in *.whl; do
+            if [[ "$wheel" == *"linux"* ]]; then
+              new_name="${wheel/linux/manylinux_2_31}"
+              mv "$wheel" "$new_name"
+              echo "Renamed $wheel to $new_name"
+            fi
+          done
+          ls -la
+
+      - name: Upload wheel artifact
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: vllm-rocm-wheel
+          path: |
+            dist/*.whl
+            dist/constraints.txt
+          retention-days: 45
+
+  test-kernels-correctness:
+    name: test-kernels (correctness)
+    needs: build-wheel
+    uses: ./.github/workflows/test-rocm-kernels.yml
+    with:
+      test_name: correctness
+      runs_on: linux-strix-halo-gpu-rocm-oem
+      ci_image: ghcr.io/rocm/vllm/gfx11-ci:latest
+      combined_test_timeout_minutes: 10
+      per_test_timeout_seconds: 300
+      pytorch_index: ${{ github.event.inputs.pytorch_index || 'https://nightly.repo.amd.com/rocm/whl-next' }}
+      pytest_args: >-
+        tests/kernels/quantization/test_rdna_hybrid_w4a16.py
+        tests/kernels/quantization/test_rocm_compressed_tensors_w4a16.py
+        tests/kernels/quantization/test_rocm_skinny_gemms.py
+        tests/models/multimodal/processing/test_openvla.py
+
+  # Staging: every successful build (push, PR, dispatch). Deliberately not
+  # gated on the kernel tests so PR wheels are downloadable as soon as they
+  # compile. Wheels at s3://BUCKET/staging/<run-id>/ let downstream CI test
+  # PR builds before they're published to the PEP 503 index.
+  upload-staging-wheel:
+    runs-on: ubuntu-latest
+    needs: build-wheel
+    if: github.repository_owner == 'ROCm'
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          sparse-checkout: .github/workflows/scripts
+          fetch-depth: 1
+
+      - name: Download wheel artifact
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: vllm-rocm-wheel
+          path: dist/
+
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@8df5847569e6427dd6c4fb1cf565c83acfa8afa7 # v6.0.0
+        with:
+          role-to-assume: arn:aws:iam::317668459450:role/therock-aig-embd-gfx11-wheels-s3-oidc
+          aws-region: us-east-1
+
+      # Cleanup of old staging runs (>31 days) happens before upload.
+      - name: Upload staging wheel
+        run: |
+          pip install boto3
+          python .github/workflows/scripts/upload_wheel_s3.py \
+            --bucket aig-embd-gfx11-wheels \
+            --staging-run-id "${{ github.run_id }}" \
+            --package vllm \
+            --wheel-dir dist/ \
+            --cleanup-staging-days 31
+
+          WHEEL_NAME=$(find dist -name '*.whl' -printf '%f\n' | head -1)
+          STAGING="https://d183u042sr8tht.cloudfront.net/staging/${{ github.run_id }}/"
+          {
+            echo "## Staging Wheel"
+            echo ""
+            echo "**PEP 503 index**: [\`${STAGING}\`](${STAGING})"
+            echo ""
+            echo "**Wheel**: \`${WHEEL_NAME}\`"
+            echo ""
+            echo '```bash'
+            echo "uv pip install vllm --index-url ${STAGING}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # Production: only on push to gfx11, after correctness tests pass.
+  # Published to two indexes while consumers migrate off cloudfront to
+  # frameworks-nightlies.
+  upload-release-wheel:
+    name: upload-release-wheel (${{ matrix.index }})
+    runs-on: ubuntu-latest
+    needs: [build-wheel, test-kernels-correctness]
+    if: github.event_name == 'push' && github.repository_owner == 'ROCm'
+    permissions:
+      id-token: write
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - index: cloudfront
+            role: arn:aws:iam::317668459450:role/therock-aig-embd-gfx11-wheels-s3-oidc
+            bucket: aig-embd-gfx11-wheels
+            index_prefix: simple
+          - index: frameworks-nightlies
+            role: arn:aws:iam::661452401056:role/framework-vllm-nightlies
+            bucket: framework-whls-nightlies
+            index_prefix: whl-multi-arch-staging/vllm-gfx11-dev
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          sparse-checkout: .github/workflows/scripts
+          fetch-depth: 1
+
+      - name: Download wheel artifact
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: vllm-rocm-wheel
+          path: dist/
+
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@8df5847569e6427dd6c4fb1cf565c83acfa8afa7 # v6.0.0
+        with:
+          role-to-assume: ${{ matrix.role }}
+          aws-region: us-east-1
+
+      - name: Upload wheel to PEP 503 index
+        run: |
+          pip install boto3
+          python .github/workflows/scripts/upload_wheel_s3.py \
+            --bucket ${{ matrix.bucket }} \
+            --index-prefix ${{ matrix.index_prefix }} \
+            --package vllm \
+            --wheel-dir dist/

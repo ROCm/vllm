@@ -1,0 +1,40 @@
+# CI image for gfx11 (RDNA 3.5 / Strix) vLLM wheel builds and kernel tests.
+# Pre-bakes system build tools, sccache, and uv. ROCm SDK and PyTorch are
+# installed by the CI workflow at runtime — baking them in pushed the image
+# past the GitHub-hosted runner's free disk (~14 GB) and broke `docker pull`.
+#
+# Build:
+#   docker build -f docker/Dockerfile.gfx11-ci .
+
+FROM python:3.12-bookworm
+
+ARG SCCACHE_VERSION=v0.14.0
+
+# System build tools
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends \
+    git curl cmake ninja-build gcc g++ \
+    libdrm-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# Create render and video groups so `--group-add render`/`--group-add video`
+# can resolve the names at container start (the host's /dev/dri/renderD* is
+# typically owned by group `render`, which doesn't exist in python:bookworm).
+RUN groupadd -r render && groupadd -rf video
+
+# sccache
+RUN curl -L "https://github.com/mozilla/sccache/releases/download/${SCCACHE_VERSION}/sccache-${SCCACHE_VERSION}-x86_64-unknown-linux-musl.tar.gz" \
+    | tar xz --strip-components=1 -C /usr/local/bin --wildcards '*/sccache' \
+    && sccache --version
+
+# uv
+RUN curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR="/usr/local/bin" sh \
+    && uv --version
+
+# ROCm environment variables. ROCm SDK is installed by the CI workflow at
+# runtime; these paths point to where the pip wheel will land so downstream
+# steps see hipcc/amd_smi without an extra export.
+ENV ROCM_PATH=/usr/local/lib/python3.12/site-packages/_rocm_sdk_devel
+ENV PATH=/usr/local/lib/python3.12/site-packages/_rocm_sdk_devel/bin:$PATH
+ENV PYTHONPATH=/usr/local/lib/python3.12/site-packages/_rocm_sdk_core/share/amd_smi
+
+LABEL org.opencontainers.image.description="gfx11 CI image for vLLM wheel builds and kernel tests"
