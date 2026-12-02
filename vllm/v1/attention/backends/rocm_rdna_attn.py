@@ -407,7 +407,12 @@ class RocmRdnaAttentionImpl(TritonAttentionImpl):
             self._reject(f"kernel is fp16 or bf16 only, got {dtype}")
             return False
         # Q is strided when RoPE runs in place on the QKV projection.
-        if not (kwargs["q"].is_contiguous() and kwargs["out"].is_contiguous()):
+        out = kwargs["out"]
+        # Token rows of the output at any stride that keeps them apart.
+        out_fits = out.is_contiguous() or (
+            out[0].is_contiguous() and out.stride(0) >= out[0].numel()
+        )
+        if not (kwargs["q"].is_contiguous() and out_fits):
             self._reject("query or output is not contiguous")
             return False
         if kv_cache.dtype != dtype:
