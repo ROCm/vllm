@@ -152,6 +152,7 @@ def _check_experts(
     topk: int = 2,
     on_input: bool = False,
     dtype: torch.dtype = torch.bfloat16,
+    activation: MoEActivation = MoEActivation.SILU,
 ):
     set_random_seed(0)
     device = torch.device("cuda")
@@ -165,6 +166,7 @@ def _check_experts(
         hidden_dim=K,
         intermediate_size=N,
         in_dtype=dtype,
+        activation=activation,
     )
     layer = types.SimpleNamespace(moe_config=moe_config)
     w13_p, w2_p, c13, c2, zp13, zp2, *_ = _process_weights_aiter_rdna(
@@ -199,6 +201,7 @@ def _check_experts(
             topk_ids=topk_ids,
             global_num_experts=E,
             apply_router_weights_on_input=on_input,
+            activation=activation,
         )
         out = kernel.apply(
             hidden_states=x_in,
@@ -208,7 +211,7 @@ def _check_experts(
             topk_ids=ids_in,
             global_num_experts=E,
             expert_map=None,
-            activation=MoEActivation.SILU,
+            activation=activation,
             apply_router_weight_on_input=on_input,
         )
     assert torch.equal(out[m:], torch.zeros_like(out[m:]))
@@ -239,6 +242,16 @@ def test_aiter_rdna_experts(
     VLLM_MOE_SKIP_PADDING: expert ids -1, weights 0 and NaN activations. They
     must not change the real rows and come out as zeros."""
     _check_experts(m, group_size, make_weights, pad, dtype=dtype)
+
+
+@needs_aiter_rdna
+@pytest.mark.parametrize("m", [1, 5, 64])
+@pytest.mark.parametrize("group_size", [32, 128])
+def test_aiter_rdna_experts_gelu(m: int, group_size: int):
+    """Activations other than SiLU (Gemma 4 uses GELU-tanh) run between the
+    GEMMs, on w13 without the gate/up tile order. The torch_experts reference
+    has GELU but not GELU-tanh; both take the same path here."""
+    _check_experts(m, group_size, _awq_weights, 2, activation=MoEActivation.GELU)
 
 
 @needs_aiter_rdna
