@@ -2995,16 +2995,25 @@ class rocm_aiter_ops:
         lda: int,
         batch_sizes: tuple[int, ...],
         ldb: int | None = None,
+        ldd: int | None = None,
     ) -> bool:
         """Whether hipBLASLt has a W4A16 kernel on this GPU for an [N, K] int4
-        weight with row stride `lda` (in int4 elements) and activations with
-        row stride `ldb` (in elements, K when None) at every batch size in
-        `batch_sizes`. The plans found stay cached for `hipb_w4a16_mm`."""
+        weight with row stride `lda` (in int4 elements), activations with row
+        stride `ldb` and an output with row stride `ldd` (in elements, K and N
+        when None) at every batch size in `batch_sizes`. The plans found stay cached for `hipb_w4a16_mm`."""
         import aiter
 
         _ensure_hipb_mm_extension_initialized()
         return aiter.hipb_w4a16_is_supported(
-            dtype, n, k, group_size, has_zp, lda=lda, batch_sizes=batch_sizes, ldb=ldb
+            dtype,
+            n,
+            k,
+            group_size,
+            has_zp,
+            lda=lda,
+            batch_sizes=batch_sizes,
+            ldb=ldb,
+            ldd=ldd,
         )
 
     @staticmethod

@@ -11,13 +11,16 @@ through AITER.
 
 Weight rows use the gfx115x row stride of `padded_row_stride_bytes` (an odd
 multiple of 128 B, as RDNAHybrid's), and so do the activation rows of prefill
-batches; outputs, scales and zero-points stay dense. The
+batches. This kernel hands AITER a dense output; in compiled prefill graphs
+AiterW4A16OutputRowPadPass row-pads it where every reader honours strides.
+Scales and zero-points stay dense. The
 zero-points are handed over as vLLM packs them: [ceil(N/8), K/G] int32 words
 with row n in nibble n % 8.
 """
 
 import torch
 
+from vllm import envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import get_current_vllm_config_or_none
 from vllm.logger import init_logger
@@ -131,6 +134,18 @@ def pad_activation_rows(x: torch.Tensor) -> torch.Tensor:
     return buf[:, :k]
 
 
+def pads_output_rows() -> bool:
+    """Whether AiterW4A16OutputRowPadPass may row-pad this kernel's output."""
+    return pads_activation_rows() and envs.VLLM_ROCM_W4A16_PAD_OUTPUT
+
+
+def output_row_elems(n: int, elem_bytes: int) -> int:
+    """Row stride in elements of a row-padded [M, N] output."""
+    if not pads_output_rows():
+        return n
+    return padded_row_stride_bytes(n * elem_bytes) // elem_bytes
+
+
 def _caches_dense_prefill() -> bool:
     """Whether the user asked RDNAHybrid to cache a dense prefill copy, which
     beats this kernel for prefill (and wvSplitK_int4_g for decode)."""
@@ -196,16 +211,23 @@ class AiterW4A16LinearKernel(MPLinearKernel):
                 "rdna_hybrid_w4a16_prefill_dequant=enable keeps the layer on "
                 "RDNAHybridW4A16LinearKernel",
             )
+        elem_bytes = c.act_type.itemsize
         try:
-            supported = rocm_aiter_ops.hipb_w4a16_is_supported(
-                c.act_type,
-                N,
-                K,
-                c.group_size,
-                c.zero_points,
-                2 * weight_row_bytes(K),
-                _batch_buckets(),
-                activation_row_elems(K, c.act_type.itemsize),
+            # Activations and output are dense or row-padded per graph.
+            supported = all(
+                rocm_aiter_ops.hipb_w4a16_is_supported(
+                    c.act_type,
+                    N,
+                    K,
+                    c.group_size,
+                    c.zero_points,
+                    2 * weight_row_bytes(K),
+                    _batch_buckets(),
+                    ldb,
+                    ldd,
+                )
+                for ldb in {K, activation_row_elems(K, elem_bytes)}
+                for ldd in {N, output_row_elems(N, elem_bytes)}
             )
         except Exception as e:
             # A broken AITER install (JIT build, kernel table) must not stop
