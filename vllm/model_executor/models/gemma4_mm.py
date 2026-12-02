@@ -758,6 +758,20 @@ class Gemma4MultiModalProcessor(BaseMultiModalProcessor[Gemma4ProcessingInfo]):
                 "image_position_ids"
             )
 
+        if (
+            os.environ.get("HYPERLOOM_GEMMA4_TRIM_VISION_PADDING", "0") == "1"
+            and "pixel_position_ids" in processed_data
+        ):
+            from .gemma4_vision_padding import trim_image_padding
+
+            processed_data["pixel_values"], processed_data["pixel_position_ids"] = (
+                trim_image_padding(
+                    processed_data["pixel_values"],
+                    processed_data["pixel_position_ids"],
+                    self.info.get_hf_config().vision_config.pooling_kernel_size,
+                )
+            )
+
         if "input_features" in processed_data:
             # Unpad per-item so each item's cache entry is
             # self-contained. The batched() field config in
