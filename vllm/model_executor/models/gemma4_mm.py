@@ -1118,6 +1118,13 @@ class Gemma4ForConditionalGeneration(
                     "Fused %d Gemma4 vision RMSNorm modules",
                     fuse_vision_rms_norms(self.vision_tower),
                 )
+            if os.environ.get("HYPERLOOM_GEMMA4_FUSED_VISION_MLP", "0") == "1":
+                from .gemma4_vision_mlp import fuse_vision_mlps
+
+                logger.info(
+                    "Fused %d Gemma4 vision MLP modules",
+                    fuse_vision_mlps(self.vision_tower),
+                )
             self.embed_vision = Gemma4MultimodalEmbedder(
                 config.vision_config,
                 config.text_config,
