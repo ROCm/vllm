@@ -1979,7 +1979,7 @@ def test_attention_scope_window_and_ssum_suffixes(monkeypatch):
     """W and Ssum appear only when set; existing labels are unchanged."""
     import vllm.v1.utils as vu
 
-    names = []
+    names: list[str] = []
     monkeypatch.setattr(vu, "record_function_or_nullcontext", names.append)
     base = dict(
         backend_name="X",
