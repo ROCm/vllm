@@ -6,7 +6,10 @@ import torch
 
 import vllm
 from tests.compile.backend import TestBackend
-from vllm.compilation.passes.utility import aiter_w4a16_dense_decode
+from vllm.compilation.passes.utility import (
+    aiter_w4a16_dense_decode,
+    aiter_w4a16_output_pad,
+)
 from vllm.compilation.passes.utility.aiter_w4a16_dense_decode import (
     AiterW4A16DenseDecodePass,
 )
@@ -94,40 +97,45 @@ class OutputModel(torch.nn.Module):
         self.opaque_reader = opaque_reader
 
     def forward(self, h):
-        # As AiterW4A16LinearKernel hands the GEMM its output.
-        out = h.new_empty((h.shape[0], STRIDE))[:, :K]
+        # As AITER's hipb_w4a16_mm allocates the output of its GEMM.
+        out = h.new_empty((h.shape[0], K))
         torch.ops.vllm.test_w4a16_output_pad_gemm_out(h * 2, out)
         if self.opaque_reader:
             return torch.ops.vllm.test_w4a16_output_pad_reader(out)
         return out * 3
 
 
+def test_output_pad_range():
+    """Only prefill graphs get row-padded outputs."""
+    pass_ = AiterW4A16OutputRowPadPass(VllmConfig())
+    assert pass_.is_applicable_for_range(Range(MAX_DENSE_ACTIVATION_M + 1, 8192))
+    assert not pass_.is_applicable_for_range(Range(1, MAX_DENSE_ACTIVATION_M))
+
+
 @pytest.mark.parametrize(
-    ("compile_range", "opaque_reader", "width"),
-    [
-        (Range(MAX_DENSE_ACTIVATION_M + 1, 8192), False, STRIDE),
-        (Range(MAX_DENSE_ACTIVATION_M + 1, 8192), True, K),
-        (Range(1, MAX_DENSE_ACTIVATION_M), False, K),
-    ],
-    ids=["prefill-aten-reader", "prefill-opaque-reader", "decode"],
+    ("opaque_reader", "stride_aware", "width"),
+    [(False, False, STRIDE), (True, False, K), (True, True, STRIDE)],
+    ids=["aten-reader", "opaque-reader", "stride-aware-reader"],
 )
 def test_output_rows(
-    compile_range, opaque_reader, width, monkeypatch: pytest.MonkeyPatch
+    opaque_reader, stride_aware, width, monkeypatch: pytest.MonkeyPatch
 ):
-    """The output stays row-padded only in prefill graphs whose readers are
-    all ATen ops."""
+    """The output is row-padded only when all its readers are ATen ops or
+    custom ops known to take a row stride."""
     torch.set_default_device(DEVICE_TYPE)
-    monkeypatch.setattr(aiter_w4a16_dense_decode, "_gemm_op", lambda: WIDE_GEMM)
-    monkeypatch.setattr(
-        "vllm.compilation.passes.utility.aiter_w4a16_output_pad._gemm_op",
-        lambda: WIDE_GEMM,
-    )
+    torch.set_default_dtype(torch.float32)
+    monkeypatch.setattr(aiter_w4a16_output_pad, "_gemm_op", lambda: WIDE_GEMM)
+    if stride_aware:
+        monkeypatch.setitem(
+            aiter_w4a16_output_pad.STRIDE_AWARE_READERS,
+            "vllm::test_w4a16_output_pad_reader",
+            ("x",),
+        )
     vllm_config = VllmConfig(
         compilation_config=CompilationConfig(mode=CompilationMode.VLLM_COMPILE)
     )
     with vllm.config.set_current_vllm_config(vllm_config):
         backend = TestBackend(AiterW4A16OutputRowPadPass(vllm_config))
-        backend.range = compile_range
         model = OutputModel(opaque_reader)
         h = torch.rand(7, K)
         torch._dynamo.mark_dynamic(h, 0)
@@ -135,6 +143,7 @@ def test_output_rows(
         actual = torch.compile(model, backend=backend)(h)
 
     torch.testing.assert_close(actual, expected)
+    # K float32 columns are 256 B; the smallest odd multiple of 128 B is 384 B.
     buffers = [
         node.args[0][1]
         for node in backend.graph_post_pass.nodes

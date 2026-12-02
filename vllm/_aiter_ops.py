@@ -3035,14 +3035,12 @@ class rocm_aiter_ops:
         group_size: int,
         has_zp: bool,
         bias: torch.Tensor | None = None,
-        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """`x @ dequant(w_q).T + bias` for [N, K//2] int4 weights in K order,
-        written into `out` ([M, N], rows may be padded) when given."""
+        """`x @ dequant(w_q).T + bias` for [N, K//2] int4 weights in K order."""
         from aiter import hipb_w4a16_mm
 
         _ensure_hipb_mm_extension_initialized()
-        return hipb_w4a16_mm(x, w_q, scale, group_size, has_zp, bias=bias, out=out)
+        return hipb_w4a16_mm(x, w_q, scale, group_size, has_zp, bias=bias)
 
     @staticmethod
     def triton_gemm_a8w8_blockscale(

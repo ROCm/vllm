@@ -133,7 +133,9 @@ class PostGradPassManager(CustomGraphPass):  # type: ignore[misc]
         VllmInductorPass.dump_prefix += 1
 
         # After lowering, so it sees which IR ops became opaque kernels.
-        if self.aiter_w4a16_output_pad is not None:
+        if self.aiter_w4a16_output_pad is not None and (
+            self.aiter_w4a16_output_pad.is_applicable_for_range(compile_range)
+        ):
             self.aiter_w4a16_output_pad(graph)
             VllmInductorPass.dump_prefix += 1
 
@@ -243,7 +245,13 @@ class PostGradPassManager(CustomGraphPass):  # type: ignore[misc]
                 )
 
                 self.passes += [AiterW4A16DenseDecodePass(config)]
-                self.aiter_w4a16_output_pad = AiterW4A16OutputRowPadPass(config)
+                # The output is handed to the next op as a view, so it stays
+                # dense when TP/PP would send it to a collective.
+                if aiter_w4a16.pads_output_rows() and (
+                    config.parallel_config.tensor_parallel_size == 1
+                    and config.parallel_config.pipeline_parallel_size == 1
+                ):
+                    self.aiter_w4a16_output_pad = AiterW4A16OutputRowPadPass(config)
 
             self.ir_lowering = VllmIRLoweringPass(config)
             self.clone_elimination = UnsafeCloneEliminationPass(config)

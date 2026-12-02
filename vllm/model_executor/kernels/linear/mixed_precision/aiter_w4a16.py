@@ -11,7 +11,9 @@ through AITER.
 
 Weight rows use the gfx115x row stride of `padded_row_stride_bytes` (an odd
 multiple of 128 B, as RDNAHybrid's), and so do the activation rows of prefill
-batches and the output rows; scales and zero-points stay dense. The
+batches. This kernel hands AITER a dense output; in compiled prefill graphs
+AiterW4A16OutputRowPadPass row-pads it where every reader honours strides.
+Scales and zero-points stay dense. The
 zero-points are handed over as vLLM packs them: [ceil(N/8), K/G] int32 words
 with row n in nibble n % 8.
 """
@@ -132,21 +134,14 @@ def pad_activation_rows(x: torch.Tensor) -> torch.Tensor:
     return buf[:, :k]
 
 
-def output_row_elems(n: int, elem_bytes: int) -> int:
-    """Row stride in elements of the [M, N] output: padded on gfx115x, dense
-    elsewhere.
+def pads_output_rows() -> bool:
+    """Whether AiterW4A16OutputRowPadPass may row-pad this kernel's output."""
+    return pads_activation_rows() and envs.VLLM_ROCM_W4A16_PAD_OUTPUT
 
-    Only compiled prefill graphs use it, where AiterW4A16OutputRowPadPass
-    checks that every reader honours strides. It stays dense when TP/PP would
-    send the output to a collective, which needs contiguous tensors.
-    """
-    if not (_on_gfx115x() and envs.VLLM_ROCM_W4A16_PAD_OUTPUT):
-        return n
-    vllm_config = get_current_vllm_config_or_none()
-    if vllm_config is not None and (
-        vllm_config.parallel_config.tensor_parallel_size > 1
-        or vllm_config.parallel_config.pipeline_parallel_size > 1
-    ):
+
+def output_row_elems(n: int, elem_bytes: int) -> int:
+    """Row stride in elements of a row-padded [M, N] output."""
+    if not pads_output_rows():
         return n
     return padded_row_stride_bytes(n * elem_bytes) // elem_bytes
 
@@ -294,9 +289,6 @@ class AiterW4A16LinearKernel(MPLinearKernel):
                 lambda x: scale[-zp_bytes:].view(torch.int32).view(zp_shape),
             )
         layer.register_buffer(self.SCALE_BUFFER_NAME, scale, persistent=False)
-        # Fixed here, where the config that selected the kernel is current.
-        N = getattr(layer, self.w_q_name).shape[0]
-        self.out_row_elems = output_row_elems(N, c.act_type.itemsize)
 
     def apply_weights(
         self,
@@ -306,19 +298,12 @@ class AiterW4A16LinearKernel(MPLinearKernel):
     ) -> torch.Tensor:
         c = self.config
         w_q = getattr(layer, self.w_q_name)
-        x_2d = pad_activation_rows(x.reshape(-1, x.shape[-1]))
-        n = w_q.shape[0]
-        out = None
-        if self.out_row_elems != n and torch.compiler.is_compiling():
-            # No copy: the GEMM writes the rows `out_row_elems` apart.
-            out = x_2d.new_empty((x_2d.shape[0], self.out_row_elems))[:, :n]
         output = rocm_aiter_ops.hipb_w4a16_mm(
-            x_2d,
+            pad_activation_rows(x.reshape(-1, x.shape[-1])),
             w_q,
             getattr(layer, self.SCALE_BUFFER_NAME),
             c.group_size,
             c.zero_points,
             bias,
-            out,
         )
-        return output.reshape(x.shape[:-1] + (n,))
+        return output.reshape(x.shape[:-1] + (w_q.shape[0],))
