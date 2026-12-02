@@ -3,6 +3,7 @@
 """RDNA decode and prefill attention: accuracy against a reference, and
 fallback to Triton for unsupported calls."""
 
+import contextlib
 import functools
 import itertools
 from pathlib import Path
@@ -1972,3 +1973,172 @@ def test_mm_ranges_decode_decision(future_keys, ranges, reach, clamp, nseq, reas
         assert "multimodal" not in impl._rejected
     else:
         assert reason in impl._rejected
+
+
+def test_attention_scope_window_and_ssum_suffixes(monkeypatch):
+    """W and Ssum appear only when set; existing labels are unchanged."""
+    import vllm.v1.utils as vu
+
+    names: list[str] = []
+    monkeypatch.setattr(vu, "record_function_or_nullcontext", names.append)
+    base = dict(
+        backend_name="X",
+        batch_size=2,
+        max_query_len=1,
+        max_seq_len=9,
+        num_heads=4,
+        head_size=8,
+        num_kv_heads=2,
+        dtype=torch.float16,
+        is_causal=True,
+    )
+    vu.create_attention_profiler_scope(**base)
+    vu.create_attention_profiler_scope(**base, sliding_window=0, sum_seq_len=None)
+    vu.create_attention_profiler_scope(**base, sliding_window=4, sum_seq_len=7)
+    plain = "attn_causal B=2 Q=1 S=9 H=4 D=8 KV_H=2 DT=float16 BE=X"
+    assert names == [plain, plain, plain + " W=4 Ssum=7"]
+
+
+def _decode_scope_setup(monkeypatch, seq_lens_cpu, window, max_query_len=1):
+    """An impl whose decode kernel records whether it ran inside exactly one
+    scope, metadata for 3 decodes of S 1000/1500/3000 (max_seq_len 3500,
+    an upper bound), and the labels."""
+    import types
+
+    import vllm.v1.attention.backends.rocm_rdna_attn as rdna
+    import vllm.v1.utils as vu
+    from vllm.v1.kv_cache_interface import KVQuantMode
+
+    open_scopes, names, inside = [], [], []
+
+    @contextlib.contextmanager
+    def record(name):
+        names.append(name)
+        open_scopes.append(name)
+        yield
+        open_scopes.pop()
+
+    monkeypatch.setattr(rdna, "profiler_scopes_enabled", lambda: True)
+    monkeypatch.setattr(vu, "record_function_or_nullcontext", record)
+    impl = _impl()
+    impl.head_size, impl.num_heads, impl.num_kv_heads = HEAD_DIM, HQ, HKV
+    impl.scale, impl.logits_soft_cap, impl.kernel_calls = HEAD_DIM**-0.5, 0, 0
+    impl.sliding_window = window
+    impl.alibi_slopes = impl.sinks = None
+    impl.chunk_lookback, impl._kv_quant_mode = -1, KVQuantMode.NONE
+    impl._rejected = None
+    module = types.SimpleNamespace(
+        decode_attn=lambda *args: inside.append(len(open_scopes) == 1)
+    )
+    impl._prepare = lambda kv_cache, **kwargs: (module, (None,) * 4)
+    md = rdna.RocmRdnaMetadata.__new__(rdna.RocmRdnaMetadata)
+    for name, value in {
+        "num_actual_tokens": 3 * max_query_len,
+        "seq_lens": torch.tensor([1000, 1500, 3000]),
+        "seq_lens_cpu": seq_lens_cpu,
+        "max_seq_len": 3500,
+        "block_table": torch.zeros(3, 1, dtype=torch.int32),
+        "max_query_len": max_query_len,
+        "causal": True,
+        "mm_prefix_range_tensor": None,
+        "mm_future_keys": False,
+        "mm_reach": -1,
+        "mm_ranges_decode": None,
+        "rswa_prefix_lens": None,
+    }.items():
+        setattr(md, name, value)
+    return impl, md, names, inside
+
+
+_SCOPE_TAIL = " H=32 D=256 KV_H=16 DT=float16 BE=ROCM_RDNA_ATTN"
+
+
+@pytest.mark.parametrize(
+    "window, max_query_len, host, expected",
+    [
+        (None, 1, True, " S=3000" + _SCOPE_TAIL + " Ssum=5500"),
+        ((1023, 0), 1, True, " S=3000" + _SCOPE_TAIL + " W=1024 Ssum=3048"),
+        ((1023, 0), 4, True, " S=3000" + _SCOPE_TAIL + " W=1024 Ssum=3054"),
+        (None, 1, False, " S=3500" + _SCOPE_TAIL),
+    ],
+    ids=["full", "window", "window_spec_verify", "no_host_lens"],
+)
+def test_decode_attn_profiler_scope(monkeypatch, window, max_query_len, host, expected):
+    """A pure decode batch launches inside one attn_causal scope: S is the
+    largest host seq len, Ssum the keys each sequence's window reads; without
+    host seq lens, S is max_seq_len and Ssum is left out."""
+    import types
+
+    seq_lens_cpu = torch.tensor([1000, 1500, 3000]) if host else None
+    impl, md, names, inside = _decode_scope_setup(
+        monkeypatch, seq_lens_cpu, window, max_query_len
+    )
+    q = torch.zeros(3 * max_query_len, HQ, HEAD_DIM, dtype=torch.float16)
+    impl.forward(types.SimpleNamespace(), q, q, q, torch.empty(0), md, q.clone())
+    assert names == [f"attn_causal B=3 Q={max_query_len}" + expected]
+    assert inside == [True]
+
+
+def test_single_decode_scope_has_no_ssum(monkeypatch):
+    """One sequence: S alone gives the keys."""
+    impl, md, names, _ = _decode_scope_setup(monkeypatch, torch.tensor([129, 7]), None)
+    kwargs = _decode_kwargs(impl, nseq=1)
+    with impl._decode_scope(kwargs, md, exact_lens=False):
+        pass
+    assert names == ["attn_causal B=1 Q=1 S=129" + _SCOPE_TAIL]
+
+
+def _decode_kwargs(impl, nseq):
+    return {
+        "q": torch.zeros(nseq, HQ, HEAD_DIM, dtype=torch.float16),
+        "seqused_k": torch.zeros(nseq),
+        "max_seqlen_q": 1,
+        "window_size": impl.sliding_window,
+        "alibi_slopes": None,
+        "sinks": None,
+        "softcap": 0,
+        "causal": True,
+        "kv_quant_mode": impl._kv_quant_mode,
+    }
+
+
+@pytest.mark.parametrize("host", [True, False], ids=["host_lens", "no_host_lens"])
+def test_mixed_decode_scope_counts_only_the_decodes(monkeypatch, host):
+    """In a mixed batch max_seq_len covers the prefills: without host seq lens
+    the decodes get no scope; with them, only the leading decodes count."""
+    import types
+
+    if not torch.cuda.is_available():
+        pytest.skip("the mixed path launches on a side stream")
+    seq_lens_cpu = torch.tensor([200, 300, 4000]) if host else None
+    impl, md, names, inside = _decode_scope_setup(
+        monkeypatch, seq_lens_cpu, None, max_query_len=5
+    )
+    impl.prefill_calls = 0
+    impl._prepare_prefill = lambda *args, **kwargs: lambda: None
+    # Two decodes, then a 5-token prefill.
+    md.num_actual_tokens, md.num_decodes, md.num_decode_tokens = 7, 2, 2
+    md.max_seq_len = 4000
+    q = torch.zeros(7, HQ, HEAD_DIM, dtype=torch.float16, device="cuda")
+    impl.forward(types.SimpleNamespace(), q, q, q, torch.empty(0), md, q.clone())
+    assert impl.prefill_calls == 1
+    if host:
+        assert names == ["attn_causal B=2 Q=1 S=300" + _SCOPE_TAIL + " Ssum=500"]
+        assert inside == [True]
+    else:
+        assert names == [] and inside == [False]
+
+
+def test_decode_scope_off_builds_no_label(monkeypatch):
+    """With scopes off no label is built and no scope opens."""
+    import vllm.v1.attention.backends.rocm_rdna_attn as rdna
+
+    monkeypatch.setattr(rdna, "profiler_scopes_enabled", lambda: False)
+    monkeypatch.setattr(
+        rdna,
+        "create_attention_profiler_scope",
+        lambda **kw: pytest.fail("label built with scopes off"),
+    )
+    assert isinstance(
+        _impl()._decode_scope({}, None, exact_lens=False), contextlib.nullcontext
+    )

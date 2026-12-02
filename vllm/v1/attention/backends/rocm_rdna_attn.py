@@ -8,7 +8,9 @@ csrc/rocm/rdna_prefill_attn.cu, on TRITON_ATTN's KV cache. Anything
 the kernels do not support runs TRITON_ATTN.
 """
 
+import contextlib
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field, fields
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
@@ -51,6 +53,7 @@ from vllm.v1.attention.ops.rocm_rdna_hip import (
     variant_for,
 )
 from vllm.v1.kv_cache_interface import KVCacheLayout, KVQuantMode
+from vllm.v1.utils import create_attention_profiler_scope, profiler_scopes_enabled
 
 if TYPE_CHECKING:
     from vllm.platforms.interface import DeviceCapability
@@ -167,7 +170,7 @@ class RocmRdnaMetadata(TritonAttentionMetadata):
     plan."""
 
     query_start_loc_cpu: torch.Tensor | None = None
-    # Upper bounds; they only balance the plan.
+    # Upper bounds; they only balance the plan and label profiler scopes.
     seq_lens_cpu: torch.Tensor | None = None
     # Leading decodes of one query length.
     num_decodes: int = 0
@@ -548,7 +551,7 @@ class RocmRdnaAttentionImpl(TritonAttentionImpl):
             built = self._prepare(kv_cache, **args)
             if built is not None:
                 self.kernel_calls += 1
-                self._launch(built, kv_cache, args)
+                self._launch(built, kv_cache, args, attn_metadata, exact_lens=False)
                 return output
         elif self._serve_mixed(kv_cache, attn_metadata, args) or self._serve_prefill(
             kv_cache, attn_metadata, args
@@ -588,7 +591,7 @@ class RocmRdnaAttentionImpl(TritonAttentionImpl):
         side = _side_stream(main.device)
         side.wait_stream(main)
         with torch.cuda.stream(side):
-            self._launch(built, kv_cache, decodes)
+            self._launch(built, kv_cache, decodes, md, exact_lens=True)
         launch_prefills()
         main.wait_stream(side)
         return True
@@ -757,20 +760,66 @@ class RocmRdnaAttentionImpl(TritonAttentionImpl):
         variant, _, device_plan, head_group, device_starts = cached
         return variant, device_plan, head_group, device_starts
 
-    def _launch(self, built: _Built, kv_cache: torch.Tensor, kwargs: dict) -> None:
+    def _decode_scope(
+        self, kwargs: dict, md: TritonAttentionMetadata, exact_lens: bool
+    ) -> AbstractContextManager:
+        """Profiler scope for one decode launch, from host metadata only.
+
+        Without host seq lens, md.max_seq_len stands in for S unless
+        `exact_lens`: in a mixed batch it also covers the prefills.
+        """
+        if not profiler_scopes_enabled():
+            return contextlib.nullcontext()
+        nseq = kwargs["seqused_k"].shape[0]
+        m = kwargs["max_seqlen_q"]
+        win = self._served_window(kwargs) or 0
+        seq_lens_cpu = getattr(md, "seq_lens_cpu", None)
+        sum_seq_len = None
+        if seq_lens_cpu is not None:
+            lens = seq_lens_cpu[:nseq].tolist()
+            max_seq_len = max(lens, default=0)
+            if nseq > 1:
+                sum_seq_len = sum(min(s, win + m - 1) if win else s for s in lens)
+        elif exact_lens:
+            return contextlib.nullcontext()
+        else:
+            max_seq_len = md.max_seq_len
+        return create_attention_profiler_scope(
+            backend_name="ROCM_RDNA_ATTN",
+            batch_size=nseq,
+            max_query_len=m,
+            max_seq_len=max_seq_len,
+            num_heads=self.num_heads,
+            head_size=self.head_size,
+            num_kv_heads=self.num_kv_heads,
+            dtype=kwargs["q"].dtype,
+            is_causal=True,
+            sliding_window=win,
+            sum_seq_len=sum_seq_len,
+        )
+
+    def _launch(
+        self,
+        built: _Built,
+        kv_cache: torch.Tensor,
+        kwargs: dict,
+        md: TritonAttentionMetadata,
+        exact_lens: bool,
+    ) -> None:
         module, (acc, softmax_max, softmax_sum, arrivals) = built
         # Called directly: this runs under CUDA-graph capture.
-        module.decode_attn(
-            kwargs["q"],
-            kv_cache,
-            kwargs["block_table"],
-            kwargs["out"],
-            acc,
-            softmax_max,
-            softmax_sum,
-            arrivals,
-            # A device tensor, so CUDA graphs follow the sequence length.
-            kwargs["seqused_k"],
-            kwargs["softmax_scale"],
-            kwargs.get("mm_ranges_decode"),
-        )
+        with self._decode_scope(kwargs, md, exact_lens):
+            module.decode_attn(
+                kwargs["q"],
+                kv_cache,
+                kwargs["block_table"],
+                kwargs["out"],
+                acc,
+                softmax_max,
+                softmax_sum,
+                arrivals,
+                # A device tensor, so CUDA graphs follow the sequence length.
+                kwargs["seqused_k"],
+                kwargs["softmax_scale"],
+                kwargs.get("mm_ranges_decode"),
+            )
