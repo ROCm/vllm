@@ -132,6 +132,11 @@ class PostGradPassManager(CustomGraphPass):  # type: ignore[misc]
         self.post_cleanup(graph)
         VllmInductorPass.dump_prefix += 1
 
+        # After lowering, so it sees which IR ops became opaque kernels.
+        if self.aiter_w4a16_output_pad is not None:
+            self.aiter_w4a16_output_pad(graph)
+            VllmInductorPass.dump_prefix += 1
+
         # always run fix_functionalization last
         self.fix_functionalization(graph)
         VllmInductorPass.dump_prefix = None  # Cleanup index
@@ -228,12 +233,17 @@ class PostGradPassManager(CustomGraphPass):  # type: ignore[misc]
                 aiter_w4a16,
             )
 
+            self.aiter_w4a16_output_pad: InductorPass | None = None
             if aiter_w4a16.pads_activation_rows():
                 from .utility.aiter_w4a16_dense_decode import (
                     AiterW4A16DenseDecodePass,
                 )
+                from .utility.aiter_w4a16_output_pad import (
+                    AiterW4A16OutputRowPadPass,
+                )
 
                 self.passes += [AiterW4A16DenseDecodePass(config)]
+                self.aiter_w4a16_output_pad = AiterW4A16OutputRowPadPass(config)
 
             self.ir_lowering = VllmIRLoweringPass(config)
             self.clone_elimination = UnsafeCloneEliminationPass(config)
@@ -259,6 +269,8 @@ class PostGradPassManager(CustomGraphPass):  # type: ignore[misc]
         passes.append(self.ir_lowering.uuid())
         passes.append(self.clone_elimination.uuid())
         passes.append(self.post_cleanup.uuid())
+        if self.aiter_w4a16_output_pad is not None:
+            passes.append(self.aiter_w4a16_output_pad.uuid())
         passes.append(self.fix_functionalization.uuid())
 
         # Include the compile range in the uuid to ensure that inductor

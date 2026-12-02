@@ -11,13 +11,14 @@ through AITER.
 
 Weight rows use the gfx115x row stride of `padded_row_stride_bytes` (an odd
 multiple of 128 B, as RDNAHybrid's), and so do the activation rows of prefill
-batches; outputs, scales and zero-points stay dense. The
+batches and the output rows; scales and zero-points stay dense. The
 zero-points are handed over as vLLM packs them: [ceil(N/8), K/G] int32 words
 with row n in nibble n % 8.
 """
 
 import torch
 
+from vllm import envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import get_current_vllm_config_or_none
 from vllm.logger import init_logger
@@ -131,6 +132,25 @@ def pad_activation_rows(x: torch.Tensor) -> torch.Tensor:
     return buf[:, :k]
 
 
+def output_row_elems(n: int, elem_bytes: int) -> int:
+    """Row stride in elements of the [M, N] output: padded on gfx115x, dense
+    elsewhere.
+
+    Only compiled prefill graphs use it, where AiterW4A16OutputRowPadPass
+    checks that every reader honours strides. It stays dense when TP/PP would
+    send the output to a collective, which needs contiguous tensors.
+    """
+    if not (_on_gfx115x() and envs.VLLM_ROCM_W4A16_PAD_OUTPUT):
+        return n
+    vllm_config = get_current_vllm_config_or_none()
+    if vllm_config is not None and (
+        vllm_config.parallel_config.tensor_parallel_size > 1
+        or vllm_config.parallel_config.pipeline_parallel_size > 1
+    ):
+        return n
+    return padded_row_stride_bytes(n * elem_bytes) // elem_bytes
+
+
 def _caches_dense_prefill() -> bool:
     """Whether the user asked RDNAHybrid to cache a dense prefill copy, which
     beats this kernel for prefill (and wvSplitK_int4_g for decode)."""
@@ -196,16 +216,23 @@ class AiterW4A16LinearKernel(MPLinearKernel):
                 "rdna_hybrid_w4a16_prefill_dequant=enable keeps the layer on "
                 "RDNAHybridW4A16LinearKernel",
             )
+        elem_bytes = c.act_type.itemsize
         try:
-            supported = rocm_aiter_ops.hipb_w4a16_is_supported(
-                c.act_type,
-                N,
-                K,
-                c.group_size,
-                c.zero_points,
-                2 * weight_row_bytes(K),
-                _batch_buckets(),
-                activation_row_elems(K, c.act_type.itemsize),
+            # Activations and output are dense or row-padded per graph.
+            supported = all(
+                rocm_aiter_ops.hipb_w4a16_is_supported(
+                    c.act_type,
+                    N,
+                    K,
+                    c.group_size,
+                    c.zero_points,
+                    2 * weight_row_bytes(K),
+                    _batch_buckets(),
+                    ldb,
+                    ldd,
+                )
+                for ldb in {K, activation_row_elems(K, elem_bytes)}
+                for ldd in {N, output_row_elems(N, elem_bytes)}
             )
         except Exception as e:
             # A broken AITER install (JIT build, kernel table) must not stop
@@ -267,6 +294,9 @@ class AiterW4A16LinearKernel(MPLinearKernel):
                 lambda x: scale[-zp_bytes:].view(torch.int32).view(zp_shape),
             )
         layer.register_buffer(self.SCALE_BUFFER_NAME, scale, persistent=False)
+        # Fixed here, where the config that selected the kernel is current.
+        N = getattr(layer, self.w_q_name).shape[0]
+        self.out_row_elems = output_row_elems(N, c.act_type.itemsize)
 
     def apply_weights(
         self,
@@ -276,12 +306,19 @@ class AiterW4A16LinearKernel(MPLinearKernel):
     ) -> torch.Tensor:
         c = self.config
         w_q = getattr(layer, self.w_q_name)
+        x_2d = pad_activation_rows(x.reshape(-1, x.shape[-1]))
+        n = w_q.shape[0]
+        out = None
+        if self.out_row_elems != n and torch.compiler.is_compiling():
+            # No copy: the GEMM writes the rows `out_row_elems` apart.
+            out = x_2d.new_empty((x_2d.shape[0], self.out_row_elems))[:, :n]
         output = rocm_aiter_ops.hipb_w4a16_mm(
-            pad_activation_rows(x.reshape(-1, x.shape[-1])),
+            x_2d,
             w_q,
             getattr(layer, self.SCALE_BUFFER_NAME),
             c.group_size,
             c.zero_points,
             bias,
+            out,
         )
-        return output.reshape(x.shape[:-1] + (w_q.shape[0],))
+        return output.reshape(x.shape[:-1] + (n,))

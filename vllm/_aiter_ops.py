@@ -2995,16 +2995,25 @@ class rocm_aiter_ops:
         lda: int,
         batch_sizes: tuple[int, ...],
         ldb: int | None = None,
+        ldd: int | None = None,
     ) -> bool:
         """Whether hipBLASLt has a W4A16 kernel on this GPU for an [N, K] int4
-        weight with row stride `lda` (in int4 elements) and activations with
-        row stride `ldb` (in elements, K when None) at every batch size in
-        `batch_sizes`. The plans found stay cached for `hipb_w4a16_mm`."""
+        weight with row stride `lda` (in int4 elements), activations with row
+        stride `ldb` and an output with row stride `ldd` (in elements, K and N
+        when None) at every batch size in `batch_sizes`. The plans found stay cached for `hipb_w4a16_mm`."""
         import aiter
 
         _ensure_hipb_mm_extension_initialized()
         return aiter.hipb_w4a16_is_supported(
-            dtype, n, k, group_size, has_zp, lda=lda, batch_sizes=batch_sizes, ldb=ldb
+            dtype,
+            n,
+            k,
+            group_size,
+            has_zp,
+            lda=lda,
+            batch_sizes=batch_sizes,
+            ldb=ldb,
+            ldd=ldd,
         )
 
     @staticmethod
@@ -3026,12 +3035,14 @@ class rocm_aiter_ops:
         group_size: int,
         has_zp: bool,
         bias: torch.Tensor | None = None,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """`x @ dequant(w_q).T + bias` for [N, K//2] int4 weights in K order."""
+        """`x @ dequant(w_q).T + bias` for [N, K//2] int4 weights in K order,
+        written into `out` ([M, N], rows may be padded) when given."""
         from aiter import hipb_w4a16_mm
 
         _ensure_hipb_mm_extension_initialized()
-        return hipb_w4a16_mm(x, w_q, scale, group_size, has_zp, bias=bias)
+        return hipb_w4a16_mm(x, w_q, scale, group_size, has_zp, bias=bias, out=out)
 
     @staticmethod
     def triton_gemm_a8w8_blockscale(

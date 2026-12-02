@@ -10,6 +10,9 @@ from vllm.compilation.passes.utility import aiter_w4a16_dense_decode
 from vllm.compilation.passes.utility.aiter_w4a16_dense_decode import (
     AiterW4A16DenseDecodePass,
 )
+from vllm.compilation.passes.utility.aiter_w4a16_output_pad import (
+    AiterW4A16OutputRowPadPass,
+)
 from vllm.config import CompilationConfig, CompilationMode, VllmConfig
 from vllm.config.utils import Range
 from vllm.model_executor.kernels.linear.mixed_precision.aiter_w4a16 import (
@@ -28,6 +31,23 @@ def _fake_gemm_out(x: torch.Tensor, out: torch.Tensor) -> None:
 
 direct_register_custom_op("test_w4a16_dense_decode_gemm_out", _fake_gemm_out, ["out"])
 FAKE_GEMM = torch.ops.vllm.test_w4a16_dense_decode_gemm_out.default
+
+
+def _wide_gemm_out(x: torch.Tensor, out: torch.Tensor) -> None:
+    out.copy_(x + 1)
+
+
+def _opaque_reader(x: torch.Tensor) -> torch.Tensor:
+    return x * 3
+
+
+direct_register_custom_op("test_w4a16_output_pad_gemm_out", _wide_gemm_out, ["out"])
+direct_register_custom_op(
+    "test_w4a16_output_pad_reader",
+    _opaque_reader,
+    fake_impl=lambda x: torch.empty_like(x),
+)
+WIDE_GEMM = torch.ops.vllm.test_w4a16_output_pad_gemm_out.default
 
 
 class Model(torch.nn.Module):
@@ -66,3 +86,59 @@ def test_gemm_reads_dense_rows(monkeypatch: pytest.MonkeyPatch):
     torch.testing.assert_close(actual, expected)
     assert backend.op_count(torch.ops.aten.slice_scatter.default, before=True) == 1
     assert backend.op_count(torch.ops.aten.slice_scatter.default) == 0
+
+
+class OutputModel(torch.nn.Module):
+    def __init__(self, opaque_reader: bool) -> None:
+        super().__init__()
+        self.opaque_reader = opaque_reader
+
+    def forward(self, h):
+        # As AiterW4A16LinearKernel hands the GEMM its output.
+        out = h.new_empty((h.shape[0], STRIDE))[:, :K]
+        torch.ops.vllm.test_w4a16_output_pad_gemm_out(h * 2, out)
+        if self.opaque_reader:
+            return torch.ops.vllm.test_w4a16_output_pad_reader(out)
+        return out * 3
+
+
+@pytest.mark.parametrize(
+    ("compile_range", "opaque_reader", "width"),
+    [
+        (Range(MAX_DENSE_ACTIVATION_M + 1, 8192), False, STRIDE),
+        (Range(MAX_DENSE_ACTIVATION_M + 1, 8192), True, K),
+        (Range(1, MAX_DENSE_ACTIVATION_M), False, K),
+    ],
+    ids=["prefill-aten-reader", "prefill-opaque-reader", "decode"],
+)
+def test_output_rows(
+    compile_range, opaque_reader, width, monkeypatch: pytest.MonkeyPatch
+):
+    """The output stays row-padded only in prefill graphs whose readers are
+    all ATen ops."""
+    torch.set_default_device(DEVICE_TYPE)
+    monkeypatch.setattr(aiter_w4a16_dense_decode, "_gemm_op", lambda: WIDE_GEMM)
+    monkeypatch.setattr(
+        "vllm.compilation.passes.utility.aiter_w4a16_output_pad._gemm_op",
+        lambda: WIDE_GEMM,
+    )
+    vllm_config = VllmConfig(
+        compilation_config=CompilationConfig(mode=CompilationMode.VLLM_COMPILE)
+    )
+    with vllm.config.set_current_vllm_config(vllm_config):
+        backend = TestBackend(AiterW4A16OutputRowPadPass(vllm_config))
+        backend.range = compile_range
+        model = OutputModel(opaque_reader)
+        h = torch.rand(7, K)
+        torch._dynamo.mark_dynamic(h, 0)
+        expected = model(h)
+        actual = torch.compile(model, backend=backend)(h)
+
+    torch.testing.assert_close(actual, expected)
+    buffers = [
+        node.args[0][1]
+        for node in backend.graph_post_pass.nodes
+        if node.op == "call_function"
+        and node.target == torch.ops.aten.empty.memory_format
+    ]
+    assert buffers == [width]

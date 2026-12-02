@@ -145,6 +145,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_USE_AITER_LINEAR: bool = True
     VLLM_ROCM_USE_AITER_LINEAR_HIPBMM: bool = False
     VLLM_ROCM_USE_AITER_LINEAR_W4A16: bool = True
+    VLLM_ROCM_W4A16_PAD_OUTPUT: bool = True
     VLLM_ROCM_USE_AITER_MOE: bool = True
     VLLM_ROCM_AITER_MOE_DISPATCH_POLICY: int = 0
     VLLM_ROCM_USE_AITER_MOE_A4W4_DSV4: bool | None = None
@@ -1318,6 +1319,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # By default is enabled.
     "VLLM_ROCM_USE_AITER_LINEAR_W4A16": lambda: (
         os.getenv("VLLM_ROCM_USE_AITER_LINEAR_W4A16", "True").lower() in ("true", "1")
+    ),
+    # Whether aiter's W4A16 GEMM writes its output with row-padded rows on
+    # gfx115x. By default is enabled.
+    "VLLM_ROCM_W4A16_PAD_OUTPUT": lambda: (
+        os.getenv("VLLM_ROCM_W4A16_PAD_OUTPUT", "True").lower() in ("true", "1")
     ),
     # Whether to use aiter moe ops.
     # By default is enabled.

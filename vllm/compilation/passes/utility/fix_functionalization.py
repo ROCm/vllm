@@ -44,6 +44,11 @@ class FixFunctionalizationPass(VllmInductorPass):
                 torch.ops.vllm.rocm_aiter_triton_rotary_embedding.default
             )
 
+        try:
+            aiter_w4a16_gemm = torch.ops.aiter.hipb_w4a16_mm_out.default
+        except AttributeError:  # AITER absent, or without the W4A16 GEMM
+            aiter_w4a16_gemm = None
+
         for node in graph.nodes:
             if not is_func(node, auto_functionalized):
                 continue  # Avoid deep if-elif nesting
@@ -233,6 +238,36 @@ class FixFunctionalizationPass(VllmInductorPass):
                 self.insert_defunctionalized(graph, node)
                 self._remove(node)
 
+            elif at_target == aiter_w4a16_gemm:
+                # The GEMM writes `out` in place. When `out` is a slice of a
+                # row-padded buffer, functionalization also scatters the
+                # result back into that buffer, which is the same write.
+                out = kwargs["out"]
+                result = self.getitem_users(node).get(1)
+                if result is not None and is_func(out, torch.ops.aten.slice.Tensor):
+                    for user in list(result.users):
+                        if (
+                            is_func(user, torch.ops.aten.slice_scatter.default)
+                            and user.args[0] is out.args[0]
+                            and user.args[1] is result
+                            and tuple(user.args[2:]) == tuple(out.args[1:])
+                        ):
+                            user.replace_all_uses_with(out.args[0])
+                            self._remove(user)
+                self.defunctionalize(
+                    graph,
+                    node,
+                    mutated_args={1: "out"},
+                    args=(
+                        "x",
+                        "w_q",
+                        "scale",
+                        "out",
+                        "group_size",
+                        "has_zp",
+                        "int4_encoding",
+                    ),
+                )
             # only used for test_functionalization::TestFunctionWithMutatedArgsAndReturn
             elif (
                 hasattr(torch.ops.vllm, "function_with_mutated_args_and_return")
