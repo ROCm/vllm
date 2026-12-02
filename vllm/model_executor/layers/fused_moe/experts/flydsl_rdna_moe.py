@@ -195,17 +195,18 @@ class AiterRdnaWNA16Experts(mk.FusedMoEExpertsModular):
             1, (_MAX_SPAN_BYTES - 1) // (top_k * widest * workspace2.element_size())
         )
         act = None if self._silu_mul else functools.partial(self.activation, activation)
-        for m0 in range(0, M, chunk):
-            rows = slice(m0, m0 + chunk)
+        tensors = (output, hidden_states, topk_weights, topk_ids)
+        parts = [tensors] if chunk >= M else zip(*(t.split(chunk) for t in tensors))
+        for out, x, weights, ids in parts:
             module.flydsl_rdna_moe(
-                output[rows],
-                hidden_states[rows],
+                out,
+                x,
                 w1,
                 self.w1_scale,
                 w2,
                 self.w2_scale,
-                topk_weights[rows],
-                topk_ids[rows],
+                weights,
+                ids,
                 workspace2,
                 self.block_shape[1],
                 global_num_experts,
