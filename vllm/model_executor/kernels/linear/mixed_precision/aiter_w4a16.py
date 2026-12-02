@@ -10,8 +10,8 @@ weight buffer: a layer this kernel accepts runs both prefill and decode
 through AITER.
 
 Weight rows use the gfx115x row stride of `padded_row_stride_bytes` (an odd
-multiple of 128 B, as RDNAHybrid's); activations, outputs, scales and
-zero-points stay dense. The
+multiple of 128 B, as RDNAHybrid's), and so do the activation rows of prefill
+batches; outputs, scales and zero-points stay dense. The
 zero-points are handed over as vLLM packs them: [ceil(N/8), K/G] int32 words
 with row n in nibble n % 8.
 """
@@ -27,9 +27,14 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.model_executor.parameter import permute_param_layout_
 from vllm.platforms import current_platform
 from vllm.scalar_type import ScalarType, scalar_types
+from vllm.utils.torch_utils import direct_register_custom_op
 
 from .MPLinearKernel import MPLinearKernel, MPLinearLayerConfig
-from .rdna_hybrid_w4a16 import _on_gfx115x, padded_row_stride_bytes
+from .rdna_hybrid_w4a16 import (
+    MAX_SKINNY_BATCH_SIZE,
+    _on_gfx115x,
+    padded_row_stride_bytes,
+)
 
 logger = init_logger(__name__)
 
@@ -37,6 +42,8 @@ logger = init_logger(__name__)
 _DEFAULT_MAX_BATCHED_TOKENS = 8192
 # Probe at least this far: encoder towers can exceed max_num_batched_tokens.
 _MIN_PROBE_M = 1 << 16
+# Decode batches (up to this many rows) keep dense activations.
+MAX_DENSE_ACTIVATION_M = MAX_SKINNY_BATCH_SIZE
 
 
 def _batch_buckets() -> tuple[int, ...]:
@@ -91,6 +98,66 @@ def pad_weight_rows(packed: torch.Tensor) -> torch.Tensor:
     buf = torch.empty((n, stride), dtype=torch.uint8, device=packed.device)
     buf[:, :row_bytes].copy_(packed)
     return buf[:, :row_bytes].view(torch.int8)
+
+
+def activation_row_elems(k: int, elem_bytes: int) -> int:
+    """Row stride in elements of the [M, K] activations: padded on gfx115x,
+    dense elsewhere."""
+    if not _on_gfx115x():
+        return k
+    return padded_row_stride_bytes(k * elem_bytes) // elem_bytes
+
+
+def pad_activation_rows(x: torch.Tensor) -> torch.Tensor:
+    """[M, K] activations with rows `activation_row_elems` apart for prefill
+    batches; decode batches are returned as they are."""
+    m, k = x.shape
+    stride = activation_row_elems(k, x.element_size())
+    if stride == k or m <= MAX_DENSE_ACTIVATION_M:
+        return x
+    buf = x.new_empty((m, stride))
+    buf[:, :k] = x
+    return buf[:, :k]
+
+
+def _aiter_w4a16_apply_impl(
+    x_2d: torch.Tensor,
+    w_q: torch.Tensor,
+    scale: torch.Tensor,
+    group_size: int,
+    has_zp: bool,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Row-pad the prefill activations and run AITER's W4A16 GEMM.
+
+    Registered as a custom op so torch.compile treats it as opaque: the
+    batch-size branch of `pad_activation_rows` stays out of the compiled
+    graph, which serves decode and prefill alike.
+    """
+    return rocm_aiter_ops.hipb_w4a16_mm(
+        pad_activation_rows(x_2d), w_q, scale, group_size, has_zp, bias
+    )
+
+
+def _aiter_w4a16_apply_fake(
+    x_2d: torch.Tensor,
+    w_q: torch.Tensor,
+    scale: torch.Tensor,
+    group_size: int,
+    has_zp: bool,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    return torch.empty(
+        (x_2d.size(0), w_q.size(0)), dtype=x_2d.dtype, device=x_2d.device
+    )
+
+
+direct_register_custom_op(
+    op_name="aiter_w4a16_apply",
+    op_func=_aiter_w4a16_apply_impl,
+    mutates_args=[],
+    fake_impl=_aiter_w4a16_apply_fake,
+)
 
 
 def _caches_dense_prefill() -> bool:
@@ -159,14 +226,19 @@ class AiterW4A16LinearKernel(MPLinearKernel):
                 "RDNAHybridW4A16LinearKernel",
             )
         try:
-            supported = rocm_aiter_ops.hipb_w4a16_is_supported(
-                c.act_type,
-                N,
-                K,
-                c.group_size,
-                c.zero_points,
-                2 * weight_row_bytes(K),
-                _batch_buckets(),
+            # Decode batches are dense, prefill batches row-padded.
+            supported = all(
+                rocm_aiter_ops.hipb_w4a16_is_supported(
+                    c.act_type,
+                    N,
+                    K,
+                    c.group_size,
+                    c.zero_points,
+                    2 * weight_row_bytes(K),
+                    _batch_buckets(),
+                    ldb,
+                )
+                for ldb in {K, activation_row_elems(K, c.act_type.itemsize)}
             )
         except Exception as e:
             # A broken AITER install (JIT build, kernel table) must not stop
@@ -237,7 +309,7 @@ class AiterW4A16LinearKernel(MPLinearKernel):
     ) -> torch.Tensor:
         c = self.config
         w_q = getattr(layer, self.w_q_name)
-        output = rocm_aiter_ops.hipb_w4a16_mm(
+        output = torch.ops.vllm.aiter_w4a16_apply(
             x.reshape(-1, x.shape[-1]),
             w_q,
             getattr(layer, self.SCALE_BUFFER_NAME),
