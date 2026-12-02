@@ -1125,6 +1125,13 @@ class Gemma4ForConditionalGeneration(
                     "Fused %d Gemma4 vision MLP modules",
                     fuse_vision_mlps(self.vision_tower),
                 )
+            if os.environ.get("HYPERLOOM_GEMMA4_MERGE_VISION_MLP", "0") == "1":
+                from .gemma4_vision_merged_mlp import merge_vision_mlps
+
+                logger.info(
+                    "Merged %d Gemma4 vision MLP pairs",
+                    merge_vision_mlps(self.vision_tower),
+                )
             self.embed_vision = Gemma4MultimodalEmbedder(
                 config.vision_config,
                 config.text_config,

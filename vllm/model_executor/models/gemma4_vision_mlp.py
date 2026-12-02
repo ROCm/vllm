@@ -10,11 +10,26 @@ from vllm.triton_utils import tl, tldevice, triton
 
 @triton.jit
 def _clipped_gelu_mul(
-    G, U, Y, GMIN, GMAX, UMIN, UMAX, DMIN, DMAX, SIZE: tl.constexpr, BLOCK: tl.constexpr
+    G,
+    U,
+    Y,
+    GMIN,
+    GMAX,
+    UMIN,
+    UMAX,
+    DMIN,
+    DMAX,
+    SIZE: tl.constexpr,
+    WIDTH: tl.constexpr,
+    GSTRIDE: tl.constexpr,
+    USTRIDE: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
     offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    g = tl.load(G + offsets, offsets < SIZE, 0).to(tl.float32)
-    u = tl.load(U + offsets, offsets < SIZE, 0).to(tl.float32)
+    gidx = (offsets // WIDTH) * GSTRIDE + offsets % WIDTH
+    uidx = (offsets // WIDTH) * USTRIDE + offsets % WIDTH
+    g = tl.load(G + gidx, offsets < SIZE, 0).to(tl.float32)
+    u = tl.load(U + uidx, offsets < SIZE, 0).to(tl.float32)
     g = tl.minimum(
         tl.maximum(g, tl.load(GMIN).to(tl.float32), propagate_nan=tl.PropagateNan.ALL),
         tl.load(GMAX).to(tl.float32),
@@ -39,7 +54,7 @@ def _clipped_gelu_mul(
 
 
 def clipped_gelu_mul(gate, up, gate_min, gate_max, up_min, up_max, down_min, down_max):
-    output = torch.empty_like(gate)
+    output = torch.empty_like(gate, memory_format=torch.contiguous_format)
     _clipped_gelu_mul[(triton.cdiv(gate.numel(), 256),)](
         gate,
         up,
@@ -51,13 +66,30 @@ def clipped_gelu_mul(gate, up, gate_min, gate_max, up_min, up_max, down_min, dow
         down_min,
         down_max,
         gate.numel(),
+        gate.shape[-1],
+        gate.stride(-2) if gate.ndim > 1 else gate.shape[-1],
+        up.stride(-2) if up.ndim > 1 else up.shape[-1],
         256,
         enable_fp_fusion=False,
     )
     return output
 
 
+def _row_contiguous(tensor):
+    return tensor.stride(-1) == 1 and all(
+        tensor.stride(i) == tensor.shape[i + 1] * tensor.stride(i + 1)
+        for i in range(tensor.ndim - 2)
+    )
+
+
 class Gemma4FusedVisionMLP(Gemma4VisionMLP):
+    def _project_gate_up(self, x):
+        gp, up = self.gate_proj, self.up_proj
+        return (
+            gp.linear(torch.clamp(x, gp.input_min, gp.input_max)),
+            up.linear(torch.clamp(x, up.input_min, up.input_max)),
+        )
+
     def forward(self, x):
         projections = (self.gate_proj, self.up_proj, self.down_proj)
         if (
@@ -75,9 +107,8 @@ class Gemma4FusedVisionMLP(Gemma4VisionMLP):
         ):
             return super().forward(x)
         gp, up, dp = projections
-        gate = gp.linear(torch.clamp(x, gp.input_min, gp.input_max))
-        value = up.linear(torch.clamp(x, up.input_min, up.input_max))
-        if not gate.is_contiguous() or not value.is_contiguous():
+        gate, value = self._project_gate_up(x)
+        if not _row_contiguous(gate) or not _row_contiguous(value):
             return super().forward(x)
         activated = clipped_gelu_mul(
             gate,
