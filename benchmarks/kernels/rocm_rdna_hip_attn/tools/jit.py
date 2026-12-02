@@ -104,6 +104,7 @@ class _LaunchArgs(ctypes.Structure):
         ("ml_stride", ctypes.c_int),
         ("cnt_stride", ctypes.c_int),
         ("mm_stride", ctypes.c_int),
+        ("out_stride", ctypes.c_int),
     ]
 
 
@@ -130,6 +131,7 @@ class _PrefillArgs(ctypes.Structure):
         ("num_entries", ctypes.c_int),
         ("bt_stride", ctypes.c_int),
         ("head_group", ctypes.c_int),
+        ("out_stride", ctypes.c_int),
         ("v", ctypes.c_void_p),
         ("q_stride", ctypes.c_int),
         ("k_stride", ctypes.c_int),
@@ -305,6 +307,7 @@ class Jit:
             m.stride(0) if v.batched else 0,
             cnt.stride(0) if v.batched else 0,
             mm_ranges.stride(0) if rows and v.batched else 0,
+            out.stride(0),
         )
         self._launch(ctypes.byref(args))
 
@@ -375,6 +378,7 @@ class JitPrefill:
             plan.size(0) if plan is not None else 0,
             block_table.stride(0) if block_table.dim() == 2 else 0,
             head_group,
+            out.stride(0),
         )
         self._launch(ctypes.byref(args))
 
@@ -424,6 +428,7 @@ class JitPrefill:
             q_stride=q.stride(0),
             k_stride=k.stride(0),
             v_stride=v.stride(0),
+            out_stride=out.stride(0),
         )
         self._launch(ctypes.byref(args))
 
