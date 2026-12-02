@@ -30,8 +30,10 @@ from test_rdna_hybrid_w4a16 import (  # noqa: E402
 )
 
 from vllm.model_executor.kernels.linear.mixed_precision.aiter_w4a16 import (  # noqa: E402
+    MAX_DENSE_ACTIVATION_M,
     AiterW4A16LinearKernel,
     k_order_bytes,
+    pad_activation_rows,
 )
 from vllm.model_executor.kernels.linear.mixed_precision.MPLinearKernel import (  # noqa: E402
     MPLinearLayerConfig,
@@ -142,6 +144,22 @@ def test_process_weights_layout(has_zp, dist_init):
     if has_zp:
         assert layer.weight_zero_point.stride() == (num_groups, 1)
         assert layer.weight_scale.data_ptr() == scale_buf.data_ptr()
+
+
+@pytest.mark.skipif(not _on_gfx115x(), reason="the activation pad is gfx115x only")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("K", [1024, 1280, 1792])
+def test_pad_activation_rows(dtype, K):
+    """Prefill activation rows get the weight rows' stride rule and keep their
+    values; decode batches stay dense."""
+    x = torch.randn((MAX_DENSE_ACTIVATION_M + 1, K), device=device, dtype=dtype)
+    padded = pad_activation_rows(x)
+    assert (padded.stride(0) * x.element_size()) % 256 == 128
+    assert padded.stride(0) - K < 256 // x.element_size()
+    assert torch.equal(padded, x)
+
+    decode = x[:MAX_DENSE_ACTIVATION_M]
+    assert pad_activation_rows(decode).stride(0) == K
 
 
 @pytest.mark.parametrize("layout", ["compressed_tensors", "gptq", "packed_along_n"])
