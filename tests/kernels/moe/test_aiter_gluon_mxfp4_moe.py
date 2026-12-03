@@ -87,9 +87,6 @@ def test_gluon_matches_flydsl(monkeypatch, num_tokens):
     bias = torch.randn(E, device="cuda") * 0.1
     flydsl = _layer("aiter_flydsl_mxfp4_bf16", weights, bias)
     gluon = _layer("aiter_gluon_a8w4", weights, bias)
-    experts = gluon[0].routed_experts.quant_method.moe_kernel.fused_experts
-    # Run the Gluon chain at every size (small batches default to FlyDSL).
-    experts.gluon_min_tokens = 1
     x = torch.randn(num_tokens, D, device="cuda").to(torch.bfloat16)
     logits = torch.randn(num_tokens, E, device="cuda")
     ref = _forward(*flydsl, x, logits).float()

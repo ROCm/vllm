@@ -33,13 +33,14 @@ from vllm.triton_utils import triton
 class AiterGluonMxfp4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
     """Kimi-K3 routed experts on the AITER Gluon a8w4 MoE kernels (gfx1250).
 
-    Batches of at least `gluon_min_tokens` tokens run the Gluon chain; smaller
-    batches and CUDA graph captures (the Gluon "omar" maps still sync with the
-    host) run the FlyDSL kernel with AITER's biased top-k.
+    Eager batches of at least `gluon_min_tokens` tokens run the Gluon chain;
+    CUDA graph captures (decode; the Gluon "omar" maps of the current AITER
+    sync with the host) and empty batches run the FlyDSL kernel with AITER's
+    biased top-k.
     """
 
-    # Gluon vs FlyDSL crossover (K3.1 TP4 layer, graph totals: equal at 1024).
-    gluon_min_tokens: int = 1024
+    # K3.1 TP4 layer, eager: Gluon is ahead of FlyDSL from T=8 to 8192.
+    gluon_min_tokens: int = 1
 
     def __init__(
         self,
@@ -135,10 +136,12 @@ class AiterGluonMxfp4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
 
         # Zero-copy Gluon views of the FlyDSL-layout params: (E, K*16, N/16)
         # weights and (E, K/32, N) n32k4 scales.
-        self.w1_gluon = moe_weight_decode_view(layer.w13_weight)
-        self.w2_gluon = moe_weight_decode_view(layer.w2_weight)
-        self.w1_scale_gluon = layer.w13_weight_scale.view(torch.uint8).transpose(-1, -2)
-        self.w2_scale_gluon = layer.w2_weight_scale.view(torch.uint8).transpose(-1, -2)
+        self.gluon_weights = {
+            "w13": moe_weight_decode_view(layer.w13_weight),
+            "w13_scale": layer.w13_weight_scale.view(torch.uint8).transpose(-1, -2),
+            "w2": moe_weight_decode_view(layer.w2_weight),
+            "w2_scale": layer.w2_weight_scale.view(torch.uint8).transpose(-1, -2),
+        }
 
     def apply(
         self,
@@ -232,9 +235,9 @@ class AiterGluonMxfp4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
         )
         mid_q, mid_scale = moe_gemm_a8w4(
             x_q,
-            self.w1_gluon,
+            self.gluon_weights["w13"],
             x_scale,
-            self.w1_scale_gluon,
+            self.gluon_weights["w13_scale"],
             routing_data=routing_data,
             gather_indx=gather_idx,
             swizzle_mx_scale="GFX1250_SCALE",
@@ -249,9 +252,9 @@ class AiterGluonMxfp4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
         )
         return moe_gemm_a8w4(
             mid_q,
-            self.w2_gluon,
+            self.gluon_weights["w2"],
             mid_scale,
-            self.w2_scale_gluon,
+            self.gluon_weights["w2_scale"],
             routing_data=routing_data,
             scatter_indx=scatter_idx,
             gammas=routing_data.gate_scal,
