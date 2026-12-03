@@ -249,7 +249,7 @@ struct Decode {
       int* __restrict__ counters, OutT* __restrict__ out, const int seqLen,
       int pageIndices, int blockTableWidth, float scale, int cooperative,
       char* __restrict__ lds, const int* __restrict__ mmRanges, int mmCapacity,
-      int outPad) {
+      int outPad, int qPad) {
     (void)cooperative;
     if (blockIdx.x >= kDotGrid) return;
     const int thread = threadIdx.x;
@@ -268,7 +268,7 @@ struct Decode {
       const unsigned qOffset =
           ((unsigned)t * kNumQHeads + (unsigned)qHead) * kHeadDim +
           (unsigned)laneDim;
-      qRegs[t] = *(const fvec*)(q + qOffset);
+      qRegs[t] = *(const fvec*)(q + qOffset + (unsigned)(t * qPad));
     }
 
     float accum[kMaxQueryLen][kDimsPerLane], runMax[kMaxQueryLen],
@@ -701,7 +701,7 @@ struct Decode {
       int* __restrict__ counters, OutT* __restrict__ out, const int seqLen,
       int pageIndices, int blockTableWidth, float scale, int cooperative,
       char* __restrict__ lds, const int* __restrict__ mmRanges, int mmCapacity,
-      int outPad) {
+      int outPad, int qPad) {
     const int thread = threadIdx.x;
     const int lane = thread & (kWaveSize - 1);
     const int wave = __builtin_amdgcn_readfirstlane(thread / kWaveSize);
@@ -752,8 +752,15 @@ struct Decode {
       const int qHead = kvHead * kQHeadsPerKvHead +
                         (rowGroup * kGroupRows + row) / kMaxQueryLen;
       const int token = (rowGroup * kGroupRows + row) % kMaxQueryLen;
+      // A wave that reads one row takes its padding as a scalar.
       qLoads[it] = *(
-          const e8*)(q + ((size_t)token * kNumQHeads + qHead) * kHeadDim + dim);
+          const e8*)(q + ((size_t)token * kNumQHeads + qHead) * kHeadDim + dim +
+                     (unsigned)((kHeadDim % (8 * kWaveSize)
+                                     ? token
+                                     : (rowGroup * kGroupRows +
+                                        __builtin_amdgcn_readfirstlane(row)) %
+                                           kMaxQueryLen) *
+                                qPad));
       if (elem / kHeadDim >= kGroupRows) qLoads[it] = e8{};
     }
     int* const generation =
@@ -1365,15 +1372,16 @@ __global__ __launch_bounds__((Decode<C, kBatched>::kThreads)) void decode_attn(
     int* __restrict__ counters, OutT* __restrict__ out,
     const int* __restrict__ seqLens, int blockTableWidth, float scale,
     int cooperative, DecodeBatch batch, const int* __restrict__ mmRanges,
-    int mmCapacity, int outStride) {
+    int mmCapacity, int outStride, int qStride) {
   using K = Decode<C, kBatched>;
-  // Elements between the output rows of consecutive tokens, past a row.
+  // Elements between the rows of consecutive tokens, past a row.
   const int outPad = outStride - K::kNumQHeads * K::kHeadDim;
+  const int qPad = qStride - K::kNumQHeads * K::kHeadDim;
   __shared__ __attribute__((aligned(16))) char lds[K::kLds];
   if constexpr (kBatched) {
     const int seq = blockIdx.y;
     constexpr int kSeqElems = K::kMaxQueryLen * K::kNumQHeads * K::kHeadDim;
-    q += (size_t)seq * kSeqElems;
+    q += (size_t)seq * K::kMaxQueryLen * qStride;
     out += (size_t)seq * kSeqElems;
     blockTable += (size_t)seq * batch.blockTableStride;
     partialAcc += (size_t)seq * batch.accStride;
@@ -1391,7 +1399,7 @@ __global__ __launch_bounds__((Decode<C, kBatched>::kThreads)) void decode_attn(
     K::template dot_body<OutT>(q, kv, blockTable, partialAcc, partialMax,
                                partialSum, counters, out, seqLen, pageIndices,
                                blockTableWidth, scale, cooperative, lds,
-                               mmRanges, mmCapacity, outPad);
+                               mmRanges, mmCapacity, outPad, qPad);
   } else {
     const int pageIndices = K::wmma_first_pages(blockTable, blockTableWidth);
     if constexpr (kBatched) {
@@ -1401,7 +1409,7 @@ __global__ __launch_bounds__((Decode<C, kBatched>::kThreads)) void decode_attn(
     K::template wmma_body<OutT>(q, kv, blockTable, partialAcc, partialMax,
                                 partialSum, counters, out, seqLen, pageIndices,
                                 blockTableWidth, scale, cooperative, lds,
-                                mmRanges, mmCapacity, outPad);
+                                mmRanges, mmCapacity, outPad, qPad);
   }
 }
 
@@ -1469,7 +1477,7 @@ void launch_decode(const LaunchArgs& a) {
                      static_cast<const elem_t*>(a.kv), a.bt, a.acc, a.m, a.l,
                      a.cnt, static_cast<elem_t*>(a.out), a.seq_lens, a.bt_width,
                      a.scale, cooperative, batch, a.mm_ranges, a.mm_capacity,
-                     a.out_stride);
+                     a.out_stride, a.q_stride);
 }
 
 }  // namespace rdna

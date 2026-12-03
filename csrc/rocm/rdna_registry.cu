@@ -132,16 +132,18 @@ void check_kv_cache(const torch::Tensor& kv_cache, int num_kv_heads,
               " strides ", kv_cache.strides());
 }
 
-// The output: shaped as q, each token's heads contiguous, token rows
-// apart by any stride that keeps them disjoint.
-void check_out(const torch::Tensor& out, const torch::Tensor& q) {
+// Q or the output: (tokens, heads, D) shaped as q, each token's heads
+// contiguous, token rows apart by any stride that keeps them disjoint.
+void check_rows(const torch::Tensor& x, const torch::Tensor& q,
+                const char* name) {
   TORCH_CHECK(
-      out.sizes() == q.sizes() &&
-          (out.is_contiguous() ||
-           (out.stride(2) == 1 && out.stride(1) == out.size(2) &&
-            out.stride(0) >= out.size(1) * out.size(2))),
-      "out must be shaped as q with each token's heads contiguous, got ",
-      out.sizes(), " strides ", out.strides());
+      x.dim() == 3 && x.sizes() == q.sizes() &&
+          (x.is_contiguous() || (x.stride(2) == 1 && x.stride(1) == x.size(2) &&
+                                 x.stride(0) >= x.size(1) * x.size(2))),
+      name,
+      " must be (tokens, heads, D) with each token's heads "
+      "contiguous, got ",
+      x.sizes(), " strides ", x.strides());
 }
 
 void check_device(const torch::Tensor& q,
@@ -253,7 +255,7 @@ void rdna_decode_attn(int64_t config, torch::Tensor& q, torch::Tensor& kv_cache,
               "no ", batched ? "batched " : "", "decode build ", config);
   const DecodeConfig& c = batched ? t.decode_batch[config] : t.decode[config];
   const int maxm = c.max_query_len;
-  TORCH_CHECK(q.is_contiguous(), "q must be contiguous");
+  check_rows(q, q, "q");
   TORCH_CHECK(block_table.scalar_type() == torch::kInt32 &&
                   (block_table.dim() == 1 || block_table.dim() == 2) &&
                   block_table.stride(-1) == 1,
@@ -282,7 +284,7 @@ void rdna_decode_attn(int64_t config, torch::Tensor& q, torch::Tensor& kv_cache,
                   out.scalar_type() == dtype,
               "kernel built for ", dtype, ", got q=", q.scalar_type(),
               " kv_cache=", kv_cache.scalar_type(), " out=", out.scalar_type());
-  check_out(out, q);
+  check_rows(out, q, "out");
   const int hq = c.num_q_heads, hkv = c.num_kv_heads,
             d = static_cast<int>(c.head_dim);
   check_kv_cache(kv_cache, hkv, c.page_size, d);
@@ -351,7 +353,8 @@ void rdna_decode_attn(int64_t config, torch::Tensor& q, torch::Tensor& kv_cache,
                      batched ? (int)m.stride(0) : 0,
                      batched ? (int)cnt.stride(0) : 0,
                      mm_stride,
-                     (int)out.stride(0)});
+                     (int)out.stride(0),
+                     (int)q.stride(0)});
 }
 
 // One sequence, or a batch with a plan; runs outside CUDA graphs, so
@@ -373,7 +376,7 @@ void rdna_prefill_attn(int64_t config, torch::Tensor& q,
       "no prefill build ", config);
   const PrefillConfig& c = t.prefill[config];
   TORCH_CHECK(c.causal, "a non-causal build runs through rdna_encoder_attn");
-  TORCH_CHECK(q.is_contiguous(), "q must be contiguous");
+  check_rows(q, q, "q");
   TORCH_CHECK(
       block_table.scalar_type() == torch::kInt32 && block_table.stride(-1) == 1,
       "block table must be an int32 row, contiguous");
@@ -412,7 +415,7 @@ void rdna_prefill_attn(int64_t config, torch::Tensor& q,
                   out.scalar_type() == dtype,
               "kernel built for ", dtype, ", got q=", q.scalar_type(),
               " kv_cache=", kv_cache.scalar_type(), " out=", out.scalar_type());
-  check_out(out, q);
+  check_rows(out, q, "out");
   const int d = static_cast<int>(c.head_dim);
   check_kv_cache(kv_cache, c.num_kv_heads, c.page_size, d);
   check_device(q, {&kv_cache, &block_table, &out, &partial_o, &partial_ml,
@@ -468,7 +471,9 @@ void rdna_prefill_attn(int64_t config, torch::Tensor& q,
        plan ? (int)plan->size(0) : 0,
        block_table.dim() == 2 ? (int)block_table.stride(0) : 0,
        (int)head_group,
-       (int)out.stride(0)});
+       (int)out.stride(0),
+       nullptr,
+       (int)q.stride(0)});
 }
 
 void rdna_encoder_attn(int64_t config, torch::Tensor& q, torch::Tensor& k,
@@ -498,7 +503,7 @@ void rdna_encoder_attn(int64_t config, torch::Tensor& q, torch::Tensor& k,
   check(q, c.num_q_heads, "q");
   check(k, c.num_kv_heads, "k");
   check(v, c.num_kv_heads, "v");
-  check_out(out, q);
+  check_rows(out, q, "out");
   const auto dtype = c.dtype == Dtype::kBf16 ? at::kBFloat16 : at::kHalf;
   TORCH_CHECK(q.scalar_type() == dtype && k.scalar_type() == dtype &&
                   v.scalar_type() == dtype && out.scalar_type() == dtype,

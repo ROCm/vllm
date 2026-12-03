@@ -282,8 +282,8 @@ def test_built_in_variants_match_reference(unit):
 
 @pytest.mark.parametrize("unit", sorted({_unit(v) for v in hip.variants()}))
 def test_decode_padded_output_rows_match_dense(unit):
-    """Output rows apart by more than their width get the dense output's
-    bits, and nothing is written between them."""
+    """Q and output rows apart by more than their width give the dense
+    tensors' bits, and nothing is written between the output's."""
     _skip_unless_rdna35_or_rdna4()
     for v in hip.variants():
         if _unit(v) != unit:
@@ -296,9 +296,10 @@ def test_decode_padded_output_rows_match_dense(unit):
             seq_lens = torch.tensor(lens, device=q.device, dtype=torch.int32)
             dense = torch.full_like(q, float("nan"))
             padded, padding = _padded_rows(q)
-            for out in (dense, padded):
+            strided_q = _padded_rows(q)[0].copy_(q)
+            for query, out in ((q, dense), (strided_q, padded)):
                 module.decode_attn(
-                    q, kv, block_table, out, *scratch, seq_lens, q.shape[2] ** -0.5
+                    query, kv, block_table, out, *scratch, seq_lens, q.shape[2] ** -0.5
                 )
             torch.accelerator.synchronize()
             assert not dense.isnan().any(), f"{v.name} {lens}"
@@ -423,15 +424,15 @@ def test_unsupported_head_size_falls_back_to_triton():
     assert "head_size 160" in impl._rejected
 
 
-def test_strided_query_falls_back_to_triton():
-    """A strided Q falls back to Triton."""
+def test_query_with_strided_heads_falls_back_to_triton():
+    """A Q whose heads are not contiguous within a token falls back to
+    Triton."""
     from vllm.v1.kv_cache_interface import KVQuantMode
 
     impl = _impl()
     impl._rejected = None
     impl.head_size, impl.num_heads, impl.num_kv_heads = HEAD_DIM, HQ, HKV
-    qkv = torch.empty(2, (HQ + 2 * HKV) * HEAD_DIM, dtype=torch.float16)
-    q = qkv[:, : HQ * HEAD_DIM].view(-1, HQ, HEAD_DIM)
+    q = torch.empty(2, 2 * HQ, HEAD_DIM, dtype=torch.float16)[:, ::2]
     fits = impl._prepare(
         kv_cache=torch.empty(0, dtype=torch.float16),
         q=q,
@@ -1224,8 +1225,8 @@ def test_prefill_batch_matches_reference(unit):
     sorted({_prefill_unit(v) for v in _causal_prefill_rows() if v.page_size == 16}),
 )
 def test_padded_output_rows_match_dense(unit):
-    """Output rows apart by more than their width get the dense output's
-    bits, and nothing is written between them."""
+    """Q and output rows apart by more than their width give the dense
+    tensors' bits, and nothing is written between the output's."""
     _skip_unless_rdna35_or_rdna4()
     v = next(v for v in _prefill_rows() if _prefill_unit(v) == unit)
     m = hip.PREFILL_MIN_M + 50
@@ -1238,8 +1239,9 @@ def test_padded_output_rows_match_dense(unit):
         q, kv, block_table, starts, seq_lens = _prefill_batch(v, lens)
         dense = torch.full_like(q, float("nan"))
         padded, padding = _padded_rows(q)
-        for out in (dense, padded):
-            _serve_batch(v, q, kv, block_table, starts, seq_lens, out, decodes)
+        strided_q = _padded_rows(q)[0].copy_(q)
+        for query, out in ((q, dense), (strided_q, padded)):
+            _serve_batch(v, query, kv, block_table, starts, seq_lens, out, decodes)
         torch.accelerator.synchronize()
         assert not dense.isnan().any(), f"{unit} {lens}"
         assert torch.equal(padded, dense), f"{unit} {lens}"
