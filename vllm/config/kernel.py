@@ -359,14 +359,18 @@ class KernelConfig:
       (a8w4/a4w4, ROCm gfx1250; Kimi-K3). Opt-in only, never auto-selected.
     - "aiter_gluon_a8w4": Use the AITER Gluon MXFP4 x MXFP8 SiTU MoE chain
       (sigmoid routing, GEMM1 + SiTU, GEMM2 + reduce; ROCm gfx1250; Kimi-K3)
-      on the FlyDSL weight layout, with the FlyDSL kernel for small batches
-      and CUDA graph capture. Opt-in only, never auto-selected.
+      on the FlyDSL weight layout; batches below aiter_gluon_moe_min_tokens
+      run the FlyDSL kernel. Opt-in only, never auto-selected.
     - "flydsl": Use AMD FlyDSL kernels (ROCm only)
     - "rdna3": Use the fused RDNA3 W4A16 HIP kernel (ROCm gfx1100 only)
     - "hpc": Use HPC kernels (FP8 and Hopper only)
     - "emulation": use BF16/FP16 GEMM, dequantizing weights and
                    running QDQ on activations.
     """
+
+    aiter_gluon_moe_min_tokens: int = Field(default=1, ge=1)
+    """With moe_backend="aiter_gluon_a8w4": batches with fewer tokens run the
+    AITER FlyDSL MoE kernel (same weights) instead of the Gluon chain."""
 
     sparse_indexer_topk_backend: SparseIndexerTopkBackend = "auto"
     """Backend for the DSA sparse indexer decode top-k kernel. Available options:
@@ -498,6 +502,7 @@ class KernelConfig:
             "enable_flashinfer_autotune",
             "enable_rocm_segmented_attn_autotune",
             "enable_rocm_aiter_gemm_warmup",
+            "aiter_gluon_moe_min_tokens",
         }
         if self.linear_backend_per_quant is None:
             ignored_factors.add("linear_backend_per_quant")

@@ -13,6 +13,7 @@ import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm._aiter_ops import rocm_aiter_ops
+from vllm.config import get_current_vllm_config
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
@@ -33,14 +34,10 @@ from vllm.triton_utils import triton
 class AiterGluonMxfp4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
     """Kimi-K3 routed experts on the AITER Gluon a8w4 MoE kernels (gfx1250).
 
-    Eager batches of at least `gluon_min_tokens` tokens run the Gluon chain;
-    CUDA graph captures (decode; the Gluon "omar" maps of the current AITER
-    sync with the host) and empty batches run the FlyDSL kernel with AITER's
-    biased top-k.
+    Batches below `kernel_config.aiter_gluon_moe_min_tokens` tokens run the
+    FlyDSL kernel with AITER's biased top-k, as do CUDA graph captures when
+    the AITER build's Gluon "omar" maps still sync with the host.
     """
-
-    # K3.1 TP4 layer, eager: Gluon is ahead of FlyDSL from T=8 to 8192.
-    gluon_min_tokens: int = 1
 
     def __init__(
         self,
@@ -50,6 +47,13 @@ class AiterGluonMxfp4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
         super().__init__(moe_config, quant_config)
         self.topk = moe_config.experts_per_token
         self.flydsl = AiterFlydslMxfp4Experts(moe_config, quant_config)
+        self.gluon_min_tokens = (
+            get_current_vllm_config().kernel_config.aiter_gluon_moe_min_tokens
+        )
+        from aiter.ops.triton.moe import moe_op_gemm_a8w4
+
+        # AITER builds with moe_a8w4_forward build the omar maps on the GPU.
+        self.gluon_capturable = hasattr(moe_op_gemm_a8w4, "moe_a8w4_forward")
 
     @staticmethod
     def activation_format() -> mk.FusedMoEActivationFormat:
@@ -165,9 +169,8 @@ class AiterGluonMxfp4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
         assert (num_expert_group or 1) == 1, "Gluon routing has no expert groups"
         num_tokens = hidden_states.shape[0]
         scale = 1.0 if routed_scaling_factor is None else routed_scaling_factor
-        if (
-            num_tokens < self.gluon_min_tokens
-            or torch.cuda.is_current_stream_capturing()
+        if num_tokens < self.gluon_min_tokens or (
+            not self.gluon_capturable and torch.cuda.is_current_stream_capturing()
         ):
             topk_weights = torch.empty(
                 (num_tokens, self.topk),
