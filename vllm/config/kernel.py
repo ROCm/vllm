@@ -141,6 +141,7 @@ MoEBackend = Literal[
     "aiter_triton_mxfp4_bf16",
     "aiter_triton_mxfp4_mxfp4",
     "aiter_flydsl_mxfp4_bf16",
+    "aiter_gluon_a8w4",
     "flydsl",
     "hpc",
     "emulation",
@@ -356,6 +357,10 @@ class KernelConfig:
       (moe_gemm_a4w4) MoE kernel (ROCm gfx1250)
     - "aiter_flydsl_mxfp4_bf16": Use the AITER FlyDSL MXFP4 SiTU MoE kernel
       (a8w4/a4w4, ROCm gfx1250; Kimi-K3). Opt-in only, never auto-selected.
+    - "aiter_gluon_a8w4": Use the AITER Gluon MXFP4 x MXFP8 SiTU MoE chain
+      (sigmoid routing, GEMM1 + SiTU, GEMM2 + reduce; ROCm gfx1250; Kimi-K3)
+      on the FlyDSL weight layout, with the FlyDSL kernel for small batches
+      and CUDA graph capture. Opt-in only, never auto-selected.
     - "flydsl": Use AMD FlyDSL kernels (ROCm only)
     - "rdna3": Use the fused RDNA3 W4A16 HIP kernel (ROCm gfx1100 only)
     - "hpc": Use HPC kernels (FP8 and Hopper only)
