@@ -105,6 +105,7 @@ class _LaunchArgs(ctypes.Structure):
         ("cnt_stride", ctypes.c_int),
         ("mm_stride", ctypes.c_int),
         ("out_stride", ctypes.c_int),
+        ("q_stride", ctypes.c_int),
     ]
 
 
@@ -266,8 +267,8 @@ class Jit:
         mm_ranges=None,
     ):
         v = self.variant
-        if not (q.is_contiguous() and out.is_contiguous()):
-            raise RuntimeError("q and out must be contiguous")
+        if not (q[0].is_contiguous() and out[0].is_contiguous()):
+            raise RuntimeError("each token's heads must be contiguous")
         if not q.dtype == kv_cache.dtype == out.dtype == v.dtype:
             raise RuntimeError("dtype does not match the build")
         nseq = q.size(0) // v.max_query_len
@@ -308,6 +309,7 @@ class Jit:
             cnt.stride(0) if v.batched else 0,
             mm_ranges.stride(0) if rows and v.batched else 0,
             out.stride(0),
+            q.stride(0),
         )
         self._launch(ctypes.byref(args))
 
@@ -339,8 +341,8 @@ class JitPrefill:
         head_group=0,
     ):
         v = self.variant
-        if not (q.is_contiguous() and out.is_contiguous()):
-            raise RuntimeError("q and out must be contiguous")
+        if not (q[0].is_contiguous() and out[0].is_contiguous()):
+            raise RuntimeError("each token's heads must be contiguous")
         if not q.dtype == kv_cache.dtype == out.dtype == v.dtype:
             raise RuntimeError("dtype does not match the build")
         if (plan is None) != (query_start_loc is None):
@@ -379,6 +381,7 @@ class JitPrefill:
             block_table.stride(0) if block_table.dim() == 2 else 0,
             head_group,
             out.stride(0),
+            q_stride=q.stride(0),
         )
         self._launch(ctypes.byref(args))
 

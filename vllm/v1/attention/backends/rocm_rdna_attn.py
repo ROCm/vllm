@@ -406,15 +406,15 @@ class RocmRdnaAttentionImpl(TritonAttentionImpl):
         if dtype not in (torch.float16, torch.bfloat16):
             self._reject(f"kernel is fp16 or bf16 only, got {dtype}")
             return False
-        # Q is strided when RoPE runs in place on the QKV projection.
-        out = kwargs["out"]
-        # Token rows of the output at any stride that keeps them apart.
-        out_fits = out.is_contiguous() or (
-            out[0].is_contiguous() and out.stride(0) >= out[0].numel()
-        )
-        if not (kwargs["q"].is_contiguous() and out_fits):
-            self._reject("query or output is not contiguous")
-            return False
+        # Token rows at any stride that keeps them apart: Q is strided when
+        # RoPE runs in place on the QKV projection.
+        for x in (kwargs["q"], kwargs["out"]):
+            if not (
+                x.is_contiguous()
+                or (x[0].is_contiguous() and x.stride(0) >= x[0].numel())
+            ):
+                self._reject("a token's query or output heads are not contiguous")
+                return False
         if kv_cache.dtype != dtype:
             self._reject(f"KV cache is {kv_cache.dtype}, query is {dtype}")
             return False

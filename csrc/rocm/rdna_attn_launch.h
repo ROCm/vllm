@@ -31,8 +31,9 @@ struct LaunchArgs {
   // Batched builds: sequences, and per-sequence strides.
   int nseq;
   int bt_stride, acc_stride, ml_stride, cnt_stride, mm_stride;
-  // Elements between the output rows of consecutive tokens.
+  // Elements between the rows of consecutive tokens, the output's and Q's.
   int out_stride;
+  int q_stride;
 };
 
 using LaunchFn = void (*)(const LaunchArgs&);
@@ -71,7 +72,8 @@ struct PrefillArgs {
   int head_group;
   // Elements between the output rows of consecutive tokens.
   int out_stride;
-  // Non-causal builds: V, and the token strides of Q, K (in `kv`) and V.
+  // V of a non-causal build, and the token strides of Q and, in a
+  // non-causal build, of K (in `kv`) and V.
   const void* v;
   int q_stride;
   int k_stride;

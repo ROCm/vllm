@@ -325,8 +325,9 @@ struct Prefill {
                int blockTableStride, int headGroup,
                const elem_t* __restrict__ vIn, int qStride, int kStride,
                int vStride, int outStride) {
-    // Elements between the output rows of consecutive tokens, past a row.
+    // Elements between the rows of consecutive tokens, past a row.
     const int outPad = outStride - kNumQHeads * kHeadDim;
+    const int qPad = qStride - kNumQHeads * kHeadDim;
     __shared__ __attribute__((
         aligned(16))) elem_t kTile[kBuffers][kKeyTile][kRowPitch];
     __shared__ __attribute__((
@@ -364,7 +365,7 @@ struct Prefill {
       numTokens = queryStart[seq + 1] - queryBegin;
       out += (size_t)queryBegin * outStride;
       if constexpr (kCausal) {
-        q += (size_t)queryBegin * kNumQHeads * kHeadDim;
+        q += (size_t)queryBegin * qStride;
         blockTable += (size_t)seq * blockTableStride;
         mmRanges += (size_t)seq * 2 * numMmRanges;
       } else {
@@ -457,7 +458,8 @@ struct Prefill {
 #pragma unroll
     for (int c = 0; c < kPartChunks; ++c) {
       const elem_t* qRow =
-          (kCausal ? q + ((size_t)rowToken * kNumQHeads + rowHead) * kHeadDim
+          (kCausal ? q + ((size_t)rowToken * kNumQHeads + rowHead) * kHeadDim +
+                         (unsigned)rowToken * (unsigned)qPad
                    : q + (size_t)rowToken * qStride + rowHead * kHeadDim) +
           (firstChunk + c) * 16;
       if (kHeadDimP != kHeadDim && (firstChunk + c) * 16 + 16 > kHeadDim) {
