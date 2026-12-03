@@ -28,7 +28,6 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kMxfp4Static,
 )
-from vllm.triton_utils import triton
 
 
 class AiterGluonMxfp4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
@@ -210,59 +209,15 @@ class AiterGluonMxfp4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
             )
             return output
 
-        from aiter.ops.triton.moe.moe_op_gemm_a8w4 import moe_gemm_a8w4
-        from aiter.ops.triton.moe.moe_routing.routing_gluon import routing_sigmoid
-        from aiter.ops.triton.moe.quant_moe import downcast_to_mxfp8_rows
+        from aiter.ops.triton.moe.moe_op_gemm_a8w4 import moe_a8w4_forward
 
-        moe_config = self.moe_config
-
-        routing_data, gather_idx, scatter_idx = routing_sigmoid(
+        return moe_a8w4_forward(
+            hidden_states,
             router_logits,
-            self.topk,
-            bias=e_score_correction_bias,
-            renorm=True,
+            self.gluon_weights,
+            top_k=self.topk,
+            e_score_correction_bias=e_score_correction_bias,
             routed_scaling_factor=scale,
-            # GEMM1's SiTU epilogue needs the prefill kernel (block_m >= 32).
-            block_m=max(
-                32,
-                min(
-                    triton.next_power_of_2(
-                        max(1, num_tokens * self.topk // global_num_experts)
-                    ),
-                    128,
-                ),
-            ),
-        )
-        x_q, x_scale = downcast_to_mxfp8_rows(
-            hidden_states, torch.float8_e4m3fn, pow2_scale=True
-        )
-        mid_q, mid_scale = moe_gemm_a8w4(
-            x_q,
-            self.gluon_weights["w13"],
-            x_scale,
-            self.gluon_weights["w13_scale"],
-            routing_data=routing_data,
-            gather_indx=gather_idx,
-            swizzle_mx_scale="GFX1250_SCALE",
-            preshuffled=True,
-            apply_situ=True,
-            situ_beta=moe_config.activation_situ_beta,
-            situ_linear_beta=moe_config.activation_situ_linear_beta,
-            out_mx_quant=True,
-            x_scale_tdm=True,
-            prefill_variant="omar",
-            omar_auto=True,
-        )
-        return moe_gemm_a8w4(
-            mid_q,
-            self.gluon_weights["w2"],
-            mid_scale,
-            self.gluon_weights["w2_scale"],
-            routing_data=routing_data,
-            scatter_indx=scatter_idx,
-            gammas=routing_data.gate_scal,
-            swizzle_mx_scale="GFX1250_SCALE",
-            preshuffled=True,
-            prefill_variant="omar",
-            omar_auto=True,
+            situ_beta=self.moe_config.activation_situ_beta,
+            situ_linear_beta=self.moe_config.activation_situ_linear_beta,
         )
