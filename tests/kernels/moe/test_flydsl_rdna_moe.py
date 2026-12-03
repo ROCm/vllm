@@ -288,3 +288,93 @@ def test_aiter_rdna_experts_top1_and_chunks(
     if chunk is not None:
         total = m + 2
         assert calls == [min(chunk, total - i) for i in range(0, total, chunk)]
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_aiter_rdna_profiler_scope(monkeypatch: pytest.MonkeyPatch, enabled: bool):
+    """Each flydsl_rdna_moe call (one per chunk) runs inside one scope with
+    the routing the roofline tool needs; ids of -1 are aligned as expert 0
+    but not routed. With profiler scopes off, nothing is recorded or counted.
+    A stand-in replaces AITER, so this runs on any device."""
+    import contextlib
+
+    import vllm.v1.utils as v1_utils
+
+    names: list[str] = []
+    open_scopes: list[str] = []
+    inside: list[list[str]] = []
+
+    @contextlib.contextmanager
+    def record(name):
+        names.append(name)
+        open_scopes.append(name)
+        yield
+        open_scopes.pop()
+
+    def no_counting(*args, **kwargs):
+        raise AssertionError("routing counted with profiler scopes off")
+
+    module = types.SimpleNamespace(
+        TILE_N=64,
+        BLOCK_M=16,
+        flydsl_rdna_moe=lambda *args: inside.append(list(open_scopes)),
+    )
+    monkeypatch.setattr(flydsl_rdna_moe, "rdna_moe", lambda: module)
+    monkeypatch.setattr(v1_utils, "record_function_or_nullcontext", record)
+    monkeypatch.setattr(v1_utils, "profiler_scopes_enabled", lambda: enabled)
+    if not enabled:
+        monkeypatch.setattr(torch.Tensor, "scatter_add_", no_counting)
+        monkeypatch.setattr(torch.Tensor, "tolist", no_counting)
+    # Chunks of 9 tokens: top_k 2 rows of the widest intermediate (256).
+    monkeypatch.setattr(flydsl_rdna_moe, "_MAX_SPAN_BYTES", 9 * 2 * 256 * 2 + 1)
+
+    E, M, K, N, top_k = 8, 18, 256, 128, 2
+    dtype = torch.bfloat16
+    moe_config = make_dummy_moe_config(
+        num_experts=E,
+        experts_per_token=top_k,
+        hidden_dim=K,
+        intermediate_size=N,
+        in_dtype=dtype,
+    )
+    quant_config = int4_w4a16_moe_quant_config(
+        w1_scale=torch.empty(0),
+        w2_scale=torch.empty(0),
+        w1_zp=None,
+        w2_zp=None,
+        block_shape=[0, 32],
+    )
+    experts = flydsl_rdna_moe.AiterRdnaWNA16Experts(moe_config, quant_config)
+    # 18 routes to expert 3, 17 to expert 5, one without an expert.
+    ids = torch.tensor([[3, 5]] * (M - 1) + [[3, -1]], dtype=torch.int32)
+    x = torch.zeros(M, K, dtype=dtype)
+    experts.apply(
+        output=torch.empty_like(x),
+        hidden_states=x,
+        w1=torch.empty(E, 2 * N // 64, 1),
+        w2=torch.empty(E, K // 64, 1),
+        topk_weights=torch.ones(M, top_k),
+        topk_ids=ids,
+        activation=MoEActivation.SILU,
+        global_num_experts=E,
+        expert_map=None,
+        a1q_scale=None,
+        a2_scale=None,
+        workspace13=torch.empty(0),
+        workspace2=torch.empty(M * top_k * (2 * N + N + K), dtype=dtype),
+        expert_tokens_meta=None,
+        apply_router_weight_on_input=False,
+    )
+    if not enabled:
+        assert names == [] and inside == [[], []]
+        return
+    head = f"flydsl_rdna_moe 9x{N}x{K} E={E} top_k={top_k} g=32 block_m=16"
+    # Second chunk: 9 routes to expert 3, 8 to expert 5, and the -1 route
+    # aligned with expert 0 (a block of its own).
+    labels = [
+        f"{head} valid_blocks=2 n_routed=18 experts=2",
+        f"{head} valid_blocks=3 n_routed=17 experts=2",
+    ]
+    label = "vllm_profiling_label"
+    assert names == [label, labels[0], label, labels[1]]
+    assert inside == [[labels[0]], [labels[1]]]

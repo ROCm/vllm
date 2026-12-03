@@ -2,12 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Fused MoE W4A16 experts on AITER's FlyDSL WMMA kernels for RDNA3.5 (gfx115x)."""
 
+import contextlib
 import functools
+from contextlib import AbstractContextManager
 from types import ModuleType
 
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+import vllm.v1.utils as v1_utils
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import (
     MoEActivation,
@@ -45,6 +48,44 @@ def aiter_rdna_moe() -> ModuleType | None:
         logger.debug("aiter.ops.flydsl.moe_w4a16_rdna is not importable: %s", e)
         return None
     return moe_w4a16_rdna
+
+
+def _flydsl_moe_scope(
+    x: torch.Tensor, ids: torch.Tensor, N: int, E: int, group_size: int, block_m: int
+) -> AbstractContextManager:
+    """Profiler scope around one ``flydsl_rdna_moe`` call, with the routing the
+    roofline tool cannot get from the trace: ``valid_blocks`` (blocks of
+    ``block_m`` rows the grouped kernel computes), ``n_routed`` (routes with an
+    expert) and ``experts`` (distinct experts read). They cost a device->host
+    sync, so only when profiler scopes are enabled and not during CUDA-graph
+    capture, which cannot sync."""
+    if not v1_utils.profiler_scopes_enabled() or (
+        torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+    ):
+        return contextlib.nullcontext()
+    # Label-only device work; roofline tools exclude this scope.
+    with v1_utils.record_function_or_nullcontext("vllm_profiling_label"):
+        # Bin 0 counts the routes without an expert (id -1). A fixed number of
+        # bins: unlike bincount, this does not sync to size the output.
+        bins = ids.flatten().long().clamp(-1, E - 1) + 1
+        counts = torch.zeros(E + 1, dtype=torch.long, device=ids.device)
+        counts.scatter_add_(0, bins, torch.ones_like(bins))
+        routed = counts[1:]
+        # The grouped path aligns them as expert 0.
+        padded = routed.clone()
+        padded[0] += counts[0]
+        valid_blocks, n_routed, experts = torch.stack(
+            (
+                (padded + block_m - 1).div(block_m, rounding_mode="floor").sum(),
+                routed.sum(),
+                (routed > 0).sum(),
+            )
+        ).tolist()
+    return v1_utils.record_function_or_nullcontext(
+        f"flydsl_rdna_moe {x.size(0)}x{N}x{x.size(1)} E={E} top_k={ids.size(1)} "
+        f"g={group_size} block_m={block_m} valid_blocks={valid_blocks} "
+        f"n_routed={n_routed} experts={experts}"
+    )
 
 
 def rdna_moe() -> ModuleType:
@@ -197,21 +238,25 @@ class AiterRdnaWNA16Experts(mk.FusedMoEExpertsModular):
         act = None if self._silu_mul else functools.partial(self.activation, activation)
         tensors = (output, hidden_states, topk_weights, topk_ids)
         parts = [tensors] if chunk >= M else zip(*(t.split(chunk) for t in tensors))
+        group_size = self.block_shape[1]
         for out, x, weights, ids in parts:
-            module.flydsl_rdna_moe(
-                out,
-                x,
-                w1,
-                self.w1_scale,
-                w2,
-                self.w2_scale,
-                weights,
-                ids,
-                workspace2,
-                self.block_shape[1],
-                global_num_experts,
-                N,
-                act,
-                self._w1_pairs,
-                self._w2_pairs,
-            )
+            with _flydsl_moe_scope(
+                x, ids, N, global_num_experts, group_size, module.BLOCK_M
+            ):
+                module.flydsl_rdna_moe(
+                    out,
+                    x,
+                    w1,
+                    self.w1_scale,
+                    w2,
+                    self.w2_scale,
+                    weights,
+                    ids,
+                    workspace2,
+                    group_size,
+                    global_num_experts,
+                    N,
+                    act,
+                    self._w1_pairs,
+                    self._w2_pairs,
+                )
