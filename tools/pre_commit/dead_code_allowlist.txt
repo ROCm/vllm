@@ -18,6 +18,9 @@ vllm/_aiter_ops.py:unused-method:rocm_aiter_ops.fused_topk
 vllm/_aiter_ops.py:unused-method:rocm_aiter_ops.get_fused_mla_dual_rms_norm_op
 vllm/_aiter_ops.py:unused-method:rocm_aiter_ops.get_triton_rotary_embedding_op
 vllm/_aiter_ops.py:unused-method:rocm_aiter_ops.hc_head
+vllm/_aiter_ops.py:unused-method:rocm_aiter_ops.hipb_w4a16_is_supported
+vllm/_aiter_ops.py:unused-method:rocm_aiter_ops.hipb_w4a16_scale_buffer
+vllm/_aiter_ops.py:unused-method:rocm_aiter_ops.is_linear_hipb_w4a16_enabled
 vllm/_aiter_ops.py:unused-method:rocm_aiter_ops.is_triton_unified_attn_enabled
 vllm/_aiter_ops.py:unused-method:rocm_aiter_ops.pa_fwd_asm
 vllm/_cpu_ops.py:unused-attribute:CPUQuantMethod.UNQUANT
