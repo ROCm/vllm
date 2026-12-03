@@ -15,6 +15,7 @@ reason about temporal order.
 """
 
 import math
+import os
 from collections.abc import Hashable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal
 
@@ -757,6 +758,20 @@ class Gemma4MultiModalProcessor(BaseMultiModalProcessor[Gemma4ProcessingInfo]):
                 "image_position_ids"
             )
 
+        if (
+            os.environ.get("HYPERLOOM_GEMMA4_TRIM_VISION_PADDING", "0") == "1"
+            and "pixel_position_ids" in processed_data
+        ):
+            from .gemma4_vision_padding import trim_image_padding
+
+            processed_data["pixel_values"], processed_data["pixel_position_ids"] = (
+                trim_image_padding(
+                    processed_data["pixel_values"],
+                    processed_data["pixel_position_ids"],
+                    self.info.get_hf_config().vision_config.pooling_kernel_size,
+                )
+            )
+
         if "input_features" in processed_data:
             # Unpad per-item so each item's cache entry is
             # self-contained. The batched() field config in
@@ -1096,6 +1111,27 @@ class Gemma4ForConditionalGeneration(
         # ---- Vision tower (shared by image and video) ----
         with self._mark_tower_model(vllm_config, {"image", "video"}):
             self.vision_tower = AutoModel.from_config(config=config.vision_config)
+            if os.environ.get("HYPERLOOM_GEMMA4_FUSED_VISION_NORM", "0") == "1":
+                from .gemma4_vision_norm import fuse_vision_rms_norms
+
+                logger.info(
+                    "Fused %d Gemma4 vision RMSNorm modules",
+                    fuse_vision_rms_norms(self.vision_tower),
+                )
+            if os.environ.get("HYPERLOOM_GEMMA4_FUSED_VISION_MLP", "0") == "1":
+                from .gemma4_vision_mlp import fuse_vision_mlps
+
+                logger.info(
+                    "Fused %d Gemma4 vision MLP modules",
+                    fuse_vision_mlps(self.vision_tower),
+                )
+            if os.environ.get("HYPERLOOM_GEMMA4_MERGE_VISION_MLP", "0") == "1":
+                from .gemma4_vision_merged_mlp import merge_vision_mlps
+
+                logger.info(
+                    "Merged %d Gemma4 vision MLP pairs",
+                    merge_vision_mlps(self.vision_tower),
+                )
             self.embed_vision = Gemma4MultimodalEmbedder(
                 config.vision_config,
                 config.text_config,
