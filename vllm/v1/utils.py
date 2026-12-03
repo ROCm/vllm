@@ -828,6 +828,8 @@ def create_attention_profiler_scope(
     is_causal: bool,
     v_token_stride: int | None = None,
     block_diagonal_segments: list[int] | None = None,
+    sliding_window: int | None = None,
+    sum_seq_len: int | None = None,
 ) -> AbstractContextManager:
     """Create a profiler scope for attention operations with metadata.
 
@@ -849,6 +851,8 @@ def create_attention_profiler_scope(
             some GPUs (e.g. Strix Point cold cache); natural strides are omitted
             to keep the scope label short.
         block_diagonal_segments: Per-segment lengths for block-diagonal attention
+        sliding_window: Sliding window in keys; emitted as W= when > 0
+        sum_seq_len: Total KV keys read over the batch; emitted as Ssum=
 
     Returns:
         Context manager for the profiler scope
@@ -874,11 +878,18 @@ def create_attention_profiler_scope(
         if block_diagonal_segments is not None and len(block_diagonal_segments) > 1
         else ""
     )
+    window_suffix = (
+        f" W={sliding_window}"
+        if sliding_window is not None and sliding_window > 0
+        else ""
+    )
+    ssum_suffix = f" Ssum={sum_seq_len}" if sum_seq_len is not None else ""
     scope_name = (
         f"attn_{causal_str} "
         f"B={batch_size} Q={max_query_len} S={max_seq_len} "
         f"H={num_heads} D={head_size} KV_H={num_kv_heads} "
         f"DT={dtype_str} BE={backend_name}{vstride_suffix}{segs_suffix}"
+        f"{window_suffix}{ssum_suffix}"
     )
 
     return record_function_or_nullcontext(scope_name)
