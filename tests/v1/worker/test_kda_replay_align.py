@@ -18,9 +18,7 @@ from vllm.v1.worker.mamba_utils import (
 )
 
 aiter_kda = pytest.importorskip("aiter.ops.triton.attention.kda")
-if not torch.cuda.is_available() or not getattr(
-    aiter_kda.fused_recurrent_kda, "supports_unaligned_state_stride", False
-):
+if not torch.cuda.is_available() or aiter_kda._ARCH != "gfx1250":
     pytest.skip("needs AITER's gfx1250 Gluon KDA decode", allow_module_level=True)
 
 H, D, CONV_DIM, CONV_W = 4, 128, 64, 6
