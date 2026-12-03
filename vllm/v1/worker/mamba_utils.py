@@ -1046,7 +1046,9 @@ class MambaSpecDecodeGPUContext:
                     mamba_spec, attention, mamba_state_copy_funcs
                 )
                 kv_caches: list[torch.Tensor] = attention.kv_cache
-                if getattr(attention, "use_kda_replay", False):
+                if isinstance(attention, MambaBase) and getattr(
+                    attention, "use_kda_replay", False
+                ):
                     ssm = kv_caches[1]
                     assert ssm.dtype == torch.float32 and ssm.dim() == 4
                     self.kda_replay_shape = tuple(ssm.shape[1:])
