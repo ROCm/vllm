@@ -1516,13 +1516,26 @@ def _process_weights_aiter_rdna(
                 parts = [t[:, order] for t in parts]
             zp = parts[2] if qzeros is not None else None
             packed.append(module.pack_w4a16_weights(parts[0], parts[1], zp))
-        return (module.pad_expert_stride(torch.cat(t)) for t in zip(*packed))
+            del parts, zp
+        _release_cached(w)
+        return [module.pad_expert_stride(torch.cat(t)) for t in zip(*packed)]
+
+    def _release_cached(t: torch.Tensor) -> None:
+        # Weights load with max_split_size_mb=20 (gpu_worker.load_model):
+        # blocks above 20 MiB are not split, and a cached one up to 20 MiB
+        # (max_non_split_rounding_size) larger than a request is reused whole.
+        # Without this the packed weights, and weights processed after them,
+        # land in the blocks of the packing temporaries and keep the excess
+        # (0.75 GiB on Qwen3.6-35B-A3B).
+        if t.is_cuda:
+            torch.cuda.empty_cache()
 
     order = None
     if fuses_silu_mul(layer.moe_config):
         order = module.gate_up_tile_order(w13.size(1), w13.device)
     w13_packed, w13_coef = _pack(w13, w13_scale, w13_qzeros, order)
     w2_packed, w2_coef = _pack(w2, w2_scale, w2_qzeros)
+    _release_cached(w2)
     # Zero points live in the coefficients; hand back empty placeholders.
     return (
         w13_packed,
