@@ -739,8 +739,11 @@ RUN curl -k -O https://raw.githubusercontent.com/ROCm/vllm/refs/heads/gfx1250_be
 RUN pip3 uninstall -y triton && \
     git clone https://github.com/triton-lang/triton.git && \
     cd triton && \
-    git checkout 12225a8 && \
+    git checkout 2811380e19eb4133fd7549096828edc36f479362 && \
     TRITON_APPEND_CMAKE_ARGS="-DCMAKE_FIND_USE_CMAKE_ENVIRONMENT_PATH=FALSE" pip3 install .
+
+# aiter JIT builds for GPU_ARCHS; it must match the runtime arch (e.g. gfx1250-strict)
+ENV GPU_ARCHS=${PYTORCH_ROCM_ARCH}
 
 CMD ["/bin/bash"]
 
