@@ -36,6 +36,10 @@ _REASONING_PARSERS_TO_REGISTER = {
         "deepseek_v41_engine_reasoning_parser",
         "DeepSeekV41ParserReasoningAdapter",
     ),
+    "ergo": (
+        "ergo_engine_reasoning_parser",
+        "ErgoParserReasoningAdapter",
+    ),
     "poolside_v1": (
         "poolside_v1_reasoning_parser",
         "PoolsideV1ReasoningParser",
@@ -153,17 +157,17 @@ _REASONING_PARSERS_TO_REGISTER = {
         "Plamo3ParserReasoningAdapter",
     ),
     "muse": (
-        "muse_reasoning_parser",
-        "MuseReasoningParser",
+        "muse_engine_reasoning_parser",
+        "MuseEngineReasoningParser",
     ),
     "muse_glimmer": (
         "muse_glimmer_reasoning_parser",
         "MuseGlimmerReasoningParser",
     ),
     # Alias of "muse".
-    "musespark1x": (
-        "muse_reasoning_parser",
-        "MuseReasoningParser",
+    "musespark": (
+        "muse_engine_reasoning_parser",
+        "MuseEngineReasoningParser",
     ),
     "qwen3": (
         "qwen3_engine_reasoning_parser",

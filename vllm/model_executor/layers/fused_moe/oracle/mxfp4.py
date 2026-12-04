@@ -50,7 +50,6 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kFp8Dynamic128Sym,
     kFp8StaticTensorSym,
-    kInt4Static32,
     kMxfp4Dynamic,
     kMxfp4Static,
     kMxfp8Dynamic,
@@ -143,6 +142,13 @@ def _swizzle_cutlass_mxfp4_scales(scale: torch.Tensor) -> torch.Tensor:
 
 
 class Mxfp4MoeBackend(Enum):
+    # No oracle-selected kernel backend. Used for:
+    # - Quark OCP-MX MoE schemes without an oracle backend, which fall back to
+    #   EMULATION (`QuarkOCP_MX_MoEMethod`);
+    # - online MXFP4 with no kernel, which only quantizes and pads the weights
+    #   (`Mxfp4OnlineMoEMethod`, `Mxfp4MoEMethod` skip kernel setup);
+    # - requantization sources (checkpoint methods that only dequantize weights
+    #   for an online method), see `MoEKernelOracle.placeholder_backend`.
     NONE = "None"
     # b12x backends
     B12X_MXFP4_MXFP8 = "B12X_MXFP4_MXFP8"
@@ -372,7 +378,7 @@ def map_mxfp4_backend(runner_backend: MoEBackend) -> list[Mxfp4MoeBackend]:
     """Map a moe_backend string to its candidate Mxfp4MoeBackends.
 
     Vendor families return all activation variants; the caller picks one
-    via ``activation_key`` and ``is_supported_config``.
+    via `activation_key` and `is_supported_config`.
     """
     mapping: dict[str, list[Mxfp4MoeBackend]] = {
         "b12x": list(B12X_BACKENDS),
@@ -461,7 +467,7 @@ def _get_priority_backends_for_gpt_oss() -> list[Mxfp4MoeBackend]:
 def _get_priority_backends() -> list[Mxfp4MoeBackend]:
     """Get available backends in priority order. SM100+ prefers DeepGEMM FP4 /
     TRTLLM MXFP8; SM90 falls through to Humming or Marlin (the
-    backend-level ``is_supported_config`` check filters by device capability).
+    backend-level `is_supported_config` check filters by device capability).
     """
     if current_platform.is_rocm():
         return [
@@ -520,8 +526,8 @@ def _user_moe_activation_override_is_set() -> bool:
 def _resolve_activation_key(
     model_activation_key: QuantKey | None,
 ) -> QuantKey | None:
-    """Apply ``--quantization-config.moe.activation`` to the checkpoint's
-    activation key. An explicit override wins, ``null`` included (BF16)."""
+    """Apply `--quantization-config.moe.activation` to the checkpoint's
+    activation key. An explicit override wins, `null` included (BF16)."""
     user_override = _user_moe_activation_override()
     if user_override is None and not _user_moe_activation_override_is_set():
         return model_activation_key
@@ -533,6 +539,66 @@ def _resolve_activation_key(
             user_override,
         )
     return user_override
+
+
+def resolve_default_moe_activation_key(
+    default_activation_key: QuantKey | None,
+) -> QuantKey | None:
+    """Combine an activation key the model only defaults to with the user
+    override, which takes precedence (`null` included, BF16). Unlike
+    `_resolve_activation_key`, a disagreement is not a conflict: nothing in the
+    checkpoint depends on the default."""
+    if not _user_moe_activation_override_is_set():
+        return default_activation_key
+    return _user_moe_activation_override()
+
+
+def _aiter_deferred_activation_key(
+    config: FusedMoEConfig, activation_key: QuantKey | None
+) -> QuantKey | None:
+    """The activation quantization AITER_MXFP4_BF16 experts are told to run on
+    their BF16 input, from `activation_key`.
+
+    Only MXFP8 on the interleaved (non-SiTU, non-a4w4) path can be: SiTU takes
+    its activation dtype from VLLM_ROCM_USE_AITER_MOE_SITUV2, and the
+    DeepSeek-V4.1 a4w4 opt-in from VLLM_ROCM_USE_AITER_MOE_A4W4_DSV4. And only
+    behind MoRI EPv1, the one all-to-all that quantizes to MXFP8 before its
+    dispatch, so the experts receive MXFP8 rather than quantize it themselves.
+    Elsewhere they get BF16 and still compute with MXFP8 at every batch size,
+    as AITER_BF16_FP8_MOE_BOUND=0 is set for the interleaved weights.
+
+    A user request for an activation the experts do not compute with raises,
+    an explicit `null` (BF16) included.
+    """
+    user_requested = _user_moe_activation_override_is_set()
+    if activation_key is None and not user_requested:
+        return None
+
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    if config.activation == MoEActivation.SITU:
+        computed_key = {"a8w4": kMxfp8Dynamic, "a4w4": kMxfp4Dynamic}.get(
+            rocm_aiter_ops.get_fused_moe_situv2_activation()
+        )
+    elif config.use_mxfp4_w4a4_dsv4:
+        computed_key = kMxfp4Dynamic
+    else:
+        computed_key = kMxfp8Dynamic
+        if (
+            activation_key == kMxfp8Dynamic
+            and config.use_mori_epv1_kernels
+            and rocm_aiter_ops.fused_moe_supports_quant_dtype_a()
+        ):
+            return kMxfp8Dynamic
+    if activation_key != computed_key and user_requested:
+        requested = "null (BF16)" if activation_key is None else activation_key
+        computed = "null (BF16)" if computed_key is None else computed_key
+        raise ValueError(
+            f"quantization_config.moe.activation={requested} cannot run on "
+            f"{Mxfp4MoeBackend.AITER_MXFP4_BF16.value} experts in this "
+            f"configuration, which compute with activation={computed}."
+        )
+    return None
 
 
 def _humming_input_schema(model_activation_key: QuantKey | None):
@@ -561,22 +627,30 @@ def _humming_input_schema(model_activation_key: QuantKey | None):
     return quant_key_to_input_schema(activation_key)
 
 
-def _warn_on_bf16_fallback(
+def _applies_requested_activation(
     backend: Mxfp4MoeBackend, requested_activation_key: QuantKey | None
-) -> None:
+) -> bool:
+    """Whether `backend` quantizes activations to the requested key itself
+    rather than to a key of its own."""
     # Humming quantizes activations itself to the user's override.
-    applies_request = backend == Mxfp4MoeBackend.EMULATION or (
+    return backend == Mxfp4MoeBackend.EMULATION or (
         backend == Mxfp4MoeBackend.HUMMING
         and requested_activation_key == _user_moe_activation_override()
     )
+
+
+def _warn_on_bf16_fallback(
+    backend: Mxfp4MoeBackend, requested_activation_key: QuantKey | None
+) -> None:
     if (
         requested_activation_key is not None
-        and not applies_request
+        and not _applies_requested_activation(backend, requested_activation_key)
         and _backend_activation_key(backend) is None
     ):
         logger.warning_once(
             "No Mxfp4 MoE backend supports activation=%s for the deployment "
-            "configuration. Falling back to '%s' with BF16 activations.",
+            "configuration. Falling back to '%s' with BF16 activations. Set "
+            "VLLM_STRICT_QUANT_SCHEME=1 to forbid this fallback.",
             requested_activation_key,
             backend.value,
         )
@@ -586,6 +660,7 @@ class Mxfp4MoEKernelOracle(MoEKernelOracle[Mxfp4MoeBackend]):
     """MXFP4 MoE backend selection for one deployment configuration."""
 
     name = "Mxfp4"
+    placeholder_backend = Mxfp4MoeBackend.NONE
 
     def backend_to_kernel_cls(
         self, backend: Mxfp4MoeBackend
@@ -621,10 +696,11 @@ def _filter_by_activation(
     backends: list[Mxfp4MoeBackend],
     requested_activation_key: QuantKey | None,
 ) -> list[Mxfp4MoeBackend]:
-    """Pick variants matching ``requested_activation_key``, followed by BF16
-    variants as a higher-precision fallback; without one, prefer BF16 if the
-    list has any, else keep the list as-is so explicit non-BF16 picks (e.g.
-    the ``_afp8`` aliases) still land."""
+    """Pick variants matching `requested_activation_key`, followed by BF16
+    variants as a higher-precision fallback unless VLLM_STRICT_QUANT_SCHEME
+    forbids it; without one, prefer BF16 if the list has any, else keep the
+    list as-is so explicit non-BF16 picks (e.g. the `_afp8` aliases) still
+    land."""
     bf16 = [b for b in backends if _backend_activation_key(b) is None]
     if requested_activation_key is not None:
         matching = [
@@ -633,6 +709,12 @@ def _filter_by_activation(
             if _backend_activation_key(b) == requested_activation_key
             or b == Mxfp4MoeBackend.EMULATION
         ]
+        if envs.VLLM_STRICT_QUANT_SCHEME:
+            bf16 = [
+                b
+                for b in bf16
+                if _applies_requested_activation(b, requested_activation_key)
+            ]
         return matching + [b for b in bf16 if b not in matching]
     return bf16 if bf16 else backends
 
@@ -644,7 +726,10 @@ def _get_requested_backends(
     backends = map_mxfp4_backend(runner_backend)
     if runner_backend == "b12x":
         if envs.VLLM_B12X_MOE_FP4_FORCE_A16:
-            return [Mxfp4MoeBackend.B12X_MXFP4_BF16]
+            backends = [Mxfp4MoeBackend.B12X_MXFP4_BF16]
+            if requested_activation_key is None:
+                return backends
+            return _filter_by_activation(backends, requested_activation_key)
         # W4A8 is the high-throughput b12x path and is preferred when the
         # model does not request an activation format. Keep this as backend
         # policy instead of exposing a separate backend name per precision.
@@ -667,8 +752,14 @@ def select_mxfp4_moe_backend(
             Use kFp8StaticTensorSym for W4A8 scheme.
 
     Note: Shape-specific fallbacks may still occur at runtime.
+    Returns `NONE` and a placeholder experts class for requantization sources.
 
     """
+    # TODO: migrate to oracle base method.
+    source = Mxfp4MoEKernelOracle.maybe_skip_for_requantization_source()
+    if source is not None:
+        return source
+
     runner_backend = config.moe_backend
     requested_activation_key = _resolve_activation_key(activation_key)
 
@@ -684,9 +775,14 @@ def select_mxfp4_moe_backend(
                 for b in requested_backends
             ]
         if not requested_backends:
+            strict = (
+                " (VLLM_STRICT_QUANT_SCHEME=1 forbids running it with BF16 activations)"
+                if envs.VLLM_STRICT_QUANT_SCHEME
+                else ""
+            )
             raise ValueError(
                 f"moe_backend={runner_backend!r} does not support "
-                f"activation={requested_activation_key}"
+                f"activation={requested_activation_key}{strict}"
             )
         oracle = Mxfp4MoEKernelOracle(config, kMxfp4Static, requested_activation_key)
         last_error: Exception | None = None
@@ -726,12 +822,14 @@ def select_mxfp4_moe_backend(
         )
         kernel_cls, rejected = oracle.try_backend(backend, activation_key=act_key)
         if kernel_cls is not None:
-            logger.info_once(oracle.make_log_backend(backend))
+            logger.debug_once(oracle.make_log_backend(backend))
             _warn_on_bf16_fallback(backend, requested_activation_key)
             return backend, kernel_cls
         unsupported_reasons.extend((backend, reason) for _, reason in rejected)
 
-    if current_platform.is_xpu():
+    if current_platform.is_xpu() and not (
+        envs.VLLM_STRICT_QUANT_SCHEME and requested_activation_key is not None
+    ):
         return oracle.return_or_raise(
             Mxfp4MoeBackend.XPU,
             kernel_classes=_requested_kernel_cls(Mxfp4MoeBackend.XPU, config),
@@ -758,7 +856,13 @@ def select_deepseek_v4_mxfp4_moe_backend(
 ) -> tuple[Mxfp4MoeBackend, type[mk.FusedMoEExperts] | None]:
     """Select the MXFP4 MoE backend with MXFP8 activation as top priority.
     Falls back through BF16 and other backends.
+    Returns `NONE` and a placeholder experts class for requantization sources.
     """
+    # TODO: migrate to oracle base method.
+    source = Mxfp4MoEKernelOracle.maybe_skip_for_requantization_source()
+    if source is not None:
+        return source
+
     activation_format = config.activation_format
 
     # Honor explicit moe_backend (e.g. "marlin", "triton_unfused") before
@@ -772,6 +876,12 @@ def select_deepseek_v4_mxfp4_moe_backend(
             # the BF16 variant would drop SM100+ W4A8 variants on devices where
             # the BF16 variant is gated to SM90.
             requested_backends = map_mxfp4_backend(runner_backend)
+            if config.qat_activation_key is not None:
+                # Prefer the variants running the activations the experts
+                # were trained against.
+                requested_backends = _filter_by_activation(
+                    requested_backends, config.qat_activation_key
+                )
         if activation_format.is_batched:
             requested_backends = [
                 Mxfp4MoeBackend.BATCHED_MARLIN if b == Mxfp4MoeBackend.MARLIN else b
@@ -811,7 +921,7 @@ def select_deepseek_v4_mxfp4_moe_backend(
             backend, activation_key=_backend_activation_key(backend)
         )
         if kernel_cls is not None:
-            logger.info_once(oracle.make_log_backend(backend))
+            logger.debug_once(oracle.make_log_backend(backend))
             return backend, kernel_cls
 
     raise NotImplementedError(
@@ -1224,12 +1334,12 @@ def convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
         w2_data = w2_weight.data.view(torch.uint8)
         w13_scale_data = w13_weight_scale.data.view(torch.uint8)
 
-        # SILU applies the activation outside the GEMM and keeps the
-        # checkpoint's packed halves; the SWIGLUOAI epilogue needs them
-        # interleaved.
+        # The fused swiglu epilogue (SWIGLUOAI and SILU) reads gate/up
+        # interleaved along N.
         if getattr(layer, "activation", None) in (
             MoEActivation.SWIGLUOAI,
             MoEActivation.SWIGLUOAI_UNINTERLEAVE,
+            MoEActivation.SILU,
         ):
             w13_data = _interleave_gate_up_rows(w13_data)
             w13_scale_data = _interleave_gate_up_rows(w13_scale_data)
@@ -1651,7 +1761,7 @@ def convert_weight_to_mxfp4_moe_kernel_format(
         )
 
     num_experts = w13_weight.shape[0]
-    intermediate_size = w13_weight.shape[1] // 2
+    intermediate_size = w2_weight.shape[2] * 2
     hidden_size = w13_weight.shape[2] * 2
 
     sf_block_size = 32  # mxfp4 block size
@@ -1670,25 +1780,27 @@ def convert_weight_to_mxfp4_moe_kernel_format(
         if w2_bias is not None:
             w2_bias = w2_bias.data.to(torch.float32)
 
-        # Swap w1/w3 and interleave to match TRTLLM SwiGLU convention.
-        # Standard loading gives contiguous [w1/gate, w3/up].
-        # TRTLLM kernel expects interleaved [w3_0, w1_0, w3_1, w1_1, ...].
-        w1_weight = w13_weight[:, :intermediate_size, :]
-        w3_weight = w13_weight[:, intermediate_size:, :]
-        w13_weight = torch.stack([w3_weight, w1_weight], dim=2).reshape(
-            w13_weight.shape
-        )
+        # Non-gated activations (relu2) have no gate rows to swap.
+        if w13_weight.shape[1] == 2 * intermediate_size:
+            # Swap w1/w3 and interleave to match TRTLLM SwiGLU convention.
+            # Standard loading gives contiguous [w1/gate, w3/up].
+            # TRTLLM kernel expects interleaved [w3_0, w1_0, w3_1, w1_1, ...].
+            w1_weight = w13_weight[:, :intermediate_size, :]
+            w3_weight = w13_weight[:, intermediate_size:, :]
+            w13_weight = torch.stack([w3_weight, w1_weight], dim=2).reshape(
+                w13_weight.shape
+            )
 
-        w1_scale = w13_weight_scale[:, :intermediate_size, :]
-        w3_scale = w13_weight_scale[:, intermediate_size:, :]
-        w13_weight_scale = torch.stack([w3_scale, w1_scale], dim=2).reshape(
-            w13_weight_scale.shape
-        )
+            w1_scale = w13_weight_scale[:, :intermediate_size, :]
+            w3_scale = w13_weight_scale[:, intermediate_size:, :]
+            w13_weight_scale = torch.stack([w3_scale, w1_scale], dim=2).reshape(
+                w13_weight_scale.shape
+            )
 
-        if w13_bias is not None:
-            b1 = w13_bias[:, :intermediate_size]
-            b3 = w13_bias[:, intermediate_size:]
-            w13_bias = torch.stack([b3, b1], dim=2).reshape(w13_bias.shape)
+            if w13_bias is not None:
+                b1 = w13_bias[:, :intermediate_size]
+                b3 = w13_bias[:, intermediate_size:]
+                w13_bias = torch.stack([b3, b1], dim=2).reshape(w13_bias.shape)
 
         # Shuffle weights and scaling factors for transposed mma output.
         # Permute indices depend only on shape (cached by torch.Size),
@@ -1714,7 +1826,7 @@ def convert_weight_to_mxfp4_moe_kernel_format(
         E, N_s, K_s = w13_s.shape
         w13_weight_scale = (
             nvfp4_block_scale_interleave(w13_s.reshape(E * N_s, K_s))
-            .reshape(num_experts, 2 * intermediate_size, hidden_size // sf_block_size)
+            .reshape(num_experts, N_s, hidden_size // sf_block_size)
             .view(torch.float8_e4m3fn)
         )
 
@@ -2024,7 +2136,8 @@ def convert_weight_to_mxfp4_moe_kernel_format(
             mxfp4_moe_ep_weights,
         )
 
-        # DeepGEMM consumes MXFP4 directly; CuTeDSL gets bf16 and requantizes.
+        # DeepGEMM and the Hopper/SM107 CuTeDSL kernels consume MXFP4 as
+        # stored; CuTeDSL on SM100/SM103 gets bf16 and requantizes.
         weights = mxfp4_moe_ep_weights(
             FLASHINFER_MOE_EP_CUTEDSL
             if mxfp4_backend == Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL
@@ -2087,8 +2200,14 @@ def make_mxfp4_moe_quant_config(
     a1_scale: torch.Tensor | None = None,
     a2_scale: torch.Tensor | None = None,
     layer: "RoutedExperts | None" = None,
+    moe_config: FusedMoEConfig | None = None,
+    activation_key: QuantKey | None = None,
 ) -> FusedMoEQuantConfig | None:
-    """Create a FusedMoEQuantConfig for the given MXFP4 backend."""
+    """Create a FusedMoEQuantConfig for the given MXFP4 backend.
+
+    Pass `moe_config` and the `activation_key` given to backend selection to set
+    the `deferred_activation_key` of AITER_MXFP4_BF16 experts; the user override
+    applies to `activation_key` here as it does there."""
     if mxfp4_backend in FLASHINFER_MOE_EP_MXFP4_BACKENDS:
         # The megakernel quantizes activations itself and owns its scales.
         return FusedMoEQuantConfig.make("nvfp4", weight_dtype="mxfp4")
@@ -2184,7 +2303,7 @@ def make_mxfp4_moe_quant_config(
         Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16,
         Mxfp4MoeBackend.CPU,
     ):
-        return mxfp4_w4a16_moe_quant_config(
+        quant_config = mxfp4_w4a16_moe_quant_config(
             w1_bias=w1_bias,
             w2_bias=w2_bias,
             w1_scale=w1_scale,
@@ -2193,6 +2312,15 @@ def make_mxfp4_moe_quant_config(
             gemm1_beta=gemm1_beta,
             gemm1_clamp_limit=swiglu_limit,
         )
+        if mxfp4_backend == Mxfp4MoeBackend.AITER_MXFP4_BF16 and moe_config is not None:
+            # Weight post-processing and lazy init may run without a current
+            # vLLM config, so there is no user override to apply.
+            if get_current_vllm_config_or_none() is not None:
+                activation_key = _resolve_activation_key(activation_key)
+            quant_config.deferred_activation_key = _aiter_deferred_activation_key(
+                moe_config, activation_key
+            )
+        return quant_config
     elif mxfp4_backend == Mxfp4MoeBackend.HUMMING:
         from vllm.model_executor.layers.quantization.utils.humming import (
             get_humming_moe_quant_config,
@@ -2224,8 +2352,6 @@ _MXFP4_SCHEME_CANDIDATES: list[tuple[QuantKey, QuantKey | None]] = [
     (kMxfp4Static, kFp8Dynamic128Sym),
     (kMxfp4Static, kFp8StaticTensorSym),
     (kMxfp4Static, None),
-    # gfx942's load-time int4 requant of Kimi-K3's MXFP4 experts
-    (kInt4Static32, None),
 ]
 
 
