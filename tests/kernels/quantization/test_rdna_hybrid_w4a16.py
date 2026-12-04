@@ -531,6 +531,22 @@ def test_rdna_hybrid_w4a16_dense_dispatch(
     assert called == [expected_path]
 
 
+@pytest.mark.skipif(not on_gfx1x(), reason="Hybrid path is gfx11/gfx12 only")
+def test_rdna_hybrid_w4a16_triton_rejects_zp_without_carrier():
+    """The Triton path reads zero points only from the scale/zp carrier, so a
+    zero-point tensor without one must not be silently treated as symmetric."""
+    M, N, K, G = MAX_SKINNY_BATCH_SIZE + 1, 16, 256, 128
+    x_mk = torch.empty((M, K), dtype=torch.float16)
+    w_q = torch.empty((N, K // 2), dtype=torch.int8)
+    scales = torch.empty((N, K // G), dtype=torch.float16)
+    w_zp = torch.empty((N // 8, K // G), dtype=torch.int32)
+
+    with pytest.raises(AssertionError, match="packed_scale_zp"):
+        hybrid_module._rdna_hybrid_w4a16_apply_impl(
+            x_mk, w_q, scales, w_zp, None, 40, G
+        )
+
+
 # ---------------------------------------------------------------------------
 # process_weights_after_loading: rdna_hybrid_w4a16_prefill_dequant cache
 # ---------------------------------------------------------------------------
@@ -1215,13 +1231,11 @@ def test_weight_row_padding_does_not_change_results(dtype, has_zp, M):
     scales = (0.05 * torch.rand((N, K // G), device=device, dtype=torch.float32)).to(
         dtype
     )
-    zp = (
-        _pack_zp_rows_for_kernel(
-            torch.randint(0, 16, (N, K // G), device=device, dtype=torch.int32)
-        )
-        if has_zp
-        else None
-    )
+    zp = carrier = None
+    if has_zp:
+        zp_nkg = torch.randint(0, 16, (N, K // G), device=device, dtype=torch.int32)
+        zp = _pack_zp_rows_for_kernel(zp_nkg)
+        carrier = hybrid_module.pack_scale_zp_carrier(scales, zp_nkg, dtype)
 
     # 32 int32 columns = 128 B of pad: 256 B rows become 384 B, as on gfx115x.
     w_q_pad = _row_padded_copy(w_q.view(torch.int32), 32).view(torch.int8)
@@ -1229,10 +1243,10 @@ def test_weight_row_padding_does_not_change_results(dtype, has_zp, M):
 
     cu_count = num_compute_units()
     dense = torch.ops.vllm.rdna_hybrid_w4a16_apply(
-        a, w_q, scales, zp, None, cu_count, G
+        a, w_q, scales, zp, None, cu_count, G, carrier
     )
     padded = torch.ops.vllm.rdna_hybrid_w4a16_apply(
-        a, w_q_pad, scales, zp, None, cu_count, G
+        a, w_q_pad, scales, zp, None, cu_count, G, carrier
     )
     torch.testing.assert_close(padded, dense, rtol=0, atol=0)
 

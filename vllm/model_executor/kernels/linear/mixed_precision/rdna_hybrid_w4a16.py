@@ -937,6 +937,11 @@ def _rdna_hybrid_w4a16_apply_impl(
         with _profile_scope(f"hybrid_dequant_w4a16 {M}x{N}x{K} {_gz}"):
             return rocm_unquantized_gemm_impl(x_2d, w_dequant, bias)
 
+    # The Triton kernel reads zero points only from the carrier; without it an
+    # asymmetric layer would silently be dequantized as symmetric.
+    assert w_zp is None or packed_scale_zp is not None, (
+        "asymmetric W4A16 needs packed_scale_zp on the Triton path"
+    )
     with _profile_scope(f"hybrid_triton_w4a16 {M}x{N}x{K} {_gz}"):
         # Asymmetric layers carry the packed scale/zp carrier (scale + zero-point folded
         # into one load); symmetric layers pass packed_scale_zp=None and the kernel
