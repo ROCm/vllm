@@ -977,6 +977,33 @@ def test_hip_skinny_wvSplitK_int4_g_rejects_per_channel_with_zero_points():
     or not hasattr(torch.ops._rocm_C, "wvSplitK_int4_g"),
     reason="wvSplitK_int4_g not built",
 )
+def test_wvsplitk_int4_g_rejects_unpacked_zero_points():
+    """Act-dtype zero points raise instead of being read as packed words.
+
+    Both layouts are 2D with compatible extents, so only the dtype separates
+    them; misreading one as the other returns wrong numbers silently.
+    """
+    import vllm._custom_ops as ops
+    from vllm.utils.platform_utils import num_compute_units
+
+    K, N, G, M = 256, 64, 128, 1
+    a = torch.randn((M, K), device=device, dtype=torch.float16)
+    w = torch.randint(0, 255, (N, K // 2), device=device, dtype=torch.uint8).view(
+        torch.int8
+    )
+    scales = torch.rand((N, K // G), device=device, dtype=torch.float16)
+    zp_unpacked = torch.zeros((N, K // G), device=device, dtype=torch.float16)
+
+    with pytest.raises(RuntimeError, match="Zero points must be int32 or uint32"):
+        ops.wvSplitK_int4_g(w, a, scales, num_compute_units(), G, zp_unpacked, None)
+
+
+@pytest.mark.skipif(not on_gfx1x(), reason="Hybrid path is gfx11/gfx12 only")
+@pytest.mark.skipif(
+    not hasattr(torch.ops, "_rocm_C")
+    or not hasattr(torch.ops._rocm_C, "wvSplitK_int4_g"),
+    reason="wvSplitK_int4_g not built",
+)
 def test_wvsplitk_int4_g_rejects_undersized_weight_view():
     """A sufficient row stride does not prove the row holds K/2 packed bytes.
 
