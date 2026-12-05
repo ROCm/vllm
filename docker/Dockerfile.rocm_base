@@ -14,7 +14,7 @@ ARG AITER_REPO="https://github.com/ROCm/aiter.git"
 ARG MORI_BRANCH="v1.2.4"
 ARG MORI_REPO="https://github.com/ROCm/mori.git"
 ARG ROCM_SYSTEMS_REPO="https://github.com/ROCm/rocm-systems.git"
-ARG ROCM_RUNTIME_COMMIT="4baa0670543683461635633d59c1f665c82a9fd8" # users/rasmith/10.1/hsa_gpu_edge_signal: the therock-10.1 tag plus the hsa_gpu_edge_signal series
+ARG ROCM_RUNTIME_COMMIT="e695de63c4e10754a8c11a88257929cb4bc85747" # users/mattwong/develop-1205-vllm-patch: rocm-systems develop plus DEBUG_CLR_FORCE_*DEV_SIGNALS and the ROCr InterceptQueue fixes
 
 # TheRock configuration
 ARG SITE_PACKAGES=/usr/local/lib/python${PYTHON_VERSION}/dist-packages
@@ -242,14 +242,14 @@ ARG ROCM_RUNTIME_COMMIT
 RUN apt-get update \
     && apt-get install -y --no-install-recommends g++ libdw-dev xxd libgl-dev libglx-dev \
     && rm -rf /var/lib/apt/lists/*
-RUN pip install --no-cache-dir CppHeaderParser
+RUN pip install --no-cache-dir cxxheaderparser
 RUN git init -q /src && cd /src \
     && git remote add origin ${ROCM_SYSTEMS_REPO} \
     && git config core.sparseCheckout true \
     && git config remote.origin.promisor true \
     && git config remote.origin.partialclonefilter blob:none \
     && git sparse-checkout init --cone \
-    && git sparse-checkout set projects/rocr-runtime projects/clr projects/hip shared cmake \
+    && git sparse-checkout set projects/rocr-runtime projects/clr projects/hip projects/hrr runtimes/api-headers shared cmake \
     && git fetch --filter=blob:none --depth 1 origin ${ROCM_RUNTIME_COMMIT} \
     && git checkout -q FETCH_HEAD
 # libelf is taken from the SDK's own vendored sysdeps rather than apt -- the wheel image has no
@@ -318,7 +318,9 @@ LABEL ai.vllm.rocm.variant=rocm101
 # torch 2.13 implicitly attaches rocprofiler-sdk; its queue interposition hangs at HSA
 # teardown, so disable it. TODO: drop once ROCm's stock rocprofiler carries the fix.
 ENV ROCPROFILER_QUEUE_INTERPOSITION=0
-ENV DEBUG_CLR_DEVICE_ORDERING_EDGE=2
+# CLR turns device-memory signals off when a profiler tool is attached; keep them on.
+ENV DEBUG_CLR_FORCE_DEV_SIGNALS=1 \
+    DEBUG_CLR_FORCE_GRAPH_DEV_SIGNALS=1
 
 COPY --from=build_rocm_runtime /staging/lib/ ${SDK_DEV}/lib/
 # Hard link the patched library onto every stock file name, in both SDK trees, so that the
