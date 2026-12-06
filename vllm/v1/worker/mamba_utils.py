@@ -648,6 +648,98 @@ def precopy_mamba_align_fused_kernel(
     )
 
 
+@triton.jit(do_not_specialize=["num_reqs"])
+def kda_replay_commit_align_kernel(
+    num_accepted_tokens_ptr,
+    mamba_state_idx_ptr,  # running block column of the step that just ran
+    num_computed_tokens_ptr,  # post-step computed count
+    idx_mapping_ptr,
+    block_table_ptrs_ptr,
+    block_table_stride_req: tl.int64,
+    state_base_addrs_ptr,
+    state_block_strides_ptr,
+    state_conv_widths_ptr,
+    state_group_indices_ptr,
+    num_reqs,
+    block_size: tl.constexpr,
+    NUM_SPEC: tl.constexpr,
+    V: tl.constexpr,
+    K: tl.constexpr,
+):
+    """Turn KDA ReplaySSM records into real states where align mode needs them.
+
+    The verify (AITER `cache_state_updates`) leaves slot 0 (column c) holding
+    the state after the step's first token and slots 1..k holding per-token
+    (a[K], k[K], err[V]) records, so bt[c + j] is no state for j >= 1:
+    - a crossed block boundary gets the state after token j_b, replayed from
+      slot 0, in its cached block (the generic copy skips temporal states);
+    - a row whose running column may move next step gets its final state in
+      slot 0 and identity records in slots 1..na-1, so both the next verify's
+      replay and the generic pre-copy (temporal bias 0) see that state.
+    Grid: (num_reqs, num_states, HV); one program owns one head of one layer.
+    """
+    batch_idx = tl.program_id(0)
+    state_idx = tl.program_id(1)
+    i_hv = tl.program_id(2)
+    if batch_idx >= num_reqs:
+        return
+    if tl.load(state_conv_widths_ptr + state_idx) > 0:
+        return
+    req_idx = tl.load(idx_mapping_ptr + batch_idx)
+    if req_idx < 0:
+        return
+
+    num_accepted = tl.load(num_accepted_tokens_ptr + req_idx)
+    new_num_computed = tl.load(num_computed_tokens_ptr + req_idx)
+    col = tl.load(mamba_state_idx_ptr + req_idx)
+    needs_copy, j_b, dest_col = mamba_state_copy_boundary(
+        new_num_computed - num_accepted + 1, new_num_computed, block_size
+    )
+    materialize = (num_accepted > 1) & (
+        (new_num_computed + NUM_SPEC) // block_size > col
+    )
+    if not (needs_copy | materialize):
+        return
+
+    group_idx = tl.load(state_group_indices_ptr + state_idx).to(tl.int64)
+    bt = tl.load(block_table_ptrs_ptr + group_idx).to(tl.pointer_type(tl.int32))
+    bt += req_idx * block_table_stride_req + col
+    slot0 = tl.load(bt).to(tl.int64)
+    if slot0 <= 0:
+        return
+    base = tl.load(state_base_addrs_ptr + state_idx).to(tl.pointer_type(tl.float32))
+    block_stride = tl.load(state_block_strides_ptr + state_idx) // 4
+    head = i_hv * V * K
+    off_k = tl.arange(0, K)
+    off_v = tl.arange(0, V)
+    off_s = off_v[:, None] * K + off_k[None, :]
+    dest_slot = tl.load(bt - col + dest_col, mask=needs_copy, other=0).to(tl.int64)
+    dest = base + dest_slot * block_stride + head
+
+    S = tl.load(base + slot0 * block_stride + head + off_s)
+    if needs_copy & (j_b == 0):
+        tl.store(dest + off_s, S)
+    num_replay = tl.where(materialize, num_accepted - 1, j_b)
+    for j in range(1, num_replay + 1):
+        rec = base + tl.load(bt + j).to(tl.int64) * block_stride + head
+        a = tl.load(rec + off_k)
+        k = tl.load(rec + K + off_k)
+        err = tl.load(rec + 2 * K + off_v)
+        # same arithmetic as the AITER replay
+        S = tl.fma(err[:, None], k[None, :], S * a[None, :])
+        if needs_copy & (j == j_b):
+            tl.store(dest + off_s, S)
+    if materialize:
+        # every record read of this head precedes its identity overwrite
+        tl.debug_barrier()
+        tl.store(base + slot0 * block_stride + head + off_s, S)
+        for j in range(1, num_accepted):
+            rec = base + tl.load(bt + j).to(tl.int64) * block_stride + head
+            tl.store(rec + off_k, tl.full([K], 1.0, tl.float32))
+            tl.store(rec + K + off_k, tl.zeros([K], tl.float32))
+            tl.store(rec + 2 * K + off_v, tl.zeros([V], tl.float32))
+
+
 def _get_mamba_spec_for_layer(
     kv_cache_group: KVCacheGroup, layer_name: str
 ) -> MambaSpec:
@@ -787,6 +879,9 @@ class MambaSpecDecodeGPUContext:
     # Persistent all-layer ReplaySSM descriptors, populated with the cache
     # addresses on first real forward. None without ReplaySSM trackers.
     replayssm: ReplaySSMModelContext | None = None
+    # (HV, V, K) of the KDA recurrent states when their verify keeps ReplaySSM
+    # records (ROCm Kimi-K3 --use-replayssm); None otherwise.
+    kda_replay_shape: tuple[int, int, int] | None = None
 
     @classmethod
     def create(
@@ -953,6 +1048,12 @@ class MambaSpecDecodeGPUContext:
                     mamba_spec, attention, mamba_state_copy_funcs
                 )
                 kv_caches: list[torch.Tensor] = attention.kv_cache
+                if isinstance(attention, MambaBase) and getattr(
+                    attention, "use_kda_replay", False
+                ):
+                    ssm = kv_caches[1]
+                    assert ssm.dtype == torch.float32 and ssm.dim() == 4
+                    self.kda_replay_shape = tuple(ssm.shape[1:])
                 uses_replayssm_trackers = (
                     isinstance(attention, MambaBase)
                     and attention.use_replayssm_trackers
@@ -1172,8 +1273,42 @@ class MambaSpecDecodeGPUContext:
             COPY_BLOCK_SIZE=1024,
             CONV_STATE_DIM_FIRST=is_conv_state_dim_first(),
             HAS_IDX_MAPPING=idx_mapping is not None,
-            ZERO_TEMPORAL_TOKEN_BIAS=self.replayssm is not None,
+            ZERO_TEMPORAL_TOKEN_BIAS=self.replayssm is not None
+            or self.kda_replay_shape is not None,
             TEMPORAL_TILES=_TEMPORAL_TILES,
+        )
+
+    def run_kda_replay_commit_align(
+        self,
+        num_reqs: int,
+        num_accepted_tokens_gpu: torch.Tensor,
+        state_idx_gpu: torch.Tensor,
+        new_num_computed_tokens_gpu: torch.Tensor,
+        idx_mapping: torch.Tensor,
+        num_spec: int,
+    ) -> None:
+        """Materialize KDA ReplaySSM states for align mode; runs before
+        `run_fused_postprocess_align`, which may reset the accepted count."""
+        if num_reqs == 0 or not self.is_initialized or self.kda_replay_shape is None:
+            return
+        num_heads, v_dim, k_dim = self.kda_replay_shape
+        kda_replay_commit_align_kernel[(num_reqs, self.num_states, num_heads)](
+            num_accepted_tokens_gpu,
+            state_idx_gpu,
+            new_num_computed_tokens_gpu,
+            idx_mapping,
+            self.block_table_ptrs,
+            self.block_table_stride_req,
+            self.state_base_addrs,
+            self.state_block_strides,
+            self.state_conv_widths,
+            self.state_group_indices,
+            num_reqs,
+            block_size=self.block_size,
+            NUM_SPEC=num_spec,
+            V=v_dim,
+            K=k_dim,
+            num_warps=8,
         )
 
     def run_fused_postprocess_align(
@@ -1228,6 +1363,7 @@ class MambaSpecDecodeGPUContext:
             CONV_STATE_DIM_FIRST=is_conv_state_dim_first(),
             HAS_IDX_MAPPING=True,
             PRECOMPUTED_NEW_COMPUTED=True,
-            SKIP_TEMPORAL_STATE_COPY=self.replayssm is not None,
+            SKIP_TEMPORAL_STATE_COPY=self.replayssm is not None
+            or self.kda_replay_shape is not None,
             TEMPORAL_TILES=_TEMPORAL_TILES,
         )

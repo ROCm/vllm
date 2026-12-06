@@ -5235,6 +5235,7 @@ class rocm_aiter_ops:
         norm_eps: float,
         out: torch.Tensor,
         cache_state_updates: bool = False,
+        config: dict | None = None,
     ) -> None:
         from aiter.ops.triton.attention.kda import fused_recurrent_kda
 
@@ -5262,6 +5263,7 @@ class rocm_aiter_ops:
             norm_eps=norm_eps,
             out=out,
             cache_state_updates=cache_state_updates,
+            config=config,
         )
 
     @staticmethod

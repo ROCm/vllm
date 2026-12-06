@@ -220,12 +220,12 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                     "--use-replayssm on ROCm Kimi-K3 needs the AITER Gluon KDA decode "
                     "(gfx950/gfx1250) with an fp32 recurrent state"
                 )
-            if vllm_config.cache_config.mamba_cache_mode == "align":
-                raise ValueError(
-                    "--use-replayssm on ROCm Kimi-K3 does not support "
-                    "--mamba-cache-mode align: cached states would hold replay records"
-                )
             logger.info_once("Kimi-K3 KDA ReplaySSM: AITER cache_state_updates verify.")
+        # records sit at i_v * (2K + BV) per head: pin BV so every bucket (fused
+        # spec-only and mixed-batch verifies, align commit) reads one layout
+        self.kda_replay_config = (
+            {"BV": self.head_dim, "num_warps": 4} if self.use_kda_replay else None
+        )
         decode_conv1d_weight = None
         if use_hip_decode or self.use_aiter_decode:
             decode_conv1d_weight = torch.empty(
@@ -508,6 +508,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                 norm_eps=self.o_norm.eps,
                 out=core_attn_out[:, :n_spec],
                 cache_state_updates=self.use_kda_replay,
+                config=self.kda_replay_config,
             )
             return
 
@@ -646,6 +647,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                     use_beta_sigmoid_in_kernel=True,
                     pad_slot_guard=True,
                     cache_state_updates=True,
+                    config=self.kda_replay_config,
                     out=spec_out,
                 )
             else:

@@ -443,6 +443,14 @@ class MambaHybridModelState(DefaultModelState):
             and num_computed_tokens is not None
             and self._mamba_ctx is not None
         ):
+            self._mamba_ctx.run_kda_replay_commit_align(
+                num_reqs,
+                self.num_accepted_tokens_gpu,
+                self._mamba_state_idx_gpu,
+                num_computed_tokens,
+                idx_mapping,
+                self.vllm_config.num_speculative_tokens,
+            )
             self._mamba_ctx.run_fused_postprocess_align(
                 num_reqs,
                 self.num_accepted_tokens_gpu,
