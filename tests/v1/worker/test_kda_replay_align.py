@@ -71,9 +71,9 @@ class _Mode:
         self.src_off = torch.zeros(MAX_REQS, **i32)
         self.num_accepted = torch.ones(MAX_REQS, **i32)
 
-    def step(self, nc, na, inputs, params):
+    def step(self, nc, na, inputs, params, q_len):
         """One spec verify of every request, as the V2 runner sequences it."""
-        n, q_len = len(nc), NUM_SPEC + 1
+        n = len(nc)
         rows = torch.arange(n, dtype=torch.int32, device=DEV)
         qsl = torch.arange(0, (n + 1) * q_len, q_len, dtype=torch.int32, device=DEV)
         preprocess_mamba_align_fused_kernel[(1,)](
@@ -125,11 +125,12 @@ class _Mode:
 
 
 def _run(modes, vocab, params, true_tok, nc, steps, gen):
-    """Random-acceptance steps: accepted positions carry the true tokens and
-    rejected drafts junk; returns {(row, position): [output per mode]}."""
-    q_len = NUM_SPEC + 1
+    """Random-acceptance steps with 0..NUM_SPEC drafts (the running column can
+    move back): accepted positions carry the true tokens and rejected drafts
+    junk; returns {(row, position): [output per mode]}."""
     outs = {}
     for _ in range(steps):
+        q_len = int(torch.randint(1, NUM_SPEC + 2, (1,), generator=gen))
         na = torch.randint(1, q_len + 1, (len(nc),), generator=gen).tolist()
         toks = []
         for r, c in enumerate(nc):
@@ -138,7 +139,7 @@ def _run(modes, vocab, params, true_tok, nc, steps, gen):
             toks.append(torch.where(accepted, true_tok[r, c : c + q_len], junk))
         ids = torch.cat(toks).to(DEV)
         inputs = [x[ids].unsqueeze(0) for x in vocab]
-        res = [m.step(nc, na, inputs, params) for m in modes]
+        res = [m.step(nc, na, inputs, params, q_len) for m in modes]
         for r, c in enumerate(nc):
             for t in range(na[r]):
                 outs[(r, c + t)] = [x[r * q_len + t] for x in res]
