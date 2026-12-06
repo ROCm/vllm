@@ -501,8 +501,8 @@ class KernelConfig:
       otherwise; auto-selected for `quantization_config.moe.activation`
       `int8_per_group_32`
     - "rdna_hybrid": Use the hybrid W4A16 kernels, HIP skinny GEMM for decode
-      and Triton for prefill (ROCm gfx115x only, symmetric int4 with
-      group size 128)
+      and Triton for prefill (ROCm gfx115x only, int4 with group size 32, 64
+      or 128)
     - "hpc": Use HPC kernels (FP8 and Hopper only)
     - "emulation": use BF16/FP16 GEMM, dequantizing weights and
                    running QDQ on activations.

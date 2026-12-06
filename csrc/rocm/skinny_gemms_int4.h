@@ -30,7 +30,8 @@
 // The fused MoE variant; its N is block_size_m.
 #define VLLM_MOE_SKINNY_INT4_SIG                                             \
   const at::Tensor &a, const at::Tensor &w, const at::Tensor &scales,        \
-      at::Tensor &c, const at::Tensor &expert_ids,                           \
+      const std::optional<at::Tensor>&zero_points, at::Tensor &c,            \
+      const at::Tensor &expert_ids,                                          \
       const std::optional<at::Tensor>&sorted_token_ids, const int64_t top_k, \
       const int64_t CuCount, const int64_t group_size
 

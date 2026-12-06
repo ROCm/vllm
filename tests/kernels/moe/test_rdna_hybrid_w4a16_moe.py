@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for RDNAHybridW4A16Experts (HIP decode + Triton prefill).
 
-Compares both paths against torch_experts on dequantized symmetric int4
-weights, loaded through the same repack as compressed-tensors checkpoints.
+Compares both paths against torch_experts on dequantized int4 weights,
+symmetric or with zero points, loaded through the same repack as
+compressed-tensors and MoeWNA16 (AWQ) checkpoints.
 """
 
 import pytest
@@ -41,23 +42,55 @@ def _wmma_gemm1_available() -> bool:
 
 
 def _make_weights(
-    E: int, K: int, N: int, group_size: int, dtype: torch.dtype
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Returns compressed-tensors packed [E, N, K//8] int32 weights,
-    [E, N, K//G] scales and the dequantized [E, N, K] reference."""
-    w = torch.randn(E, N, K // group_size, group_size, device="cuda") / 10
-    scales = w.abs().amax(dim=-1, keepdim=True).clamp(min=1e-5) / 7
-    w_q = torch.round(w / scales).clamp(-7, 7).to(torch.int32) + 8
-    w_ref = ((w_q - 8) * scales).reshape(E, N, K).to(dtype)
-    w_packed = torch.stack(
-        [
-            pack_quantized_values_into_int32(
-                w_q[e].reshape(N, K), scalar_types.uint4, packed_dim=1
-            )
-            for e in range(E)
-        ]
-    )
-    return w_packed, scales.squeeze(-1).to(dtype), w_ref
+    E: int,
+    K: int,
+    N: int,
+    group_size: int,
+    dtype: torch.dtype,
+    moe_wna16_layout: bool = False,
+    asym: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Returns the checkpoint-layout weights, [E, N, K//G] scales, zero points
+    (None unless asym) and the dequantized [E, N, K] reference.
+
+    compressed-tensors: [E, N, K//8] int32 weights, [E, N//8, K//G] int32
+    zero points. MoeWNA16: [E, N, K//2] uint8 weights, [E, N//2, K//G] uint8
+    zero points, the even index in the low nibble.
+    """
+    G = K // group_size
+    w = torch.randn(E, N, G, group_size, device="cuda") / 10
+    if asym:
+        w_min = w.amin(dim=-1, keepdim=True)
+        w_max = w.amax(dim=-1, keepdim=True)
+        scales = ((w_max - w_min) / 15).clamp(min=1e-5)
+        zp = torch.round(-w_min / scales).clamp(0, 15).to(torch.int32)
+        w_q = (torch.round(w / scales).to(torch.int32) + zp).clamp(0, 15)
+    else:
+        scales = w.abs().amax(dim=-1, keepdim=True).clamp(min=1e-5) / 7
+        zp = torch.full_like(scales, 8, dtype=torch.int32)
+        w_q = torch.round(w / scales).clamp(-7, 7).to(torch.int32) + 8
+    w_ref = ((w_q - zp) * scales).reshape(E, N, K).to(dtype)
+    w_q = w_q.reshape(E, N, K)
+    zp = zp.reshape(E, N, G)
+    scales = scales.reshape(E, N, G).to(dtype)
+
+    if moe_wna16_layout:
+        w_packed = (w_q[..., 1::2] << 4 | w_q[..., ::2]).to(torch.uint8)
+        zp_packed = (zp[:, 1::2] << 4 | zp[:, ::2]).to(torch.uint8)
+    else:
+        w_packed = torch.stack(
+            [
+                pack_quantized_values_into_int32(w_q[e], scalar_types.uint4, 1)
+                for e in range(E)
+            ]
+        )
+        zp_packed = torch.stack(
+            [
+                pack_quantized_values_into_int32(zp[e], scalar_types.uint4, 0)
+                for e in range(E)
+            ]
+        )
+    return w_packed, scales, zp_packed if asym else None, w_ref
 
 
 def _make_experts(
@@ -69,12 +102,14 @@ def _make_experts(
     dtype: torch.dtype,
     w1_scale: torch.Tensor,
     w2_scale: torch.Tensor,
+    w1_zp: torch.Tensor | None = None,
+    w2_zp: torch.Tensor | None = None,
 ) -> RDNAHybridW4A16Experts:
     quant_config = int4_w4a16_moe_quant_config(
         w1_scale=w1_scale,
         w2_scale=w2_scale,
-        w1_zp=None,
-        w2_zp=None,
+        w1_zp=w1_zp,
+        w2_zp=w2_zp,
         block_shape=[0, group_size],
     )
     moe_config = make_dummy_moe_config(
@@ -96,12 +131,18 @@ def _run(
     group_size: int,
     dtype: torch.dtype = torch.float16,
     apply_router_weight_on_input: bool = False,
+    moe_wna16_layout: bool = False,
+    asym: bool = False,
 ):
     torch.manual_seed(1)
-    w1, w1_scale, w1_ref = _make_weights(e, k, 2 * n, group_size, dtype)
-    w2, w2_scale, w2_ref = _make_weights(e, n, k, group_size, dtype)
-    w1, w2, w1_scale, w2_scale, *_ = _process_weights_rdna_hybrid(
-        w1, w2, w1_scale, w2_scale
+    w1, w1_scale, w1_zp, w1_ref = _make_weights(
+        e, k, 2 * n, group_size, dtype, moe_wna16_layout, asym
+    )
+    w2, w2_scale, w2_zp, w2_ref = _make_weights(
+        e, n, k, group_size, dtype, moe_wna16_layout, asym
+    )
+    w1, w2, w1_scale, w2_scale, w1_zp, w2_zp, *_ = _process_weights_rdna_hybrid(
+        w1, w2, w1_scale, w2_scale, w1_zp, w2_zp
     )
 
     hidden = torch.randn(m, k, device="cuda", dtype=dtype) / 10
@@ -110,7 +151,9 @@ def _run(
 
     kernel = mk.FusedMoEKernel(
         MoEPrepareAndFinalizeNoDPEPModular(),
-        _make_experts(e, topk, k, n, group_size, dtype, w1_scale, w2_scale),
+        _make_experts(
+            e, topk, k, n, group_size, dtype, w1_scale, w2_scale, w1_zp, w2_zp
+        ),
     )
 
     with set_current_vllm_config(VllmConfig()):
@@ -155,10 +198,76 @@ def _run(
 )
 @pytest.mark.parametrize("e,topk", [(8, 1), (8, 2), (16, 4), (16, 8)])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_rdna_hybrid_w4a16_moe(m, n, k, e, topk, dtype, workspace_init):
-    """HIP for decode (m <= 5); WMMA GEMM1 (bf16, top_k=8) or Triton for
-    prefill."""
-    _run(m, n, k, e, topk, 128, dtype)
+@pytest.mark.parametrize("group_size", [32, 64, 128])
+def test_rdna_hybrid_w4a16_moe(m, n, k, e, topk, dtype, group_size, workspace_init):
+    """HIP for decode (m <= 5); WMMA GEMM1 (bf16, top_k=8, group size 128) or
+    Triton for prefill."""
+    _run(m, n, k, e, topk, group_size, dtype)
+
+
+@pytest.mark.skipif(
+    not rdna_hybrid_w4a16_moe_kernel_available(),
+    reason="RDNA hybrid W4A16 MoE kernel is not available",
+)
+@pytest.mark.parametrize("group_size", [32, 64])
+def test_rdna_hybrid_w4a16_moe_small_group_large_alignment(group_size, workspace_init):
+    """Experts average a full large block: the 128-row small-group alignment,
+    with gemm2's 64-row tile below it."""
+    m, n, k, e, topk = 512, 768, 2048, 8, 2
+    assert m * topk / e >= RDNAHybridW4A16Experts.TRITON_SMALL_GROUP_BLOCK_SIZE_M_LARGE
+    _run(m, n, k, e, topk, group_size)
+
+
+@pytest.mark.skipif(
+    not rdna_hybrid_w4a16_moe_kernel_available(),
+    reason="RDNA hybrid W4A16 MoE kernel is not available",
+)
+@pytest.mark.parametrize("m", [1, 4, 16])
+def test_rdna_hybrid_w4a16_moe_small_group_force_triton(m, monkeypatch, workspace_init):
+    """Tiny batches on Triton: the launch cap must count alignment blocks,
+    not BLOCK_SIZE_M blocks."""
+    monkeypatch.setattr(RDNAHybridW4A16Experts, "MAX_SKINNY_BATCH_SIZE", 0)
+    _run(m, 256, 256, 8, 2, 32)
+
+
+@pytest.mark.skipif(
+    not rdna_hybrid_w4a16_moe_kernel_available(),
+    reason="RDNA hybrid W4A16 MoE kernel is not available",
+)
+@pytest.mark.parametrize("m", [1, 64])
+@pytest.mark.parametrize("group_size", [32, 128])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("asym", [False, True])
+def test_rdna_hybrid_w4a16_moe_moe_wna16_layout(
+    m, group_size, dtype, asym, workspace_init
+):
+    """MoeWNA16 (AWQ) uint8 weights and zero points through the same repack."""
+    _run(m, 256, 512, 8, 2, group_size, dtype, moe_wna16_layout=True, asym=asym)
+
+
+@pytest.mark.skipif(
+    not rdna_hybrid_w4a16_moe_kernel_available(),
+    reason="RDNA hybrid W4A16 MoE kernel is not available",
+)
+# m=64 and m=512 reach both small-group prefill alignments.
+@pytest.mark.parametrize("m", [1, 4, 64, 512])
+@pytest.mark.parametrize("n,k", [(256, 256), (1024, 2048), (2048, 512)])
+@pytest.mark.parametrize("group_size", [32, 128])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_rdna_hybrid_w4a16_moe_asym(m, n, k, group_size, dtype, workspace_init):
+    """Per-group zero points on both the HIP decode and Triton paths."""
+    _run(m, n, k, 16, 4, group_size, dtype, asym=True)
+
+
+@pytest.mark.skipif(
+    not rdna_hybrid_w4a16_moe_kernel_available(),
+    reason="RDNA hybrid W4A16 MoE kernel is not available",
+)
+@pytest.mark.parametrize("m", [1, 64, 512])
+def test_rdna_hybrid_w4a16_moe_asym_wmma_shape(m, workspace_init):
+    """Zero points on a shape the symmetric-only WMMA GEMM1 would otherwise
+    take (bf16, group size 128, top_k 8, N % 256 == 0): Triton must run it."""
+    _run(m, 1024, 2048, 16, 8, 128, torch.bfloat16, asym=True)
 
 
 @pytest.mark.skipif(
@@ -187,9 +296,10 @@ def test_rdna_hybrid_w4a16_moe_router_weight_on_input(m, workspace_init):
         (16, 4096),
     ],
 )
-def test_rdna_hybrid_w4a16_moe_force_hip(m, k, monkeypatch, workspace_init):
+@pytest.mark.parametrize("group_size", [32, 128])
+def test_rdna_hybrid_w4a16_moe_force_hip(m, k, group_size, monkeypatch, workspace_init):
     monkeypatch.setattr(RDNAHybridW4A16Experts, "MAX_SKINNY_BATCH_SIZE", 10000)
-    _run(m, 256, k, 8, 2, 128)
+    _run(m, 256, k, 8, 2, group_size)
 
 
 @pytest.mark.skipif(
@@ -243,7 +353,7 @@ def test_fused_moe_wmma_int4_gemm_matches_triton(num_tokens, K, N, padded_rows):
     experts = _make_experts(
         E, top_k, K, N // 2, group_size, torch.bfloat16, unit_scale, unit_scale
     )
-    config = experts._triton_config(K, N, P)
+    config = experts._triton_config(K, N, P, block_m)
     invoke_fused_moe_kernel_hybrid_triton(
         A=a,
         B=w,
@@ -258,6 +368,7 @@ def test_fused_moe_wmma_int4_gemm_matches_triton(num_tokens, K, N, padded_rows):
         config=config,
         compute_type=tl.bfloat16,
         group_size=group_size,
+        align_block_size_m=block_m,
     )
     ops.fused_moe_wmma_int4_gemm(
         a,

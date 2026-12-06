@@ -5,8 +5,10 @@
 Both GEMMs read one copy of the weights in the skinny layout shared with
 `RDNAHybridW4A16LinearKernel`:
   - Packed int32 `[E, N, K // 8]` with ExLlama shuffle
-  - Scales `[E, N, K // group_size]` in activation dtype
-  - Symmetric (uint4b8) only
+  - Scales `[E, N, K // group_size]` in activation dtype, group size 32,
+    64 or 128
+  - Optional zero points `[E, N // 8, K // group_size]` int32, row n at
+    nibble n % 8; without them the weights are uint4b8
 
 Decode (M <= MAX_SKINNY_BATCH_SIZE) runs the `fused_moe_wvSplitK_int4_gemm`
 HIP kernel. Prefill runs the Triton `fused_moe_kernel_gptq_awq` with
@@ -36,6 +38,9 @@ from vllm.model_executor.layers.fused_moe.utils import _resize_cache
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kInt4Static,
+    kInt4Static32,
+    kInt4Static32Asym,
+    kInt4StaticAsym,
 )
 from vllm.platforms import current_platform
 from vllm.scalar_type import scalar_types
@@ -43,7 +48,7 @@ from vllm.triton_utils import tl
 from vllm.utils.math_utils import round_up
 from vllm.utils.platform_utils import num_compute_units
 
-SUPPORTED_GROUP_SIZES = (128,)
+SUPPORTED_GROUP_SIZES = (32, 64, 128)
 
 
 def rdna_hybrid_w4a16_moe_kernel_available() -> bool:
@@ -77,6 +82,18 @@ class RDNAHybridW4A16Experts(mk.FusedMoEExpertsModular):
     TRITON_BLOCK_SIZE_M = 32
     # Routed rows (tokens * top_k) from which GEMM1 leaves the narrow tile.
     TRITON_WIDE_TILE_MIN_ROWS = 192
+
+    # Group sizes up to this take the small-group prefill alignments and
+    # tiles: BLOCK_SIZE_K is capped at the group size, which starves the
+    # narrow tiles tuned for group size 128.
+    SMALL_GROUP_SIZE_MAX = 64
+    # Padding blocks still run the whole K loop, and a short prefill on a
+    # large-E model touches most experts with a few rows each, so align to 64
+    # until experts average a full 128-row block. Below 64 the M tile cannot
+    # amortize the int4 dequant. On gfx1151 (Qwen3-30B-A3B, group size 32)
+    # 64 was 1.10-1.58x faster than 128 from 6 to 1024 tokens.
+    TRITON_SMALL_GROUP_BLOCK_SIZE_M = 64
+    TRITON_SMALL_GROUP_BLOCK_SIZE_M_LARGE = 128
 
     def __init__(
         self,
@@ -123,11 +140,20 @@ class RDNAHybridW4A16Experts(mk.FusedMoEExpertsModular):
         weight_key: QuantKey | None,
         activation_key: QuantKey | None,
     ) -> bool:
-        return activation_key is None and weight_key == kInt4Static
+        return activation_key is None and weight_key in (
+            kInt4Static,
+            kInt4Static32,
+            kInt4StaticAsym,
+            kInt4Static32Asym,
+        )
 
     @staticmethod
     def _supports_activation(activation: MoEActivation) -> bool:
-        return activation in (MoEActivation.SILU, MoEActivation.GELU)
+        return activation in (
+            MoEActivation.SILU,
+            MoEActivation.GELU,
+            MoEActivation.GELU_TANH,
+        )
 
     @staticmethod
     def _supports_parallel_config(moe_parallel_config: FusedMoEParallelConfig) -> bool:
@@ -139,11 +165,15 @@ class RDNAHybridW4A16Experts(mk.FusedMoEExpertsModular):
             or moe_parallel_config.use_fi_nvl_one_sided_kernels
         )
 
-    @classmethod
-    def _select_block_size_m(cls, num_tokens: int, topk: int, E: int) -> int:
-        """Rows per expert block: 1-4 for the HIP kernel, BLOCK_M for Triton."""
-        if num_tokens > cls.MAX_SKINNY_BATCH_SIZE:
-            return cls.TRITON_BLOCK_SIZE_M
+    def _select_block_size_m(self, num_tokens: int, topk: int, E: int) -> int:
+        """Rows per expert block: 1-4 for the HIP kernel, the alignment for
+        Triton."""
+        if num_tokens > self.MAX_SKINNY_BATCH_SIZE:
+            if self._group_size > self.SMALL_GROUP_SIZE_MAX:
+                return self.TRITON_BLOCK_SIZE_M
+            if num_tokens * topk / E >= self.TRITON_SMALL_GROUP_BLOCK_SIZE_M_LARGE:
+                return self.TRITON_SMALL_GROUP_BLOCK_SIZE_M_LARGE
+            return self.TRITON_SMALL_GROUP_BLOCK_SIZE_M
         if num_tokens > 1:
             avg = num_tokens * topk / E
             return 4 if avg >= 4 else 2 if avg >= 2 else 1
@@ -174,10 +204,12 @@ class RDNAHybridW4A16Experts(mk.FusedMoEExpertsModular):
         workspace2 = (workspace2_rows, max(N, K))
         return (workspace1, workspace2, (M, K))
 
-    def _triton_config(self, K: int, N: int, M_routed: int) -> dict:
+    def _triton_config(self, K: int, N: int, M_routed: int, block_size_m: int) -> dict:
         """Triton tile config for a GEMM with contraction `K` and output width
-        `N` over `M_routed` routed rows, tuned on gfx1151 for the Qwen3.5-A3B
-        shapes (gemm1 K=2048, gemm2 K=512)."""
+        `N` over `M_routed` routed rows, aligned to `block_size_m`. Tuned on
+        gfx1151 for the Qwen3.5-A3B shapes (gemm1 K=2048, gemm2 K=512)."""
+        if self._group_size <= self.SMALL_GROUP_SIZE_MAX:
+            return self._small_group_triton_config(K, block_size_m)
         if K < 1024:
             # Short contraction: wider BN/BK amortize the short K loop.
             return {
@@ -205,6 +237,36 @@ class RDNAHybridW4A16Experts(mk.FusedMoEExpertsModular):
             "num_stages": 1,
         }
 
+    def _small_group_triton_config(self, K: int, block_size_m: int) -> dict:
+        """Tiles for group sizes up to SMALL_GROUP_SIZE_MAX, tuned on gfx1151
+        for Qwen3-30B-A3B (group size 32, E=128, gemm1 K=2048, gemm2 K=768).
+        Unlike the group size 128 tiles, these gain from num_stages > 1."""
+        if K < 1024:
+            # Narrower than the 128 alignment: apply() repeats expert_ids.
+            block_m, block_n, num_warps, num_stages = 64, 128, 8, 4
+        elif block_size_m == self.TRITON_SMALL_GROUP_BLOCK_SIZE_M:
+            # With little padding, gemm1 is bound by the int4 load + dequant.
+            block_m, block_n, num_warps, num_stages = 64, 32, 2, 4
+        else:
+            block_m, block_n, num_warps, num_stages = 128, 64, 8, 2
+        return {
+            "BLOCK_SIZE_M": block_m,
+            "BLOCK_SIZE_N": block_n,
+            "BLOCK_SIZE_K": self._group_size,
+            "GROUP_SIZE_M": 1,
+            "num_warps": num_warps,
+            "num_stages": num_stages,
+        }
+
+    @staticmethod
+    def _expert_ids_per_tile(
+        expert_ids: torch.Tensor, block_size_m: int, config: dict
+    ) -> torch.Tensor:
+        """expert_ids holds one id per alignment block; the kernel reads one
+        per BLOCK_SIZE_M rows."""
+        repeats = block_size_m // config["BLOCK_SIZE_M"]
+        return expert_ids if repeats == 1 else expert_ids.repeat_interleave(repeats)
+
     def _use_wmma_gemm1(
         self,
         N: int,
@@ -217,10 +279,11 @@ class RDNAHybridW4A16Experts(mk.FusedMoEExpertsModular):
 
         The kernel has one instantiation: bf16 activations, group size 128,
         top_k 8, BLOCK_M == TRITON_BLOCK_SIZE_M (32), K % 128 == 0 and
-        N % 256 == 0. It does not apply router weights.
+        N % 256 == 0, symmetric weights. It does not apply router weights.
         """
         return (
             self._has_wmma_gemm1
+            and self.w1_zp is None
             and dtype == torch.bfloat16
             and top_k == 8
             and self._group_size == 128
@@ -312,6 +375,8 @@ class RDNAHybridW4A16Experts(mk.FusedMoEExpertsModular):
             compute_type = (
                 tl.float16 if hidden_states.dtype == torch.float16 else tl.bfloat16
             )
+            config1 = self._triton_config(K, N, P, block_size_m)
+            config2 = self._triton_config(activation_out_dim, K, P, block_size_m)
 
             # GEMM1 scatters its output by slot id, so rows [0, P) are always
             # written and padding rows are never read: no zero-init needed.
@@ -343,13 +408,17 @@ class RDNAHybridW4A16Experts(mk.FusedMoEExpertsModular):
                     B_scale=self.w1_scale,
                     topk_weights=topk_weights if apply_router_weight_on_input else None,
                     sorted_token_ids=sorted_token_ids,
-                    expert_ids=expert_ids,
+                    expert_ids=self._expert_ids_per_tile(
+                        expert_ids, block_size_m, config1
+                    ),
                     num_tokens_post_padded=num_tokens_post_padded,
                     mul_routed_weight=apply_router_weight_on_input,
                     top_k=top_k,
-                    config=self._triton_config(K, N, P),
+                    config=config1,
                     compute_type=compute_type,
                     group_size=self._group_size,
+                    align_block_size_m=block_size_m,
+                    B_zp=self.w1_zp,
                 )
 
             self.activation(activation, act_out[:P], gemm1_out[:P])
@@ -362,13 +431,15 @@ class RDNAHybridW4A16Experts(mk.FusedMoEExpertsModular):
                 B_scale=self.w2_scale,
                 topk_weights=None if apply_router_weight_on_input else topk_weights,
                 sorted_token_ids=sorted_token_ids,
-                expert_ids=expert_ids,
+                expert_ids=self._expert_ids_per_tile(expert_ids, block_size_m, config2),
                 num_tokens_post_padded=num_tokens_post_padded,
                 mul_routed_weight=not apply_router_weight_on_input,
                 top_k=1,
-                config=self._triton_config(activation_out_dim, K, P),
+                config=config2,
                 compute_type=compute_type,
                 group_size=self._group_size,
+                align_block_size_m=block_size_m,
+                B_zp=self.w2_zp,
             )
         else:
             slot_ids = sorted_token_ids if scattered else None
@@ -383,6 +454,7 @@ class RDNAHybridW4A16Experts(mk.FusedMoEExpertsModular):
                 self._group_size,
                 slot_ids,
                 top_k,
+                zero_points=self.w1_zp,
             )
 
             self.activation(activation, act_out, gemm1_out)
@@ -398,6 +470,7 @@ class RDNAHybridW4A16Experts(mk.FusedMoEExpertsModular):
                 self._group_size,
                 slot_ids,
                 1,
+                zero_points=self.w2_zp,
             )
 
         if use_triton:
@@ -458,6 +531,8 @@ def _process_weights_rdna_hybrid(
     w2: torch.Tensor,
     w13_scale: torch.Tensor,
     w2_scale: torch.Tensor,
+    w13_qzeros: torch.Tensor | None = None,
+    w2_qzeros: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,  # w13_qweight
     torch.Tensor,  # w2_qweight
@@ -470,10 +545,13 @@ def _process_weights_rdna_hybrid(
 ]:
     """RDNA hybrid W4A16 weight post-processing.
 
-    Re-packs the canonical N-first `[E, N, K // 8]` weights into the
-    ExLlama shuffle nibble order the skinny kernels read; the shape and the
-    `[E, N, K // group_size]` scales are kept. Symmetric only, so there are
-    no zero points.
+    Re-packs the N-first weights, either compressed-tensors `[E, N, K // 8]`
+    int32 or MoeWNA16 `[E, N, K // 2]` uint8, into the `[E, N, K // 8]`
+    ExLlama shuffle nibble order the skinny kernels read; the
+    `[E, N, K // group_size]` scales are kept. Zero points, compressed-tensors
+    `[E, N // 8, K // group_size]` int32 or MoeWNA16 `[E, N // 2,
+    K // group_size]` uint8 with the even row in the low nibble, become
+    `[E, N // 8, K // group_size]` int32.
     """
     from vllm.model_executor.kernels.linear.mixed_precision.rdna_hybrid_w4a16 import (  # noqa: E501
         pack_int4_exllama_shuffle,
@@ -482,25 +560,32 @@ def _process_weights_rdna_hybrid(
         unpack_quantized_values_into_int32,
     )
 
+    def _unpack(w: torch.Tensor) -> torch.Tensor:
+        if w.dtype == torch.uint8:
+            # MoeWNA16 keeps the even K element in the low nibble.
+            return torch.stack((w & 0xF, w >> 4), dim=-1).view(w.size(0), -1)
+        return unpack_quantized_values_into_int32(w, scalar_types.uint4, packed_dim=1)
+
     def _repack(w: torch.Tensor) -> torch.Tensor:
         # One expert at a time to bound the unpacked int32 temporary.
-        experts = [
-            pack_int4_exllama_shuffle(
-                unpack_quantized_values_into_int32(
-                    w[e], scalar_types.uint4, packed_dim=1
-                )
-            )
-            for e in range(w.size(0))
-        ]
+        experts = [pack_int4_exllama_shuffle(_unpack(w[e])) for e in range(w.size(0))]
         return _pad_rows_off_cache_cliff(torch.stack(experts))
+
+    def _repack_zeros(zp: torch.Tensor | None) -> torch.Tensor | None:
+        if zp is None:
+            return None
+        if zp.dtype == torch.uint8:
+            # Four little-endian bytes along N make one int32 of eight rows.
+            zp = zp.transpose(1, 2).contiguous().view(torch.int32).transpose(1, 2)
+        return zp.contiguous()
 
     return (
         _repack(w13),
         _repack(w2),
         w13_scale.contiguous(),
         w2_scale.contiguous(),
-        None,  # w13_qzeros
-        None,  # w2_qzeros
+        _repack_zeros(w13_qzeros),
+        _repack_zeros(w2_qzeros),
         None,  # w13_bias
         None,  # w2_bias
     )
