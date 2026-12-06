@@ -323,6 +323,8 @@ class RocmRdnaAttentionBackend(TritonAttentionBackend):
 class RocmRdnaAttentionImpl(TritonAttentionImpl):
     """Runs the RDNA kernels when they support the call, else Triton."""
 
+    supports_output_row_stride = True
+
     # The sliding window covers max_model_len: without the window's builds,
     # full attention's serve it.
     _window_covers_seqs = False

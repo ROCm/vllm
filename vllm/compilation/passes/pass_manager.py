@@ -63,6 +63,7 @@ from .inductor_pass import (
 )
 from .utility.fix_functionalization import FixFunctionalizationPass
 from .utility.noop_elimination import NoOpEliminationPass
+from .utility.row_stride_marker import RowStrideMarkerPass
 
 logger = init_logger(__name__)
 
@@ -130,6 +131,10 @@ class PostGradPassManager(CustomGraphPass):  # type: ignore[misc]
 
         # clean up after lowering again
         self.post_cleanup(graph)
+        VllmInductorPass.dump_prefix += 1
+
+        # After lowering, so it sees which IR ops became ATen ops.
+        self.row_stride_marker(graph)
         VllmInductorPass.dump_prefix += 1
 
         # always run fix_functionalization last
@@ -225,6 +230,7 @@ class PostGradPassManager(CustomGraphPass):  # type: ignore[misc]
                 self.passes += [QKNormRoPEFusionPass(config)]
 
             self.ir_lowering = VllmIRLoweringPass(config)
+            self.row_stride_marker = RowStrideMarkerPass(config)
             self.clone_elimination = UnsafeCloneEliminationPass(config)
             self.post_cleanup = PostCleanupPass(config)
             self.fix_functionalization = FixFunctionalizationPass(config)
@@ -248,6 +254,7 @@ class PostGradPassManager(CustomGraphPass):  # type: ignore[misc]
         passes.append(self.ir_lowering.uuid())
         passes.append(self.clone_elimination.uuid())
         passes.append(self.post_cleanup.uuid())
+        passes.append(self.row_stride_marker.uuid())
         passes.append(self.fix_functionalization.uuid())
 
         # Include the compile range in the uuid to ensure that inductor
