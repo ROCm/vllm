@@ -71,11 +71,11 @@ class _Mode:
         self.src_off = torch.zeros(MAX_REQS, **i32)
         self.num_accepted = torch.ones(MAX_REQS, **i32)
 
-    def step(self, nc, na, inputs, params, q_len):
+    def step(self, nc, na, inputs, params, q_lens):
         """One spec verify of every request, as the V2 runner sequences it."""
         n = len(nc)
         rows = torch.arange(n, dtype=torch.int32, device=DEV)
-        qsl = torch.arange(0, (n + 1) * q_len, q_len, dtype=torch.int32, device=DEV)
+        qsl = torch.tensor([0] + q_lens).cumsum(0).to(DEV, torch.int32)
         preprocess_mamba_align_fused_kernel[(1,)](
             rows,
             self.state_idx,
@@ -89,8 +89,10 @@ class _Mode:
             MAMBA_BLOCK_SIZE=BLOCK,
         )
         self.ctx.run_fused_precopy(n, self.state_idx, self.src_col, self.src_off, rows)
-        cols = torch.tensor([(c + q_len - 1) // BLOCK for c in nc], device=DEV)
-        slots = self.bt[:n].gather(1, cols[:, None] + torch.arange(q_len, device=DEV))
+        # production passes 1 + NUM_SPEC slots per row whatever its draft count
+        cols = torch.tensor([(c + q - 1) // BLOCK for c, q in zip(nc, q_lens)])
+        cols = cols.to(DEV)[:, None] + torch.arange(NUM_SPEC + 1, device=DEV)
+        slots = self.bt[:n].gather(1, cols)
         out, _ = aiter_kda.fused_recurrent_kda(
             *inputs,
             **params,
@@ -125,24 +127,26 @@ class _Mode:
 
 
 def _run(modes, vocab, params, true_tok, nc, steps, gen):
-    """Random-acceptance steps with 0..NUM_SPEC drafts (the running column can
-    move back): accepted positions carry the true tokens and rejected drafts
-    junk; returns {(row, position): [output per mode]}."""
+    """Random-acceptance steps with 0..NUM_SPEC drafts per row (the running
+    column can move back): accepted positions carry the true tokens and
+    rejected drafts junk; returns {(row, position): [output per mode]}."""
     outs = {}
     for _ in range(steps):
-        q_len = int(torch.randint(1, NUM_SPEC + 2, (1,), generator=gen))
-        na = torch.randint(1, q_len + 1, (len(nc),), generator=gen).tolist()
+        q_lens = torch.randint(1, NUM_SPEC + 2, (len(nc),), generator=gen).tolist()
+        na = [int(torch.randint(1, q + 1, (1,), generator=gen)) for q in q_lens]
         toks = []
-        for r, c in enumerate(nc):
-            junk = torch.randint(0, vocab[0].shape[0], (q_len,), generator=gen)
-            accepted = torch.arange(q_len) < na[r]
-            toks.append(torch.where(accepted, true_tok[r, c : c + q_len], junk))
+        for r, (c, q) in enumerate(zip(nc, q_lens)):
+            junk = torch.randint(0, vocab[0].shape[0], (q,), generator=gen)
+            accepted = torch.arange(q) < na[r]
+            toks.append(torch.where(accepted, true_tok[r, c : c + q], junk))
         ids = torch.cat(toks).to(DEV)
         inputs = [x[ids].unsqueeze(0) for x in vocab]
-        res = [m.step(nc, na, inputs, params, q_len) for m in modes]
+        res = [m.step(nc, na, inputs, params, q_lens) for m in modes]
+        start = 0
         for r, c in enumerate(nc):
             for t in range(na[r]):
-                outs[(r, c + t)] = [x[r * q_len + t] for x in res]
+                outs[(r, c + t)] = [x[start + t] for x in res]
+            start += q_lens[r]
         nc = [c + a for c, a in zip(nc, na)]
     return outs, nc
 
