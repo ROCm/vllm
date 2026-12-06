@@ -2324,13 +2324,17 @@ def initialize_model_parallel(
     # full TP x PCP group's members must be listed in that order too, or
     # rank_in_group disagrees with the collectives' output order.
     group_ranks = [sorted(x.tolist()) for x in group_ranks]
-    _DCP = init_model_parallel_group(
-        group_ranks,
-        get_world_group().local_rank,
-        backend,
-        use_message_queue_broadcaster=True,
-        group_name="dcp",
-    )
+    if dcp_size > 1 and group_ranks == _TP.group_ranks:
+        # Same ranks as TP: share its communicators (each RCCL comm costs GiBs).
+        _DCP = _TP
+    else:
+        _DCP = init_model_parallel_group(
+            group_ranks,
+            get_world_group().local_rank,
+            backend,
+            use_message_queue_broadcaster=True,
+            group_name="dcp",
+        )
 
     global _PCP
     assert _PCP is None, "prefill context parallel group is already initialized"
@@ -2572,20 +2576,19 @@ def get_node_count() -> int:
 
 def destroy_model_parallel():
     """Set the groups to none and destroy them."""
-    global _TP, _ETP
+    global _TP, _ETP, _DCP
 
     if _ETP and _ETP is not _TP:
         _ETP.destroy()
     _ETP = None
 
+    if _DCP and _DCP is not _TP:
+        _DCP.destroy()
+    _DCP = None
+
     if _TP:
         _TP.destroy()
     _TP = None
-
-    global _DCP
-    if _DCP:
-        _DCP.destroy()
-    _DCP = None
 
     global _PCP
     if _PCP:
