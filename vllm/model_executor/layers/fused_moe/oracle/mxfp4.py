@@ -175,6 +175,8 @@ class Mxfp4MoeBackend(Enum):
     AITER_TRITON_MXFP4_BF16 = "AITER_TRITON_MXFP4_BF16"
     # W4A16 interface: aiter FlyDSL SiTU MoE (gfx1250), fp8/fp4 acts internally
     AITER_FLYDSL_MXFP4_BF16 = "AITER_FLYDSL_MXFP4_BF16"
+    # aiter Gluon a8w4 SiTU MoE (gfx1250) on the FlyDSL weight layout
+    AITER_GLUON_MXFP4_MXFP8 = "AITER_GLUON_MXFP4_MXFP8"
     AITER_MXFP4_FP8 = "AITER_MXFP4_FP8"  # W4A8: triton kernel
     AITER_MXFP4_MXFP4 = "AITER_MXFP4_MXFP4"  # W4A4: CK kernel (gfx950)
     # W4A4: aiter Triton/Gluon moe_gemm_a4w4 kernel (gfx1250)
@@ -340,6 +342,13 @@ def backend_to_kernel_cls(
 
         return [AiterFlydslMxfp4Experts]
 
+    elif backend == Mxfp4MoeBackend.AITER_GLUON_MXFP4_MXFP8:
+        from vllm.model_executor.layers.fused_moe.experts.aiter_gluon_mxfp4_moe import (  # noqa: E501
+            AiterGluonMxfp4ExpertsMonolithic,
+        )
+
+        return [AiterGluonMxfp4ExpertsMonolithic]
+
     elif backend == Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16:
         from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a16_moe import (
             AiterW4A16ExpertsMonolithic,
@@ -436,6 +445,7 @@ def map_mxfp4_backend(runner_backend: MoEBackend) -> list[Mxfp4MoeBackend]:
         "aiter_triton_mxfp4_mxfp4": [Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP4],
         "aiter_mxfp4_mxfp4": [Mxfp4MoeBackend.AITER_MXFP4_MXFP4],
         "aiter_flydsl_mxfp4_bf16": [Mxfp4MoeBackend.AITER_FLYDSL_MXFP4_BF16],
+        "aiter_gluon_a8w4": [Mxfp4MoeBackend.AITER_GLUON_MXFP4_MXFP8],
         "xpu": [Mxfp4MoeBackend.XPU],
         "cpu": [Mxfp4MoeBackend.CPU],
         "emulation": [Mxfp4MoeBackend.EMULATION],
@@ -1011,6 +1021,7 @@ def mxfp4_round_up_hidden_size_and_intermediate_size(
         aiter_uses_128 = backend in (
             Mxfp4MoeBackend.AITER_MXFP4_BF16,
             Mxfp4MoeBackend.AITER_FLYDSL_MXFP4_BF16,
+            Mxfp4MoeBackend.AITER_GLUON_MXFP4_MXFP8,
         )
 
         # matmul_ogs uses block_k=128 for MXFP4 on pre-CDNA4 GPUs.
@@ -1909,7 +1920,10 @@ def convert_weight_to_mxfp4_moe_kernel_format(
             w2_bias,
         )
 
-    elif mxfp4_backend == Mxfp4MoeBackend.AITER_FLYDSL_MXFP4_BF16:
+    elif mxfp4_backend in (
+        Mxfp4MoeBackend.AITER_FLYDSL_MXFP4_BF16,
+        Mxfp4MoeBackend.AITER_GLUON_MXFP4_MXFP8,
+    ):
         from aiter.ops.shuffle import (
             interleave_gate_up_rows,
             moe_shuffle_scale,
@@ -2369,6 +2383,7 @@ def make_mxfp4_moe_quant_config(
         Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_BF16,
         Mxfp4MoeBackend.AITER_MXFP4_BF16,
         Mxfp4MoeBackend.AITER_FLYDSL_MXFP4_BF16,
+        Mxfp4MoeBackend.AITER_GLUON_MXFP4_MXFP8,
         Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16,
         Mxfp4MoeBackend.CPU,
     ):

@@ -148,6 +148,7 @@ InTreeMoEBackend = Literal[
     "aiter_triton_mxfp4_mxfp4",
     "aiter_flydsl_mxfp4_bf16",
     "aiter_triton_mxfp8_mxfp8",
+    "aiter_gluon_a8w4",
     "flydsl",
     "hpc",
     "emulation",
@@ -392,6 +393,10 @@ class KernelConfig:
       (a8w4/a4w4, ROCm gfx1250; Kimi-K3). Opt-in only, never auto-selected.
     - "aiter_triton_mxfp8_mxfp8": Use the AITER Triton MXFP8 W8A8
       (moe_gemm_a8w8) MoE kernel (ROCm gfx942)
+    - "aiter_gluon_a8w4": Use the AITER Gluon MXFP4 x MXFP8 SiTU MoE chain
+      (sigmoid routing, GEMM1 + SiTU, GEMM2 + reduce; ROCm gfx1250; Kimi-K3)
+      on the FlyDSL weight layout; batches below aiter_gluon_moe_min_tokens
+      run the FlyDSL kernel. Opt-in only, never auto-selected.
     - "flydsl": Use AMD FlyDSL kernels (ROCm only)
     - "rdna3": Use the fused RDNA3 W4A16 HIP kernel (ROCm gfx1100 only)
     - "rdna3_int4_int8": Int4 MoE decode with int8 activations per 32 values
@@ -409,6 +414,10 @@ class KernelConfig:
     BF16 decode uses PrimTS for MTP=3/Q=4 batches with at least 32 requests,
     using the padded batch size for full CUDA graphs.
     """
+
+    aiter_gluon_moe_min_tokens: int = Field(default=1, ge=1)
+    """With moe_backend="aiter_gluon_a8w4": batches with fewer tokens run the
+    AITER FlyDSL MoE kernel (same weights) instead of the Gluon chain."""
 
     sparse_indexer_topk_backend: SparseIndexerTopkBackend = "auto"
     """Backend for the DSA sparse indexer top-k kernel. Available options:
@@ -555,6 +564,7 @@ class KernelConfig:
             "enable_flashinfer_mm_encoder_autotune",
             "enable_rocm_segmented_attn_autotune",
             "enable_rocm_aiter_gemm_warmup",
+            "aiter_gluon_moe_min_tokens",
         }
         if self.linear_backend_per_quant is None:
             ignored_factors.add("linear_backend_per_quant")
