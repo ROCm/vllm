@@ -2431,6 +2431,9 @@ def initialize_model_parallel(
                     coord_store=coord_store,
                     use_all2all=use_all2all,
                 )
+        elif not use_all2all and group_ranks == _TP.group_ranks:
+            # Same ranks as TP: share its communicators (each RCCL comm costs GiBs).
+            _EP = _TP
         else:
             _EP = init_model_parallel_group(
                 group_ranks,
@@ -2586,6 +2589,11 @@ def destroy_model_parallel():
         _DCP.destroy()
     _DCP = None
 
+    global _EP
+    if _EP and _EP is not _TP:
+        _EP.destroy()
+    _EP = None
+
     if _TP:
         _TP.destroy()
     _TP = None
@@ -2610,11 +2618,6 @@ def destroy_model_parallel():
     if _DP:
         _DP.destroy()
     _DP = None
-
-    global _EP
-    if _EP:
-        _EP.destroy()
-    _EP = None
 
     global _EPLB
     if _EPLB:
