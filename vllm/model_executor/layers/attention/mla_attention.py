@@ -3493,7 +3493,10 @@ class MLACommonBaseImpl(MLAAttentionImpl[A], Generic[A]):
             [torch.Tensor, torch.Tensor, bool], tuple[torch.Tensor, torch.Tensor]
         ]
         | None = None,
+        out: torch.Tensor | None = None,
+        lse: torch.Tensor | None = None,
     ):
+        # With out/lse (supports_k_pe_and_merge), chunks merge into them in place.
         # fused_mla_kv_concat_fn(kv_nope, k_pe, use_fp8_prefill) -> (k, v) replaces
         # the per-chunk cast + split + concat below with one fused kernel.
         assert attn_metadata.prefill is not None
@@ -3607,6 +3610,24 @@ class MLACommonBaseImpl(MLAAttentionImpl[A], Generic[A]):
             kv_nope = self.kv_b_proj(kv_c_normed)[0].view(
                 -1, self.num_heads, self.qk_nope_head_dim + self.v_head_dim
             )
+            if out is not None:
+                assert lse is not None and use_fp8_prefill
+                ts = chunk.token_slice
+                k_nope, v = kv_nope.to(prefill_metadata.q_data_type).split(
+                    [self.qk_nope_head_dim, self.v_head_dim], dim=-1
+                )
+                prefill_metadata.prefill_backend.run_prefill_context_chunk(  # type: ignore[call-arg]
+                    chunk=chunk,
+                    q=q[ts],
+                    k=k_nope,
+                    v=v,
+                    out=out[ts],
+                    k_pe=k_pe.to(prefill_metadata.q_data_type),
+                    lse_out=lse[:, ts],
+                    o_init=out[ts],
+                    lse_init=lse[:, ts],
+                )
+                continue
             if fused_mla_kv_concat_fn is not None:
                 k, v = fused_mla_kv_concat_fn(kv_nope, k_pe, use_fp8_prefill)
             else:
@@ -3674,7 +3695,6 @@ class MLACommonBaseImpl(MLAAttentionImpl[A], Generic[A]):
             prefill_metadata.prefill_backend.supports_k_pe_and_merge()
             and use_fp8_prefill
             and output_scale is None
-            and self.dcp_world_size <= 1
         )
         if use_k_pe_and_merge:
             kv_nope = self._kv_b_proj_fp8(kv_c_normed, prefill_metadata.q_data_type)
@@ -3702,7 +3722,17 @@ class MLACommonBaseImpl(MLAAttentionImpl[A], Generic[A]):
                 k_pe=k_pe,
                 lse_out=lse,
             )
-            if has_context:
+            if has_context and self.dcp_world_size > 1:
+                self._context_parallel_compute_prefill_context(
+                    q,
+                    kv_c_and_k_pe_cache,
+                    attn_metadata,
+                    k_scale=k_scale,
+                    dcp_world_size=self.dcp_world_size,
+                    out=output,
+                    lse=lse,
+                )
+            elif has_context:
                 self._compute_prefill_context(
                     q, kv_c_and_k_pe_cache, attn_metadata, k_scale, out=output, lse=lse
                 )

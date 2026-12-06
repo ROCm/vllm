@@ -3256,13 +3256,16 @@ class AiterMLAImpl(MLACommonImpl[AiterMLAMetadata]):
             [torch.Tensor, torch.Tensor, bool], tuple[torch.Tensor, torch.Tensor]
         ]
         | None = None,
+        out: torch.Tensor | None = None,
+        lse: torch.Tensor | None = None,
     ):
         attn_metadata = cast(AiterMLAMetadata, attn_metadata)
         assert attn_metadata.prefill is not None
         prefill = attn_metadata.prefill
         weight = getattr(self.kv_b_proj, "weight", None)
         eligible = (
-            _supports_fused_dcp_prefill_config(
+            out is None
+            and _supports_fused_dcp_prefill_config(
                 self.kv_cache_dtype,
                 prefill.q_data_type,
                 self.kv_lora_rank,
@@ -3288,6 +3291,8 @@ class AiterMLAImpl(MLACommonImpl[AiterMLAMetadata]):
                 k_scale,
                 dcp_world_size,
                 fused_mla_kv_concat_fn,
+                out=out,
+                lse=lse,
             )
         from vllm.platforms import current_platform
 
