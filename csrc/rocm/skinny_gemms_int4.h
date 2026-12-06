@@ -29,11 +29,12 @@
       const int64_t CuCount, const int64_t group_size
 
 // The fused MoE variant; its N is block_size_m.
-#define VLLM_MOE_SKINNY_INT4_SIG                                     \
-  const torch::stable::Tensor &a, const torch::stable::Tensor &w,    \
-      const torch::stable::Tensor &scales, torch::stable::Tensor &c, \
-      const torch::stable::Tensor &expert_ids,                       \
-      const std::optional<torch::stable::Tensor>&sorted_token_ids,   \
+#define VLLM_MOE_SKINNY_INT4_SIG                                         \
+  const torch::stable::Tensor &a, const torch::stable::Tensor &w,        \
+      const torch::stable::Tensor &scales,                               \
+      const std::optional<torch::stable::Tensor>&zero_points,            \
+      torch::stable::Tensor &c, const torch::stable::Tensor &expert_ids, \
+      const std::optional<torch::stable::Tensor>&sorted_token_ids,       \
       const int64_t top_k, const int64_t CuCount, const int64_t group_size
 
 // One instantiation per supported N_in and kernel family; EXT is `extern` to
