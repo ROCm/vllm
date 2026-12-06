@@ -36,10 +36,11 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_rocm_C, rocm_ops) {
       "Tensor? in_bias, int CuCount) -> Tensor");
 
   // Fused MoE variant of wvSplitK_int4_g for decode: one launch over all
-  // expert blocks, symmetric weights only
+  // expert blocks, optional zero points [E, N/8, K/group_size] int32
   rocm_ops.def(
       "fused_moe_wvSplitK_int4_gemm(Tensor a, Tensor w, Tensor scales, "
-      "Tensor! c, Tensor expert_ids, Tensor? sorted_token_ids, "
+      "Tensor? zero_points, Tensor! c, Tensor expert_ids, "
+      "Tensor? sorted_token_ids, "
       "int block_size_m, int top_k, int CuCount, int group_size) -> ()");
 
   // Custom gemm op for skinny matrix-matrix multiplication
