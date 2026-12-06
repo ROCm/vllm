@@ -209,6 +209,23 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         )
         if use_hip_decode:
             logger.info_once("Fused KDA decode kernel (conv+KDA+norm) is enabled.")
+        # --use-replayssm: spec verify stores one state slab plus per-token (a, k, err)
+        # records; the next verify replays the accepted ones (aiter cache_state_updates)
+        self.use_kda_replay = (
+            vllm_config.cache_config.use_replayssm and self.num_spec > 0
+        )
+        if self.use_kda_replay:
+            if not self.use_aiter_decode:
+                raise ValueError(
+                    "--use-replayssm on ROCm Kimi-K3 needs the AITER Gluon KDA decode "
+                    "(gfx950/gfx1250) with an fp32 recurrent state"
+                )
+            if vllm_config.cache_config.mamba_cache_mode == "align":
+                raise ValueError(
+                    "--use-replayssm on ROCm Kimi-K3 does not support "
+                    "--mamba-cache-mode align: cached states would hold replay records"
+                )
+            logger.info_once("Kimi-K3 KDA ReplaySSM: AITER cache_state_updates verify.")
         decode_conv1d_weight = None
         if use_hip_decode or self.use_aiter_decode:
             decode_conv1d_weight = torch.empty(
@@ -457,6 +474,11 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             )
             return
 
+        if self.use_kda_replay and not use_aiter_decode:
+            raise RuntimeError(
+                "ReplaySSM needs the AITER KDA decode, but the recurrent state stride "
+                "is unsupported by the installed AITER"
+            )
         if use_aiter_decode and spec_sequence_masks is not None and m.num_prefills == 0:
             # Spec-only batch (gdn_attn never mixes spec and plain decodes).
             assert spec_state_indices_tensor is not None
@@ -485,6 +507,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                 norm_weight=self.o_norm.weight,
                 norm_eps=self.o_norm.eps,
                 out=core_attn_out[:, :n_spec],
+                cache_state_updates=self.use_kda_replay,
             )
             return
 
@@ -599,22 +622,49 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                 or num_spec_tokens is not None
                 else None
             )
-            core_attn_out_spec, _ = fused_recurrent_kda(
-                q=q_spec,
-                k=k_spec,
-                v=v_spec,
-                raw_g=g1_spec,
-                raw_beta=beta_spec,
-                A_log=self.A_log,
-                dt_bias=self.dt_bias,
-                lower_bound=self.gate_lower_bound,
-                initial_state=recurrent_state,
-                cu_seqlens=spec_cu_seqlens,
-                ssm_state_indices=spec_state_indices_tensor,
-                num_accepted_tokens=num_accepted_tokens,
-                uniform_sequence_length=uniform_sequence_length,
-                out=spec_out,
-            )
+            if self.use_kda_replay:
+                # the replay records are only understood by the AITER kernel
+                from aiter.ops.triton.attention.kda import (
+                    fused_recurrent_kda as aiter_kda,
+                )
+
+                core_attn_out_spec, _ = aiter_kda(
+                    q=q_spec,
+                    k=k_spec,
+                    v=v_spec,
+                    g=g1_spec,
+                    beta=beta_spec,
+                    A_log=self.A_log,
+                    dt_bias=self.dt_bias,
+                    lower_bound=self.gate_lower_bound,
+                    initial_state=recurrent_state,
+                    cu_seqlens=spec_cu_seqlens,
+                    ssm_state_indices=spec_state_indices_tensor,
+                    num_accepted_tokens=num_accepted_tokens,
+                    use_qk_l2norm_in_kernel=True,
+                    use_gate_in_kernel=True,
+                    use_beta_sigmoid_in_kernel=True,
+                    pad_slot_guard=True,
+                    cache_state_updates=True,
+                    out=spec_out,
+                )
+            else:
+                core_attn_out_spec, _ = fused_recurrent_kda(
+                    q=q_spec,
+                    k=k_spec,
+                    v=v_spec,
+                    raw_g=g1_spec,
+                    raw_beta=beta_spec,
+                    A_log=self.A_log,
+                    dt_bias=self.dt_bias,
+                    lower_bound=self.gate_lower_bound,
+                    initial_state=recurrent_state,
+                    cu_seqlens=spec_cu_seqlens,
+                    ssm_state_indices=spec_state_indices_tensor,
+                    num_accepted_tokens=num_accepted_tokens,
+                    uniform_sequence_length=uniform_sequence_length,
+                    out=spec_out,
+                )
 
         # ---------- non-spec path (prefill or plain decode) ----------
         core_attn_out_non_spec = None
