@@ -1360,18 +1360,19 @@ __device__ __forceinline__ void moe_block_rows(
   }
 }
 
+// zero_points_base: [E, N/8, K/GROUP_SIZE] packed uint4, read only with
+// HAS_ZERO_POINTS. Its rows share the scales' K/GROUP_SIZE stride.
 template <typename scalar_t, int THRDS, int YTILE, int WvPrGrp, int A_CHUNK,
-          int UNRL, int N, int GROUP_SIZE>
-__global__ void __launch_bounds__(WvPrGrp* THRDS)
-    moe_wvSplitK_int4_hf_sml_(const int K, const int M, const uint8_t* B_base,
-                              const int B_row_stride,
-                              const scalar_t* __restrict__ A_base,
-                              const scalar_t* scale_base, scalar_t* C_base,
-                              const int* __restrict__ expert_ids,
-                              const int* __restrict__ sorted_token_ids,
-                              const int top_k, const long expert_stride_w,
-                              const long expert_stride_s, const int _WvPrGrp,
-                              const int CuCount, const int num_experts) {
+          int UNRL, int N, int GROUP_SIZE, bool HAS_ZERO_POINTS>
+__global__ void __launch_bounds__(WvPrGrp* THRDS) moe_wvSplitK_int4_hf_sml_(
+    const int K, const int M, const uint8_t* B_base, const int B_row_stride,
+    const scalar_t* __restrict__ A_base, const scalar_t* scale_base,
+    const uint32_t* zero_points_base, scalar_t* C_base,
+    const int* __restrict__ expert_ids,
+    const int* __restrict__ sorted_token_ids, const int top_k,
+    const long expert_stride_w, const long expert_stride_s,
+    const long expert_stride_zp, const int _WvPrGrp, const int CuCount,
+    const int num_experts) {
   const int expert_id = expert_ids[blockIdx.y];
   if (static_cast<unsigned>(expert_id) >= static_cast<unsigned>(num_experts))
     return;
@@ -1380,24 +1381,29 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
   scalar_t* C;
   moe_block_rows<scalar_t, N>(A_base, C_base, sorted_token_ids, top_k, K, M, A,
                               C);
+  const uint32_t* ZP = HAS_ZERO_POINTS
+                           ? zero_points_base + expert_id * expert_stride_zp
+                           : nullptr;
   wvSplitK_int4_compute_sml_<scalar_t, THRDS, YTILE, WvPrGrp, A_CHUNK, UNRL, N,
-                             GROUP_SIZE, false, false, MOE_LDS_ELEMS>(
+                             GROUP_SIZE, HAS_ZERO_POINTS, false, MOE_LDS_ELEMS>(
       K, M, 1, 1, B_base + expert_id * expert_stride_w, A,
-      scale_base + expert_id * expert_stride_s, nullptr, nullptr, C, _WvPrGrp,
+      scale_base + expert_id * expert_stride_s, ZP, nullptr, C, _WvPrGrp,
       CuCount, K / GROUP_SIZE, B_row_stride);
 }
 
 template <typename scalar_t, int THRDS, int YTILE, int WvPrGrp, int A_CHUNK,
-          int UNRL, int N, int GROUP_SIZE>
+          int UNRL, int N, int GROUP_SIZE, bool HAS_ZERO_POINTS>
 __global__ void __launch_bounds__(WvPrGrp* THRDS)
     moe_wvSplitK_int4_hf_(const int K, const int M, const uint8_t* B_base,
                           const int B_row_stride,
                           const scalar_t* __restrict__ A_base,
-                          const scalar_t* scale_base, scalar_t* C_base,
+                          const scalar_t* scale_base,
+                          const uint32_t* zero_points_base, scalar_t* C_base,
                           const int* __restrict__ expert_ids,
                           const int* __restrict__ sorted_token_ids,
                           const int top_k, const long expert_stride_w,
-                          const long expert_stride_s, const int _WvPrGrp,
+                          const long expert_stride_s,
+                          const long expert_stride_zp, const int _WvPrGrp,
                           const int CuCount, const int num_experts) {
   const int expert_id = expert_ids[blockIdx.y];
   if (static_cast<unsigned>(expert_id) >= static_cast<unsigned>(num_experts))
@@ -1407,45 +1413,55 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
   scalar_t* C;
   moe_block_rows<scalar_t, N>(A_base, C_base, sorted_token_ids, top_k, K, M, A,
                               C);
+  const uint32_t* ZP = HAS_ZERO_POINTS
+                           ? zero_points_base + expert_id * expert_stride_zp
+                           : nullptr;
   wvSplitK_int4_compute_<scalar_t, THRDS, YTILE, WvPrGrp, A_CHUNK, UNRL, N,
-                         GROUP_SIZE, false>(
+                         GROUP_SIZE, HAS_ZERO_POINTS>(
       K, M, 1, 1, B_base + expert_id * expert_stride_w, A,
-      scale_base + expert_id * expert_stride_s, nullptr, nullptr, C, _WvPrGrp,
+      scale_base + expert_id * expert_stride_s, ZP, nullptr, C, _WvPrGrp,
       CuCount, K / GROUP_SIZE, B_row_stride);
 }
 #else   // !defined(__HIP__GFX1X__)
 template <typename scalar_t, int THRDS, int YTILE, int WvPrGrp, int A_CHUNK,
-          int UNRL, int N, int GROUP_SIZE>
+          int UNRL, int N, int GROUP_SIZE, bool HAS_ZERO_POINTS>
 __global__ void moe_wvSplitK_int4_hf_sml_(
     const int K, const int M, const uint8_t* B_base, const int B_row_stride,
     const scalar_t* __restrict__ A_base, const scalar_t* scale_base,
-    scalar_t* C_base, const int* __restrict__ expert_ids,
+    const uint32_t* zero_points_base, scalar_t* C_base,
+    const int* __restrict__ expert_ids,
     const int* __restrict__ sorted_token_ids, const int top_k,
-    const long expert_stride_w, const long expert_stride_s, const int _WvPrGrp,
-    const int CuCount, const int num_experts) {
+    const long expert_stride_w, const long expert_stride_s,
+    const long expert_stride_zp, const int _WvPrGrp, const int CuCount,
+    const int num_experts) {
   UNREACHABLE_CODE
 }
 
 template <typename scalar_t, int THRDS, int YTILE, int WvPrGrp, int A_CHUNK,
-          int UNRL, int N, int GROUP_SIZE>
+          int UNRL, int N, int GROUP_SIZE, bool HAS_ZERO_POINTS>
 __global__ void moe_wvSplitK_int4_hf_(
     const int K, const int M, const uint8_t* B_base, const int B_row_stride,
     const scalar_t* __restrict__ A_base, const scalar_t* scale_base,
-    scalar_t* C_base, const int* __restrict__ expert_ids,
+    const uint32_t* zero_points_base, scalar_t* C_base,
+    const int* __restrict__ expert_ids,
     const int* __restrict__ sorted_token_ids, const int top_k,
-    const long expert_stride_w, const long expert_stride_s, const int _WvPrGrp,
-    const int CuCount, const int num_experts) {
+    const long expert_stride_w, const long expert_stride_s,
+    const long expert_stride_zp, const int _WvPrGrp, const int CuCount,
+    const int num_experts) {
   UNREACHABLE_CODE
 }
 #endif  // defined(__HIP__GFX1X__)
 
-// Fused MoE W4A16 GEMM for decode, symmetric (uint4b8) weights only.
+// Fused MoE W4A16 GEMM for decode.
 // A single launch covers all experts: grid.y indexes the expert blocks.
 // a:                [num_tokens, K] if sorted_token_ids is given, else
 //                   [num_expert_blocks * block_size_m, K] pre-permuted
 // w:                [E, N_weight, K/8] int32, ExLlama shuffle packed; the
 //                   row stride may be padded
-// scales:           [E, N_weight, K/group_size]
+// scales:           [E, N_weight, K/group_size], group_size 32, 64 or 128
+// zero_points:      optional [E, N_weight/8, K/group_size] int32, 8 uint4 per
+//                   int32 along N (row n at nibble n % 8); without them the
+//                   weights are uint4b8 (bias 8)
 // c:                [num_slots, N_weight] output
 // expert_ids:       [num_expert_blocks] int32; -1 (or any id outside [0, E))
 //                   marks a padding block
@@ -1469,7 +1485,8 @@ void fused_moe_wvSplitK_int4_gemm_impl(VLLM_MOE_SKINNY_INT4_SIG) {
               "sorted_token_ids must be contiguous int32");
   TORCH_CHECK(w.dtype() == torch::kInt32 && w.dim() == 3 && w.stride(2) == 1,
               "Weights must be int32 [E, N, K/8] with contiguous rows");
-  TORCH_CHECK(group_size == 128, "group_size must be 128, got ", group_size);
+  TORCH_CHECK(group_size == 32 || group_size == 64 || group_size == 128,
+              "group_size must be 32, 64, or 128, got ", group_size);
   TORCH_CHECK(!sorted_token_ids.has_value() || N == 1,
               "sorted_token_ids requires block_size_m == 1");
 
@@ -1478,15 +1495,30 @@ void fused_moe_wvSplitK_int4_gemm_impl(VLLM_MOE_SKINNY_INT4_SIG) {
   TORCH_CHECK(a.size(1) == K_in, "Activation K (", a.size(1),
               ") does not match weight K (", K_in, ")");
   TORCH_CHECK(K_in % 16 == 0, "K must be divisible by 16");
+  TORCH_CHECK(K_in % group_size == 0,
+              "K must be divisible by group_size=", group_size);
   TORCH_CHECK(scales.size(0) == w.size(0) && scales.size(1) == M_in &&
                   scales.size(2) == K_in / group_size,
               "Scales must be [E, N, K/group_size]");
+  if (zero_points.has_value()) {
+    TORCH_CHECK(
+        zero_points->dtype() == torch::kInt32 && zero_points->is_contiguous(),
+        "Zero points must be contiguous int32");
+    TORCH_CHECK(M_in % 8 == 0,
+                "N must be divisible by 8 for packed zero points, got ", M_in);
+    TORCH_CHECK(zero_points->dim() == 3 && zero_points->size(0) == w.size(0) &&
+                    zero_points->size(1) == M_in / 8 &&
+                    zero_points->size(2) == K_in / group_size,
+                "Zero points must be [E, N/8, K/group_size]");
+  }
 
   const int num_experts = static_cast<int>(w.size(0));
   const int num_expert_blocks = static_cast<int>(expert_ids.size(0));
   const int B_row_stride = static_cast<int>(w.stride(1) * sizeof(int32_t));
   const long expert_stride_w = w.stride(0) * static_cast<long>(sizeof(int32_t));
   const long expert_stride_s = scales.stride(0);
+  const long expert_stride_zp =
+      zero_points.has_value() ? zero_points->stride(0) : 0;
   const int top_k_in =
       sorted_token_ids.has_value() ? static_cast<int>(top_k) : 1;
   const int max_lds_len = get_lds_size_int4() / 2;
@@ -1497,54 +1529,61 @@ void fused_moe_wvSplitK_int4_gemm_impl(VLLM_MOE_SKINNY_INT4_SIG) {
   const at::cuda::OptionalCUDAGuard device_guard(device_of(a));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
-#define MOE_WVSPLITK_INT4G_LAUNCH(_YTILE, _W, _AC, _UNRL, _N, _GS)            \
-  {                                                                           \
-    dim3 block(32, _W);                                                       \
-    int __wvPrGrp = mindiv_int4(M_in, CuCount * _YTILE, _W);                  \
-    if (K_in * _N <= MOE_LDS_ELEMS && M_in % _YTILE == 0)                     \
-      moe_wvSplitK_int4_hf_sml_<fptype, 32, _YTILE, _W, _AC, _UNRL, _N, _GS>  \
-          <<<grid, block, 0, stream>>>(K_in, M_in, wptr, B_row_stride, aptr,  \
-                                       sptr, cptr, eidptr, stidptr, top_k_in, \
-                                       expert_stride_w, expert_stride_s,      \
-                                       __wvPrGrp, CuCount, num_experts);      \
-    else                                                                      \
-      moe_wvSplitK_int4_hf_<fptype, 32, _YTILE, _W, _AC, _UNRL, _N, _GS>      \
-          <<<grid, block, 0, stream>>>(K_in, M_in, wptr, B_row_stride, aptr,  \
-                                       sptr, cptr, eidptr, stidptr, top_k_in, \
-                                       expert_stride_w, expert_stride_s,      \
-                                       __wvPrGrp, CuCount, num_experts);      \
+#define MOE_WVSPLITK_INT4G_LAUNCH(_YTILE, _W, _AC, _UNRL, _N, _GS, _HAS_ZP)  \
+  {                                                                          \
+    dim3 block(32, _W);                                                      \
+    int __wvPrGrp = mindiv_int4(M_in, CuCount * _YTILE, _W);                 \
+    if (K_in * _N <= MOE_LDS_ELEMS && M_in % _YTILE == 0)                    \
+      moe_wvSplitK_int4_hf_sml_<fptype, 32, _YTILE, _W, _AC, _UNRL, _N, _GS, \
+                                _HAS_ZP><<<grid, block, 0, stream>>>(        \
+          K_in, M_in, wptr, B_row_stride, aptr, sptr, zpptr, cptr, eidptr,   \
+          stidptr, top_k_in, expert_stride_w, expert_stride_s,               \
+          expert_stride_zp, __wvPrGrp, CuCount, num_experts);                \
+    else                                                                     \
+      moe_wvSplitK_int4_hf_<fptype, 32, _YTILE, _W, _AC, _UNRL, _N, _GS,     \
+                            _HAS_ZP><<<grid, block, 0, stream>>>(            \
+          K_in, M_in, wptr, B_row_stride, aptr, sptr, zpptr, cptr, eidptr,   \
+          stidptr, top_k_in, expert_stride_w, expert_stride_s,               \
+          expert_stride_zp, __wvPrGrp, CuCount, num_experts);                \
   }
 
-#define MOE_WVSPLIT_INT4G_GS_W_AC(_YTILE, _W, _AC, _UNRL, _N) \
-  MOE_WVSPLITK_INT4G_LAUNCH(_YTILE, _W, _AC, _UNRL, _N, 128)
+#define MOE_WVSPLIT_INT4G_GS_W_AC(_YTILE, _W, _AC, _UNRL, _N, _HAS_ZP)    \
+  {                                                                       \
+    if (group_size == 32)                                                 \
+      MOE_WVSPLITK_INT4G_LAUNCH(_YTILE, _W, _AC, _UNRL, _N, 32, _HAS_ZP)  \
+    else if (group_size == 64)                                            \
+      MOE_WVSPLITK_INT4G_LAUNCH(_YTILE, _W, _AC, _UNRL, _N, 64, _HAS_ZP)  \
+    else                                                                  \
+      MOE_WVSPLITK_INT4G_LAUNCH(_YTILE, _W, _AC, _UNRL, _N, 128, _HAS_ZP) \
+  }
 
-#define MOE_WVSPLIT_INT4G_GS(_YTILE, _UNRL, _N) \
-  MOE_WVSPLIT_INT4G_GS_W_AC(_YTILE, 16, 16, _UNRL, _N)
+#define MOE_WVSPLIT_INT4G_GS(_YTILE, _UNRL, _N, _HAS_ZP) \
+  MOE_WVSPLIT_INT4G_GS_W_AC(_YTILE, 16, 16, _UNRL, _N, _HAS_ZP)
 
 // Dispatch tuned on gfx1151 (Qwen3.5/3.6-A3B MoE: gate_up K=2048, down K=512).
-#define MOE_WVSPLIT_INT4G_TILE(_sYT, __N)                             \
+#define MOE_WVSPLIT_INT4G_TILE(_sYT, __N, _HAS_ZP)                    \
   {                                                                   \
     if (K_in * __N > max_lds_len) {                                   \
       if (_sYT < 30)                                                  \
-        MOE_WVSPLIT_INT4G_GS(4, 2, __N)                               \
+        MOE_WVSPLIT_INT4G_GS(4, 2, __N, _HAS_ZP)                      \
       else                                                            \
-        MOE_WVSPLIT_INT4G_GS(4, 1, __N)                               \
+        MOE_WVSPLIT_INT4G_GS(4, 1, __N, _HAS_ZP)                      \
     } else if (__N >= 4 && _sYT >= 480)                               \
-      MOE_WVSPLIT_INT4G_GS(4, 1, __N)                                 \
+      MOE_WVSPLIT_INT4G_GS(4, 1, __N, _HAS_ZP)                        \
     else if (__N >= 3 && _sYT >= 40)                                  \
-      MOE_WVSPLIT_INT4G_GS(4, 1, __N)                                 \
+      MOE_WVSPLIT_INT4G_GS(4, 1, __N, _HAS_ZP)                        \
     else if (__N >= 3 && _sYT < 40 && (K_in <= 2048 || K_in >= 4096)) \
-      MOE_WVSPLIT_INT4G_GS(2, 4, __N)                                 \
+      MOE_WVSPLIT_INT4G_GS(2, 4, __N, _HAS_ZP)                        \
     else if (__N >= 3 && _sYT < 40)                                   \
-      MOE_WVSPLIT_INT4G_GS(2, 2, __N)                                 \
+      MOE_WVSPLIT_INT4G_GS(2, 2, __N, _HAS_ZP)                        \
     else if (__N >= 2)                                                \
-      MOE_WVSPLIT_INT4G_GS(2, 2, __N)                                 \
+      MOE_WVSPLIT_INT4G_GS(2, 2, __N, _HAS_ZP)                        \
     else if (K_in == 2048)                                            \
-      MOE_WVSPLIT_INT4G_GS_W_AC(4, 32, 32, 4, __N)                    \
+      MOE_WVSPLIT_INT4G_GS_W_AC(4, 32, 32, 4, __N, _HAS_ZP)           \
     else if (K_in == 512)                                             \
-      MOE_WVSPLIT_INT4G_GS_W_AC(4, 32, 8, 1, __N)                     \
+      MOE_WVSPLIT_INT4G_GS_W_AC(4, 32, 8, 1, __N, _HAS_ZP)            \
     else                                                              \
-      MOE_WVSPLIT_INT4G_GS(2, 4, __N)                                 \
+      MOE_WVSPLIT_INT4G_GS(2, 4, __N, _HAS_ZP)                        \
   }
 
   AT_DISPATCH_REDUCED_FLOATING_TYPES(
@@ -1553,6 +1592,10 @@ void fused_moe_wvSplitK_int4_gemm_impl(VLLM_MOE_SKINNY_INT4_SIG) {
         const uint8_t* wptr = reinterpret_cast<const uint8_t*>(w.data_ptr());
         const fptype* aptr = reinterpret_cast<const fptype*>(a.data_ptr());
         const fptype* sptr = reinterpret_cast<const fptype*>(scales.data_ptr());
+        const uint32_t* zpptr =
+            zero_points.has_value()
+                ? reinterpret_cast<const uint32_t*>(zero_points->data_ptr())
+                : nullptr;
         fptype* cptr = reinterpret_cast<fptype*>(c.data_ptr());
         const int* eidptr = expert_ids.data_ptr<int32_t>();
         const int* stidptr = sorted_token_ids.has_value()
@@ -1560,7 +1603,10 @@ void fused_moe_wvSplitK_int4_gemm_impl(VLLM_MOE_SKINNY_INT4_SIG) {
                                  : nullptr;
 
         int sYT = (M_in + CuCount * 4 - 1) / (CuCount * 4);
-        MOE_WVSPLIT_INT4G_TILE(sYT, N)
+        if (zero_points.has_value())
+          MOE_WVSPLIT_INT4G_TILE(sYT, N, true)
+        else
+          MOE_WVSPLIT_INT4G_TILE(sYT, N, false)
       });
 
 #undef MOE_WVSPLITK_INT4G_LAUNCH

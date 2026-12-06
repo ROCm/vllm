@@ -280,27 +280,32 @@ def _backend_incompatibility_reason(
             or moe_config.hidden_dim != moe_config.hidden_dim_unpadded
         ):
             return "padded layers are only supported with SiTU"
+
+    from vllm.model_executor.layers.quantization.auto_awq import AutoAWQConfig
+    from vllm.model_executor.layers.quantization.auto_gptq import AutoGPTQConfig
+    from vllm.model_executor.layers.quantization.moe_wna16 import MoeWNA16Config
+
     if backend == WNA16MoEBackend.RDNA_HYBRID:
         from vllm.model_executor.layers.fused_moe.experts.rdna_hybrid_w4a16_moe import (  # noqa: E501
             SUPPORTED_GROUP_SIZES,
         )
 
-        if not isinstance(quant_config, QuantizationArgs):
-            return "only compressed-tensors checkpoints are supported"
-        if may_have_zp:
-            return "asymmetric checkpoints are not supported"
+        if isinstance(quant_config, QuantizationArgs):
+            if quant_config.actorder == "group":
+                return "group activation ordering is not supported"
+            if quant_config.strategy != QuantizationStrategy.GROUP:
+                return "only group-wise scales are supported"
+        elif isinstance(quant_config, MoeWNA16Config):
+            # AutoAWQ MoE layers fall back to MoeWNA16 on ROCm; its GPTQ
+            # loader output has not been validated with these kernels.
+            if quant_config.linear_quant_method not in ("awq", "awq_marlin"):
+                return "only AWQ MoeWNA16 checkpoints are supported"
+        else:
+            return "only compressed-tensors and AWQ checkpoints are supported"
         if may_have_bias:
             return "expert bias is not supported"
-        if quant_config.actorder == "group":
-            return "group activation ordering is not supported"
-        if quant_config.strategy != QuantizationStrategy.GROUP:
-            return "only group-wise scales are supported"
         if quant_config.group_size not in SUPPORTED_GROUP_SIZES:
             return f"group size must be one of {SUPPORTED_GROUP_SIZES}"
-
-    from vllm.model_executor.layers.quantization.auto_awq import AutoAWQConfig
-    from vllm.model_executor.layers.quantization.auto_gptq import AutoGPTQConfig
-    from vllm.model_executor.layers.quantization.moe_wna16 import MoeWNA16Config
 
     if backend == WNA16MoEBackend.ZEN_CPU:
         if not envs.VLLM_CPU_INT4_W4A8:
@@ -1865,7 +1870,9 @@ def convert_to_wna16_moe_kernel_format(
             _process_weights_rdna_hybrid,
         )
 
-        return _process_weights_rdna_hybrid(w13, w2, w13_scale, w2_scale)
+        return _process_weights_rdna_hybrid(
+            w13, w2, w13_scale, w2_scale, w13_qzeros, w2_qzeros
+        )
     elif backend == WNA16MoEBackend.CPU:
         return _process_weights_cpu(
             quant_config,

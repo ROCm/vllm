@@ -2124,11 +2124,13 @@ def fused_moe_wvSplitK_int4_gemm(
     group_size: int,
     sorted_token_ids: torch.Tensor | None = None,
     top_k: int = 1,
+    zero_points: torch.Tensor | None = None,
 ) -> None:
     torch.ops._rocm_C.fused_moe_wvSplitK_int4_gemm(
         a,
         w,
         scales,
+        zero_points,
         c,
         expert_ids,
         sorted_token_ids,
