@@ -673,9 +673,10 @@ def kda_replay_commit_align_kernel(
     (a[K], k[K], err[V]) records, so bt[c + j] is no state for j >= 1:
     - a crossed block boundary gets the state after token j_b, replayed from
       slot 0, in its cached block (the generic copy skips temporal states);
-    - a row whose running column may move next step gets its final state in
-      slot 0 and identity records in slots 1..na-1, so both the next verify's
-      replay and the generic pre-copy (temporal bias 0) see that state.
+    - a row whose running column may move (either way) next step gets its
+      final state in slot 0 and identity records in slots 1..na-1, so both the
+      next verify's replay and the generic pre-copy (temporal bias 0) see
+      that state.
     Grid: (num_reqs, num_states, HV); one program owns one head of one layer.
     """
     batch_idx = tl.program_id(0)
@@ -695,8 +696,11 @@ def kda_replay_commit_align_kernel(
     needs_copy, j_b, dest_col = mamba_state_copy_boundary(
         new_num_computed - num_accepted + 1, new_num_computed, block_size
     )
+    # the next column is (new + drafts) // B, 0 <= drafts <= NUM_SPEC: fewer
+    # scheduled drafts (token budget, max_model_len) can move it back
     materialize = (num_accepted > 1) & (
-        (new_num_computed + NUM_SPEC) // block_size > col
+        ((new_num_computed + NUM_SPEC) // block_size > col)
+        | (new_num_computed // block_size < col)
     )
     if not (needs_copy | materialize):
         return
