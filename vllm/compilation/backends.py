@@ -52,6 +52,7 @@ from .partition_rules import (
 from .passes.inductor_pass import InductorPass, pass_context
 from .passes.ir.inplace_functionalization import VllmIRInplaceFunctionalizationPass
 from .passes.pass_manager import PostGradPassManager
+from .row_stride import pad_attention_outputs
 
 logger = init_logger(__name__)
 
@@ -1184,6 +1185,10 @@ class VllmBackend:
             fx_split_ops: list[str] = []
         else:
             fx_split_ops = self.compilation_config.splitting_ops or []
+
+        # Before the split: an attention layer and the reader of its output
+        # land in different graphs.
+        pad_attention_outputs(graph, example_inputs, self.vllm_config)
 
         self.split_gm, self.piecewise_graphs = split_graph(graph, fx_split_ops)
 

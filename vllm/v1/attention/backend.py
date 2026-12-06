@@ -819,6 +819,10 @@ class AttentionImplBase(ABC, Generic[T]):
     # impls without one run the top-k MQA path for all requests.
     supports_dense_mha_prefill: ClassVar[bool] = True
 
+    # Whether this impl writes its [num_tokens, hidden] output with any row
+    # stride, for every batch size it serves.
+    supports_output_row_stride: ClassVar[bool] = False
+
     # Required attributes that all impls should have
     num_heads: int
     head_size: int

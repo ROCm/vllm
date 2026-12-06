@@ -10,7 +10,9 @@ weight buffer: a layer this kernel accepts runs both prefill and decode
 through AITER.
 
 Weight rows use the gfx115x row stride of `padded_row_stride_bytes` (an odd
-multiple of 128 B, as RDNAHybrid's); activations, outputs, scales and
+multiple of 128 B, as RDNAHybrid's). The kernel asks for its activation rows
+with the same stride, and gets them when the op that produces them can write
+them so (see vllm/model_executor/layers/row_stride.py); outputs, scales and
 zero-points stay dense. The
 zero-points are handed over as vLLM packs them: [ceil(N/8), K/G] int32 words
 with row n in nibble n % 8.
@@ -24,6 +26,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     unpack_quantized_values_into_int32,
 )
+from vllm.model_executor.layers.row_stride import with_row_stride
 from vllm.model_executor.parameter import permute_param_layout_
 from vllm.platforms import current_platform
 from vllm.scalar_type import ScalarType, scalar_types
@@ -93,6 +96,14 @@ def pad_weight_rows(packed: torch.Tensor) -> torch.Tensor:
     return buf[:, :row_bytes].view(torch.int8)
 
 
+def activation_row_elems(k: int, elem_bytes: int) -> int:
+    """Row stride in elements of the [M, K] activations: padded on gfx115x,
+    dense elsewhere."""
+    if not _on_gfx115x():
+        return k
+    return padded_row_stride_bytes(k * elem_bytes) // elem_bytes
+
+
 def _caches_dense_prefill() -> bool:
     """Whether the user asked RDNAHybrid to cache a dense prefill copy, which
     beats this kernel for prefill (and wvSplitK_int4_g for decode)."""
@@ -159,14 +170,19 @@ class AiterW4A16LinearKernel(MPLinearKernel):
                 "RDNAHybridW4A16LinearKernel",
             )
         try:
-            supported = rocm_aiter_ops.hipb_w4a16_is_supported(
-                c.act_type,
-                N,
-                K,
-                c.group_size,
-                c.zero_points,
-                2 * weight_row_bytes(K),
-                _batch_buckets(),
+            # Activations come dense or row-padded, see `with_row_stride`.
+            supported = all(
+                rocm_aiter_ops.hipb_w4a16_is_supported(
+                    c.act_type,
+                    N,
+                    K,
+                    c.group_size,
+                    c.zero_points,
+                    2 * weight_row_bytes(K),
+                    _batch_buckets(),
+                    ldb,
+                )
+                for ldb in {K, activation_row_elems(K, c.act_type.itemsize)}
             )
         except Exception as e:
             # A broken AITER install (JIT build, kernel table) must not stop
@@ -237,8 +253,11 @@ class AiterW4A16LinearKernel(MPLinearKernel):
     ) -> torch.Tensor:
         c = self.config
         w_q = getattr(layer, self.w_q_name)
+        x_2d = x.reshape(-1, x.shape[-1])
         output = rocm_aiter_ops.hipb_w4a16_mm(
-            x.reshape(-1, x.shape[-1]),
+            with_row_stride(
+                x_2d, activation_row_elems(x_2d.shape[1], x_2d.element_size())
+            ),
             w_q,
             getattr(layer, self.SCALE_BUFFER_NAME),
             c.group_size,
