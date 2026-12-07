@@ -130,6 +130,147 @@ def _quantize_key(
             tl.store(Cache + page * CS + 4096 + tl.arange(0, 4) * 64 + shuffled, scales)
 
 
+@triton.jit
+def _welford_pair(mean, m2, OFF: tl.constexpr, COUNT: tl.constexpr):
+    # torch's cuWelfordCombine of lanes i and i + OFF, each holding COUNT values
+    own_mean, other_mean = tl.split(tl.permute(tl.reshape(mean, (2, OFF)), (1, 0)))
+    own_m2, other_m2 = tl.split(tl.permute(tl.reshape(m2, (2, OFF)), (1, 0)))
+    delta = own_mean - other_mean
+    mean = 0.5 * other_mean + 0.5 * own_mean
+    return mean, (other_m2 + own_m2) + delta * delta * (COUNT * 0.5)
+
+
+@triton.jit
+def _quantize_prologue(
+    Q,
+    K,
+    V,
+    NormW,
+    NormB,
+    Cache,
+    Slots,
+    Payload,
+    Scales,
+    Weights,
+    num_keys,
+    eps,
+    weight_scale,
+    softmax_scale,
+    QS: tl.constexpr,
+    QH: tl.constexpr,
+    KS: tl.constexpr,
+    VS: tl.constexpr,
+    CS: tl.constexpr,
+    H: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    row, head = tl.program_id(0), tl.program_id(1)
+    if head < H:
+        values = tl.load(Q + row * QS + head * QH + tl.arange(0, 128)).to(tl.float32)
+        packed, scales = _quantize(values)
+        tl.store(Payload + (row * H + head) * 64 + tl.arange(0, 64), packed)
+        tl.store(Scales + (row * H + head) * 4 + tl.arange(0, 4), scales)
+    else:
+        heads = tl.arange(0, BLOCK_H)
+        value = tl.load(V + row * VS + heads, heads < H, 0)
+        value = (value.to(tl.float32) * weight_scale).to(V.dtype.element_ty)
+        weight = value.to(tl.float32) * softmax_scale
+        tl.store(Weights + row * H + heads, weight, heads < H)
+        slot = tl.load(Slots + row, row < num_keys, -1).to(tl.int64)
+        if slot >= 0:
+            # Bitwise torch 2.13 gfx1250 F.layer_norm: Welford, 32 lanes x 4, tree
+            x = tl.load(K + row * KS + tl.arange(0, 128)).to(tl.float32)
+            lanes = tl.reshape(x, (32, 4))
+            col = tl.arange(0, 4)[None, :]
+            mean = tl.zeros((32,), tl.float32)
+            m2 = tl.zeros((32,), tl.float32)
+            for j in tl.static_range(4):
+                v = tl.sum(tl.where(col == j, lanes, 0.0), 1)
+                delta = v - mean
+                # v_rcp_f32 reciprocals; only 1/3 is inexact
+                rcp = 0.3333333134651184 if j == 2 else 1.0 / (j + 1.0)
+                mean = tl.fma(delta, rcp, mean)
+                m2 = tl.fma(delta, v - mean, m2)
+            mean, m2 = _welford_pair(mean, m2, 16, 4)
+            mean, m2 = _welford_pair(mean, m2, 8, 8)
+            mean, m2 = _welford_pair(mean, m2, 4, 16)
+            mean, m2 = _welford_pair(mean, m2, 2, 32)
+            mean, m2 = _welford_pair(mean, m2, 1, 64)
+            mean = tl.sum(mean, 0)
+            rstd = tl.math.rsqrt(tl.sum(m2, 0) / 128.0 + eps)
+            w = tl.load(NormW + tl.arange(0, 128)).to(tl.bfloat16).to(tl.float32)
+            b = tl.load(NormB + tl.arange(0, 128)).to(tl.bfloat16).to(tl.float32)
+            t = rstd * (x - mean)
+            y = tl.fma(w, t, b)
+            bits = y.to(tl.int32, bitcast=True)
+            # torch rounds element 2 of each 4 once (v_fma_mixlo_bf16): break ties
+            exact = tl.fma(w.to(tl.float64), t.to(tl.float64), b.to(tl.float64) - y)
+            tie = ((bits & 0xFFFF) == 0x8000) & (tl.arange(0, 128) % 4 == 2)
+            step = tl.where((exact > 0) == (y > 0), 1, -1)
+            bits = tl.where(tie & (exact != 0), bits + step, bits)
+            bits = (bits + 0x7FFF + ((bits >> 16) & 1)) & -65536
+            packed, scales = _quantize(bits.to(tl.float32, bitcast=True))
+            page, offset = slot // 64, slot % 64
+            tl.store(Cache + page * CS + offset * 64 + tl.arange(0, 64), packed)
+            tl.store(Cache + page * CS + 4096 + offset * 4 + tl.arange(0, 4), scales)
+
+
+def quantize_prologue(
+    q: torch.Tensor,
+    keys: torch.Tensor,
+    values: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_bias: torch.Tensor,
+    eps: float,
+    cache: torch.Tensor,
+    slots: torch.Tensor | None,
+    weight_scale: float,
+    softmax_scale: float,
+    payload: torch.Tensor,
+    scales: torch.Tensor,
+    weights: torch.Tensor,
+) -> None:
+    """One launch for quantize_queries(natural=True), the index weights and
+    LayerNorm + store_keys(natural=True) of the raw keys; same bytes as those.
+    slots=None (profiling run) skips the cache write."""
+    rows, heads, _ = q.shape
+    if q.stride(2) != 1 or keys.stride(1) != 1 or values.stride(1) != 1:
+        raise ValueError("FP4 prologue requires unit-stride heads, keys and values")
+    if keys.shape[1] != 128 or q.shape[2] != 128 or values.shape[1] != heads:
+        raise ValueError("FP4 prologue requires 128-element heads and keys")
+    if keys.dtype != torch.bfloat16:
+        raise ValueError("FP4 prologue reproduces the bf16 LayerNorm only")
+    if slots is not None:
+        cache_views(cache)
+        if slots.ndim != 1 or slots.numel() > rows or slots.stride(0) != 1:
+            raise ValueError("Each key requires at most one slot entry")
+    if rows:
+        _quantize_prologue[(rows, heads + 1)](
+            q,
+            keys,
+            values,
+            norm_weight,
+            norm_bias,
+            weights if slots is None else cache,
+            weights if slots is None else slots,
+            payload,
+            scales,
+            weights,
+            0 if slots is None else slots.numel(),
+            eps,
+            weight_scale,
+            softmax_scale,
+            q.stride(0),
+            q.stride(1),
+            keys.stride(0),
+            values.stride(0),
+            0 if slots is None else cache.stride(0),
+            heads,
+            triton.next_power_of_2(heads),
+            num_warps=1,
+        )
+
+
 def quantize_queries(
     q: torch.Tensor, natural: bool = False
 ) -> tuple[torch.Tensor, torch.Tensor]:

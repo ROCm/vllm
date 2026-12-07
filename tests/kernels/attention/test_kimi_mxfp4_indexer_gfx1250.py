@@ -138,3 +138,55 @@ def test_decode_and_prefill_score_the_merged_cache(next_n, workspace_init):
     got = torch.stack([prefill[r, starts[r] : starts[r] + ctx] for r in range(rows)])
     err = (got[inside] - ref[inside]).abs().max() / ref[inside].abs().max()
     assert err < 1e-3, f"prefill max-abs relative error {err:.2e}"
+
+
+@pytest.mark.parametrize("rows", [8, 1000])
+def test_fused_prologue_matches_unfused(rows):
+    from vllm.models.kimi_k3.amd.dsa import KimiK3DSAIndexerKNorm, _index_weights_kernel
+    from vllm.models.kimi_k3.amd.ops.fp4_indexer import (
+        quantize_prologue,
+        quantize_queries,
+        store_keys,
+    )
+
+    torch.manual_seed(rows)
+    heads, ws, ss = 32, 32**-0.5, 128**-0.5
+    q = torch.randn(rows, heads, 128, dtype=torch.bfloat16, device="cuda")
+    kv = torch.randn(rows, 128 + heads, dtype=torch.bfloat16, device="cuda") * 3 + 1
+    keys, values = kv.split([128, heads], -1)
+    norm = KimiK3DSAIndexerKNorm(128, 1e-5).cuda()
+    norm.weight.data.normal_(1, 0.3)
+    norm.bias.data.normal_(0, 0.1)
+    pages = (rows + 63) // 64 * 2
+    slots = torch.randperm(pages * 64, device="cuda")[: rows - 3]
+    slots[::7] = -1
+    storage, cache = _merged_cache(pages)
+    store_keys(norm(keys.contiguous())[: slots.numel()], cache, slots, natural=True)
+    payload, scales = quantize_queries(q, natural=True)
+    weights = torch.empty(rows, heads, device="cuda")
+    _index_weights_kernel[(rows,)](
+        values, weights, weights, values.stride(0), ws, ss, heads, heads, False
+    )
+    fused_storage, fused_cache = _merged_cache(pages)
+    out = (
+        torch.empty_like(payload),
+        torch.empty_like(scales),
+        torch.empty_like(weights),
+    )
+    quantize_prologue(
+        q,
+        keys,
+        values,
+        norm.weight,
+        norm.bias,
+        norm.eps,
+        fused_cache,
+        slots,
+        ws,
+        ss,
+        *out,
+    )
+    for got, expected in zip(
+        (fused_storage, *out), (storage, payload, scales, weights)
+    ):
+        torch.testing.assert_close(got, expected, rtol=0, atol=0)

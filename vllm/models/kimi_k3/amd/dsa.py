@@ -57,6 +57,7 @@ from .mla import KimiK3MultiHeadLatentAttentionWrapper
 from .ops.fp4_indexer import (
     decode_layout,
     decode_tile_size,
+    quantize_prologue,
     quantize_queries,
     score_paged,
     store_keys,
@@ -286,6 +287,42 @@ def _insert_fp4_keys(k: torch.Tensor, cache: KimiK3IndexerCache) -> None:
     if isinstance(metadata, dict):
         slots = cast(DeepseekV32IndexerMetadata, metadata[cache.prefix]).slot_mapping
         store_keys(k[: slots.numel()], cache.kv_cache, slots, natural=True)
+
+
+@eager_break_during_capture
+def _fp4_prologue(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    norm: KimiK3DSAIndexerKNorm,
+    cache: KimiK3IndexerCache,
+    payload: torch.Tensor,
+    scales: torch.Tensor,
+    weights: torch.Tensor,
+    weight_scale: float,
+    softmax_scale: float,
+) -> None:
+    """LayerNorm + MXFP4 key write, query quant and head weights in one kernel
+    (gfx1250 natural cache). No metadata, so no key write, in the profiling run."""
+    metadata = get_forward_context().attn_metadata
+    slots = None
+    if isinstance(metadata, dict):
+        slots = cast(DeepseekV32IndexerMetadata, metadata[cache.prefix]).slot_mapping
+    quantize_prologue(
+        q,
+        k,
+        v,
+        norm.weight,
+        norm.bias,
+        norm.eps,
+        cache.kv_cache,
+        slots,
+        weight_scale,
+        softmax_scale,
+        payload,
+        scales,
+        weights,
+    )
 
 
 def _select(logits, lengths, out, values=None):
@@ -543,6 +580,12 @@ class KimiK3DSAIndexer(nn.Module):
         # gfx1250 MXFP4: the FP8 path's ops with aiter's MXFP4 scorers, over the
         # natural cache (head_dim: its 64 value bytes a key); gfx950: FlyDSL op
         self.fp4_native = self.use_fp4 and on_gfx1250()
+        self.fused_prologue = (
+            self.fp4_native
+            and isinstance(self.k_index_norm, KimiK3DSAIndexerKNorm)
+            and vllm_config.model_config.dtype == torch.bfloat16
+            and vllm_config.kernel_config.rocm_fused_dsa_prologue
+        )
         self.indexer_op = (
             None
             if self.use_fp4 and not self.fp4_native
@@ -621,7 +664,7 @@ class KimiK3DSAIndexer(nn.Module):
         index_k, index_v = self.wkv_index(hidden_states)[0].split(
             [self.index_head_dim, self.index_num_heads], dim=-1
         )
-        if not self.fuse_k_norm:
+        if not self.fuse_k_norm and not self.fused_prologue:
             index_k = self.k_index_norm(index_k.contiguous())
         if self.use_fp4 and not self.fp4_native:
             dcp = get_dcp_group()
@@ -641,7 +684,24 @@ class KimiK3DSAIndexer(nn.Module):
             )
             return self.topk_indices_buffer
         q_scale = None
-        if self.fp4_native:
+        if self.fused_prologue:
+            rows, heads = index_q.shape[:2]
+            q_fp8 = index_q.new_empty((rows, heads, 64), dtype=torch.uint8)
+            q_scale = index_q.new_empty((rows, heads, 4), dtype=torch.uint8)
+            weights = index_q.new_empty((rows, heads), dtype=torch.float32)
+            _fp4_prologue(
+                index_q,
+                index_k,
+                index_v,
+                cast(KimiK3DSAIndexerKNorm, self.k_index_norm),
+                self.k_cache,
+                q_fp8,
+                q_scale,
+                weights,
+                self.indexer_weight_scale,
+                self.index_softmax_scale,
+            )
+        elif self.fp4_native:
             _insert_fp4_keys(index_k, self.k_cache)
             q_fp8, q_scale = quantize_queries(index_q, natural=True)
             weights = self._index_weights(index_v, None)
