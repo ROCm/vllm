@@ -59,7 +59,7 @@ from vllm.v1.kv_cache_interface import (
 logger = init_logger(__name__)
 
 # The DSA indexer K cache is always quantized; "auto" means fp8 (V3.2 layout)
-# and mxfp4 is the opt-in Blackwell and gfx950 path.
+# and mxfp4 is the opt-in Blackwell, gfx950 and gfx1250 path.
 DSA_INDEXER_KV_DTYPES = ("fp8", "mxfp4")
 
 
@@ -74,25 +74,36 @@ def dsa_indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
     use_fp4 = kv_dtype == "mxfp4"
     if use_fp4 and current_platform.is_rocm():
         from vllm._aiter_ops import rocm_aiter_ops
-        from vllm.platforms.rocm import get_cdna_version
+        from vllm.platforms.rocm import get_cdna_version, on_gfx1250
 
-        # Only DeepSeek-V4 and V4.1 are wired to the ROCm MXFP4 cache; other
-        # DSA models would silently keep their FP8 one.
-        # TODO: allow Kimi-K3.1 once AITER's row-group FP4 MQA logits kernel
-        # accepts physical page strides; its decode scorer reads the merged
-        # index cache in place.
+        # DeepSeek-V4 and V4.1 are wired to the gfx950 MXFP4 cache, Kimi-K3.1 to
+        # the gfx1250 one (aiter's Gluon scorers read its merged index cache at
+        # its page stride); other DSA models would silently keep their FP8 one.
+        # TODO: allow Kimi-K3.1 on gfx950 once AITER's row-group FP4 MQA logits
+        # kernel accepts physical page strides.
         model_config = vllm_config.model_config
-        if model_config is None or model_config.hf_config.model_type not in (
-            "deepseek_v4",
-            "deepseek_v41",
-        ):
+        model_type = None if model_config is None else model_config.hf_config.model_type
+        if model_type == "kimi_k31":
+            if not on_gfx1250():
+                raise ValueError(
+                    "indexer_kv_dtype='mxfp4' for Kimi-K3.1 on ROCm requires gfx1250."
+                )
+            from importlib.util import find_spec
+
+            if find_spec("aiter.ops.triton.attention.mqa_logits_mxfp4") is None:
+                raise ValueError(
+                    "indexer_kv_dtype='mxfp4' for Kimi-K3.1 needs an aiter with "
+                    "mxfp4_mqa_logits / mxfp4_paged_mqa_logits (gfx1250)."
+                )
+        elif model_type in ("deepseek_v4", "deepseek_v41"):
+            if get_cdna_version() != 4:
+                raise ValueError(
+                    "indexer_kv_dtype='mxfp4' on ROCm requires CDNA4 (MI350X/MI355X)."
+                )
+        else:
             raise ValueError(
                 "indexer_kv_dtype='mxfp4' on ROCm is only supported for "
-                "DeepSeek-V4 and DeepSeek-V4.1."
-            )
-        if get_cdna_version() != 4:
-            raise ValueError(
-                "indexer_kv_dtype='mxfp4' on ROCm requires CDNA4 (MI350X/MI355X)."
+                "DeepSeek-V4, DeepSeek-V4.1 and Kimi-K3.1."
             )
         if not rocm_aiter_ops.is_enabled():
             raise ValueError(

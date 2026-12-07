@@ -1572,9 +1572,12 @@ class SparseAttnIndexer(CustomOp):
         weights: torch.Tensor,
     ):
         assert not self.use_fp4_cache, "AMD platform doesn't support fp4 cache yet"
-        assert isinstance(q_quant, torch.Tensor), (
-            "AMD sparse_attn_indexer expects a single FP8 q_quant tensor"
-        )
+        # (MXFP4 values, e8m0 scales): Kimi-K3.1's gfx1250 cache, inserted by the
+        # caller, with self.head_dim its 64 value bytes a key
+        q_scale = None
+        if isinstance(q_quant, tuple):
+            q_quant, q_scale = q_quant
+            assert self.skip_k_cache_insert, "the caller inserts MXFP4 keys"
         from vllm.platforms.rocm import on_gfx950
 
         if (
@@ -1610,6 +1613,7 @@ class SparseAttnIndexer(CustomOp):
                 dcp_rank=self.dcp_rank,
                 dcp_world_size=self.dcp_world_size,
                 cp_interleave=self._parallel_config.cp_kv_cache_interleave_size,
+                q_scale=q_scale,
             )
         raise RuntimeError(
             "Sparse attention indexer ROCm path requires AITER or a supported "

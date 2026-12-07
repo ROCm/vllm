@@ -40,6 +40,7 @@ from vllm.model_executor.layers.sparse_attn_indexer import (
     _merge_dcp_topk_global,
 )
 from vllm.models.kimi_k3.common.dsa_cache import KimiK3IndexerCache
+from vllm.platforms.rocm import on_gfx1250
 from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
@@ -49,10 +50,17 @@ from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
     indexer_k_quant_and_cache_triton,
     rocm_aiter_sparse_attn_indexer,
     rocm_fp8_paged_mqa_logits,
+    rocm_mxfp4_paged_mqa_logits,
 )
 
 from .mla import KimiK3MultiHeadLatentAttentionWrapper
-from .ops.fp4_indexer import decode_layout, decode_tile_size, score_paged, store_keys
+from .ops.fp4_indexer import (
+    decode_layout,
+    decode_tile_size,
+    quantize_queries,
+    score_paged,
+    store_keys,
+)
 from .ops.fp4_indexer_prefill import prefill_chunks, prefill_workspace_bytes
 
 logger = init_logger(__name__)
@@ -68,14 +76,17 @@ def _index_weights_kernel(
     softmax_scale,
     NUM_HEADS: tl.constexpr,
     BLOCK: tl.constexpr,
+    HAS_SCALE: tl.constexpr = True,
 ):
     row = tl.program_id(0)
     head = tl.arange(0, BLOCK)
     value = tl.load(values + row * value_stride + head, head < NUM_HEADS, 0)
     # Preserve the projection dtype's rounding before the FP32 scale products.
     value = (value.to(tl.float32) * weight_scale).to(values.dtype.element_ty)
-    scale = tl.load(scales + row * NUM_HEADS + head, head < NUM_HEADS, 0)
-    weight = value.to(tl.float32) * scale * softmax_scale
+    weight = value.to(tl.float32)
+    if HAS_SCALE:  # FP8 query scales fold in; MXFP4 ones stay in the scorer
+        weight = weight * tl.load(scales + row * NUM_HEADS + head, head < NUM_HEADS, 0)
+    weight = weight * softmax_scale
     tl.store(output + row * NUM_HEADS + head, weight, head < NUM_HEADS)
 
 
@@ -136,7 +147,9 @@ def _indexer(
     world: int,
     interleave: int,
     skip_insert: bool = False,
+    q_scale: torch.Tensor | None = None,
 ) -> None:
+    """q_scale: MXFP4 q (gfx1250 natural cache, keys inserted by the caller)."""
     metadata = get_forward_context().attn_metadata
     m = (
         cast(DeepseekV32IndexerMetadata, metadata[prefix])
@@ -154,7 +167,7 @@ def _indexer(
             128,
             "ue8m0",
             out.shape[1],
-            128,
+            64 if q_scale is not None else 128,
             max_model_len,
             max_keys,
             out,
@@ -163,6 +176,7 @@ def _indexer(
             dcp_rank=rank,
             dcp_world_size=world,
             cp_interleave=interleave,
+            q_scale=q_scale,
         )
         return
 
@@ -186,16 +200,26 @@ def _indexer(
     width = (
         (max_model_len + world * interleave - 1) // (world * interleave)
     ) * interleave
-    logits = rocm_fp8_paged_mqa_logits(
-        q[:rows, None],
-        cache.unsqueeze(-2),
-        weights[:rows],
-        decode.seq_lens,
-        decode.block_table,
-        decode.schedule_metadata,
-        max_model_len=width,
-        cache_layout="NORMAL",
-    )
+    if q_scale is not None:
+        logits = rocm_mxfp4_paged_mqa_logits(
+            q[:rows, None],
+            q_scale[:rows, None],
+            cache.unsqueeze(-2),
+            weights[:rows],
+            decode,
+            width,
+        )
+    else:
+        logits = rocm_fp8_paged_mqa_logits(
+            q[:rows, None],
+            cache.unsqueeze(-2),
+            weights[:rows],
+            decode.seq_lens,
+            decode.block_table,
+            decode.schedule_metadata,
+            max_model_len=width,
+            cache_layout="NORMAL",
+        )
     rocm_aiter_ops.indexer_top_k_decode(
         logits,
         1,
@@ -223,6 +247,7 @@ def _fake(
     world: int,
     interleave: int,
     skip_insert: bool = False,
+    q_scale: torch.Tensor | None = None,
 ) -> None:
     pass
 
@@ -251,6 +276,16 @@ def _insert_normed_keys(k: torch.Tensor, cache: KimiK3IndexerCache, norm) -> Non
             cache_layout="NORMAL",
             k_norm=(norm.weight, norm.bias, norm.eps),
         )
+
+
+@eager_break_during_capture
+def _insert_fp4_keys(k: torch.Tensor, cache: KimiK3IndexerCache) -> None:
+    """MXFP4 quant + cache write of the normalized indexer keys, natural layout
+    (gfx1250). No metadata in the profiling run."""
+    metadata = get_forward_context().attn_metadata
+    if isinstance(metadata, dict):
+        slots = cast(DeepseekV32IndexerMetadata, metadata[cache.prefix]).slot_mapping
+        store_keys(k[: slots.numel()], cache.kv_cache, slots, natural=True)
 
 
 def _select(logits, lengths, out, values=None):
@@ -505,19 +540,22 @@ class KimiK3DSAIndexer(nn.Module):
         self.fuse_k_norm = not self.use_fp4 and isinstance(
             self.k_index_norm, KimiK3DSAIndexerKNorm
         )
+        # gfx1250 MXFP4: the FP8 path's ops with aiter's MXFP4 scorers, over the
+        # natural cache (head_dim: its 64 value bytes a key); gfx950: FlyDSL op
+        self.fp4_native = self.use_fp4 and on_gfx1250()
         self.indexer_op = (
             None
-            if self.use_fp4
+            if self.use_fp4 and not self.fp4_native
             else SparseAttnIndexer(
                 self.k_cache,
                 self.quant_block_size,
                 self.scale_fmt,
                 self.topk_tokens,
-                self.index_head_dim,
+                self.index_head_dim // 2 if self.fp4_native else self.index_head_dim,
                 self.max_model_len,
                 self.max_total_seq_len,
                 topk_indices_buffer,
-                skip_k_cache_insert=self.fuse_k_norm,
+                skip_k_cache_insert=self.fuse_k_norm or self.fp4_native,
                 cache_layout="NORMAL",
             )
         )
@@ -540,23 +578,31 @@ class KimiK3DSAIndexer(nn.Module):
             use_ue8m0=True,
         )
         q_fp8 = q_fp8.view(index_q.shape)
+        return q_fp8, self._index_weights(index_weights, q_scale)
+
+    def _index_weights(
+        self, index_weights: torch.Tensor, q_scale: torch.Tensor | None
+    ) -> torch.Tensor:
+        """FP32 head weights: head-count and softmax scales, and the FP8 query
+        scales when given, preserving the projection dtype's rounding."""
         weights = torch.empty(
-            (index_q.shape[0], self.index_num_heads),
+            (index_weights.shape[0], self.index_num_heads),
             dtype=torch.float32,
-            device=index_q.device,
+            device=index_weights.device,
         )
-        if index_q.shape[0]:
-            _index_weights_kernel[(index_q.shape[0],)](
+        if index_weights.shape[0]:
+            _index_weights_kernel[(index_weights.shape[0],)](
                 index_weights,
-                q_scale,
+                weights if q_scale is None else q_scale,
                 weights,
                 index_weights.stride(0),
                 self.indexer_weight_scale,
                 self.index_softmax_scale,
                 NUM_HEADS=self.index_num_heads,
                 BLOCK=triton.next_power_of_2(self.index_num_heads),
+                HAS_SCALE=q_scale is not None,
             )
-        return q_fp8, weights
+        return weights
 
     def forward(
         self,
@@ -577,7 +623,7 @@ class KimiK3DSAIndexer(nn.Module):
         )
         if not self.fuse_k_norm:
             index_k = self.k_index_norm(index_k.contiguous())
-        if self.use_fp4:
+        if self.use_fp4 and not self.fp4_native:
             dcp = get_dcp_group()
             torch.ops.vllm.kimi_fp4_indexer(
                 index_q,
@@ -594,7 +640,13 @@ class KimiK3DSAIndexer(nn.Module):
                 self.dcp_scores,
             )
             return self.topk_indices_buffer
-        q_fp8, weights = self._quantize_index_q_and_weights(index_q, index_v)
+        q_scale = None
+        if self.fp4_native:
+            _insert_fp4_keys(index_k, self.k_cache)
+            q_fp8, q_scale = quantize_queries(index_q, natural=True)
+            weights = self._index_weights(index_v, None)
+        else:
+            q_fp8, weights = self._quantize_index_q_and_weights(index_q, index_v)
         # Under a dummy run kv_cache is an empty placeholder and the op takes
         # its workspace-reservation path.
         indexer_op = self.indexer_op
@@ -616,9 +668,14 @@ class KimiK3DSAIndexer(nn.Module):
                 indexer_op.dcp_rank,
                 indexer_op.dcp_world_size,
                 indexer_op._parallel_config.cp_kv_cache_interleave_size,
-                self.fuse_k_norm,
+                self.fuse_k_norm or self.fp4_native,
+                q_scale,
             )
             return self.topk_indices_buffer
+        if self.fp4_native:
+            return indexer_op.forward_hip(
+                hidden_states, (q_fp8, q_scale), None, weights
+            )
         if self.fuse_k_norm:
             _insert_normed_keys(index_k, self.k_cache, self.k_index_norm)
             index_k = None

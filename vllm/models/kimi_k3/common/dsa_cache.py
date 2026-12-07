@@ -37,7 +37,7 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 def kimi_k3_indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
     """FP8 (132 B/token) indexer keys by default (`indexer_kv_dtype='auto'`);
     MXFP4 (68 B/token) only when requested with `--attention-config
-    '{"indexer_kv_dtype": "mxfp4"}'`. MXFP4 needs SM10x (checked by
+    '{"indexer_kv_dtype": "mxfp4"}'`. MXFP4 needs SM10x or gfx1250 (checked by
     `dsa_indexer_uses_fp4`), the fused key insert (layernorm k-norm, no indexer
     RoPE) and no PCP; anything else raises instead of writing another format."""
     if not dsa_indexer_uses_fp4(vllm_config):
@@ -80,6 +80,12 @@ class KimiK3IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
             raise NotImplementedError("Kimi-K3.1 packed DSA caches with PCP")
         # The K3.1 key format, validated as KimiK3DSAIndexer selects it.
         self.indexer_uses_fp4 = kimi_k3_indexer_uses_fp4(self.vllm_config)
+        # gfx950's FlyDSL op plans its own prefill; gfx1250 scores the FP8 chunks
+        self.flydsl_fp4_prefill = self.indexer_uses_fp4 and current_platform.is_rocm()
+        if self.flydsl_fp4_prefill:
+            from vllm.platforms.rocm import on_gfx1250
+
+            self.flydsl_fp4_prefill = not on_gfx1250()
         self.slot_mapping_buffer = torch.zeros(
             self.vllm_config.scheduler_config.max_num_batched_tokens,
             dtype=torch.int64,
@@ -109,7 +115,7 @@ class KimiK3IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
             replace(common_attn_metadata, slot_mapping=slot_mapping),
             fast_build,
         )
-        if self.indexer_uses_fp4 and current_platform.is_rocm() and metadata.prefill:
+        if self.flydsl_fp4_prefill and metadata.prefill:
             from vllm.models.kimi_k3.amd.ops.fp4_indexer_prefill import (
                 prepare_prefill_metadata,
             )
