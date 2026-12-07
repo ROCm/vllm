@@ -334,52 +334,42 @@ def wvsplitkrc_dispatch(n: int, k: int, m: int, cu_count: int) -> tuple[int, boo
     return chunkk, fits
 
 
-# gfx11x L2/MALL channel-hash bandwidth cliff: a dense weight whose row stride
-# is a multiple of this many bytes makes the multi-row global loads collide on
-# the channel hash. Offsetting the stride by one cache line dodges it.
-CACHE_CLIFF_STRIDE_BYTES = 2048
-CACHE_LINE_BYTES = 128
+# On gfx11 a weight row stride that is a multiple of 2048 B makes the multi-row global
+# loads of a GEMM collide on the L2/MALL channel hash. Offsetting the stride by one
+# 128 B cache line dodges the collision and keeps each row cache-line aligned.
+def cache_aliasing_pad_elems(k: int, element_size: int) -> int:
+    """Row-stride pad, in elements, that stops an ``[n, k]`` weight aliasing on gfx11,
+    or 0 when the stride does not alias.
 
+    Args:
+        k: Number of elements per weight row.
+        element_size: Size of one element in bytes.
 
-def cache_cliff_pad_elems(k: int, element_size: int) -> int:
-    """Row-stride pad (in elements) that moves an ``[N, k]`` weight off the
-    gfx11x cache cliff, or 0 when the stride is already clear. Single source of
-    truth for the cliff geometry; see ``pad_weights_avoid_cache_cliff_on_gfx11``.
+    Returns:
+        The number of elements to add to the row stride.
+
     """
-    if (k * element_size) % CACHE_CLIFF_STRIDE_BYTES != 0:
+    if (k * element_size) % 2048 != 0:
         return 0
-    return CACHE_LINE_BYTES // element_size
+    return 128 // element_size
 
 
-def pad_weights_avoid_cache_cliff_on_gfx11(weight: torch.Tensor) -> torch.Tensor:
-    """Dodge the gfx11x L2/MALL channel-hash bandwidth cliff for a dense weight.
+def maybe_pad_weight_avoid_cache_aliasing(weight: torch.Tensor) -> torch.Tensor:
+    """Offset a dense weight's row stride so it stops aliasing.
 
-    When a 2D weight's row stride lands on a cliff multiple, the multi-row global
-    loads collide on the channel/MALL hash and hipBLASLt (plus the stride-aware
-    wvSplitK kernel) stall. Offsetting the row stride by one cache line sidesteps
-    it while keeping each row cache-line aligned.
-
-    Returns an ``[N, K]`` view whose ``stride(0) = K + pad`` (the padded backing
-    is kept alive by the view), or ``weight`` unchanged when the pad does not
-    apply (non-rocm, non-gfx11x, non-2D, non-contiguous, or stride already off
-    the cliff grid). Meant to run once at load, so it is free at runtime;
-    overhead is one cache line per row only on affected layers. The stride-blind
-    paths (LLMM1/aiter/tgemm) detect the non-contiguous weight and route to BLAS
-    (see ``rocm_unquantized_gemm_impl``).
+    Returns a view with the original shape whose row stride is one cache line
+    wider, or ``weight`` unchanged when the pad does not apply.
     """
-    from vllm.platforms.rocm import on_gfx1x
+    from vllm.platforms.rocm import on_gfx11
 
-    if not (current_platform.is_rocm() and on_gfx1x()):
+    if not (current_platform.is_rocm() and on_gfx11()):
         return weight
     if weight.dim() != 2 or not weight.is_contiguous():
         return weight
-    n, k = weight.shape
-    pad = cache_cliff_pad_elems(k, weight.element_size())
+    pad = cache_aliasing_pad_elems(weight.shape[1], weight.element_size())
     if pad == 0:
         return weight
-    buf = torch.empty((n, k + pad), dtype=weight.dtype, device=weight.device)
-    buf[:, :k].copy_(weight)
-    return buf[:, :k]
+    return torch.nn.functional.pad(weight, (0, pad))[..., :-pad]
 
 
 def rocm_unquantized_gemm_impl(
@@ -392,7 +382,7 @@ def rocm_unquantized_gemm_impl(
 
         return linear_batch_invariant(x, weight, bias)
 
-    from vllm.platforms.rocm import on_gfx1x, on_gfx9, on_gfx950, on_gfx1250
+    from vllm.platforms.rocm import on_gfx1x, on_gfx9, on_gfx11, on_gfx950, on_gfx1250
 
     n = x.numel() // x.size(-1)
     m = weight.shape[0]
@@ -402,13 +392,7 @@ def rocm_unquantized_gemm_impl(
 
     _, fits_wvsplitkrc = wvsplitkrc_dispatch(n, k, m, cu_count)
 
-    # The skinny kernels need K contiguous, not the whole tensor: the host
-    # captures Kap/Kbp = stride(0) and the kernel indexes B_[row * Kbp] and
-    # s[k_ + Kap * n] rather than assuming K, and the LDS-fit check is sized
-    # with Kbp. Requiring is_contiguous() here would disqualify every weight
-    # that pad_weights_avoid_cache_cliff_on_gfx11 has padded -- that pad only
-    # changes stride(0) -- and drop those layers onto the slower fallback GEMM.
-    skinny_operands_compatible = weight.stride(-1) == 1 and (
+    skinny_operands_compatible = weight.is_contiguous() and (
         bias is None or bias.is_contiguous()
     )
 
@@ -475,37 +459,51 @@ def rocm_unquantized_gemm_impl(
                 out = out + bias.reshape(-1)[0]
             return out.reshape(*x.shape[:-1], 1)
 
-    use_skinny = (
+    skinny_gemm_enabled = (
         envs.VLLM_ROCM_USE_SKINNY_GEMM
         and (on_gfx9() or on_gfx1x())
         # build (gfx9/gfx11 ISA); fall back to torch GEMM there.
         # TODO GFX1250: Include once skinny GEMM is supported on gfx1250
         and x.dtype in [torch.float16, torch.bfloat16]
         and k % 8 == 0
-        and skinny_operands_compatible
     )
 
-    if use_skinny:
+    # wvSplitK allows row strides. Perf impact is only validated on gfx11.
+    weight_ok_for_wvsplitk = weight.is_contiguous() or (
+        on_gfx11() and weight.stride(1) == 1
+    )
+
+    use_wvsplitk = (
+        skinny_gemm_enabled
+        and weight_ok_for_wvsplitk
+        and (bias is None or bias.is_contiguous())
+        and (m == 1 or m > 8)
+        and 0 < n <= 5
+    )
+
+    use_llmm1 = (
+        skinny_gemm_enabled
+        and weight.is_contiguous()
+        and bias is None
+        and m % 4 == 0
+        and n == 1
+        and k <= 8192
+    )
+
+    if use_wvsplitk:
         # The skinny kernels assume contiguous K elements. A shape-preserving
         # reshape can retain a transposed activation's non-contiguous strides.
         # Note: Only build that view inside the branches that consume it.
-        if (m == 1 or m > 8) and 0 < n <= 5:
-            x_view = x.reshape(-1, x.size(-1)).contiguous()
-            cu_count = num_compute_units()
-            with record_function_or_nullcontext(f"wvSplitK {n}x{m}x{k}"):
-                out = ops.wvSplitK(weight, x_view, cu_count, bias)
-            return out.reshape(*x.shape[:-1], weight.shape[0])
-        elif (
-            m % 4 == 0
-            and n == 1
-            and k <= 8192
-            and bias is None
-            and weight.is_contiguous()
-        ):
-            x_view = x.reshape(-1, x.size(-1)).contiguous()
-            with record_function_or_nullcontext(f"LLMM1 {n}x{m}x{k}"):
-                out = ops.LLMM1(weight, x_view, 4)
-            return out.reshape(*x.shape[:-1], weight.shape[0])
+        x_view = x.reshape(-1, x.size(-1)).contiguous()
+        with record_function_or_nullcontext(f"wvSplitK {n}x{m}x{k}"):
+            out = ops.wvSplitK(weight, x_view, cu_count, bias)
+        return out.reshape(*x.shape[:-1], weight.shape[0])
+
+    if use_llmm1:
+        x_view = x.reshape(-1, x.size(-1)).contiguous()
+        with record_function_or_nullcontext(f"LLMM1 {n}x{m}x{k}"):
+            out = ops.LLMM1(weight, x_view, 4)
+        return out.reshape(*x.shape[:-1], weight.shape[0])
 
     if rocm_aiter_ops.is_tgemm_enabled() and weight.is_contiguous():
         from aiter.tuned_gemm import tgemm

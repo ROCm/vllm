@@ -26,7 +26,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     unpack_quantized_values_into_int32,
 )
 from vllm.model_executor.layers.utils import (
-    cache_cliff_pad_elems,
+    cache_aliasing_pad_elems,
     rocm_unquantized_gemm_impl,
 )
 from vllm.model_executor.parameter import (
@@ -1063,7 +1063,9 @@ class RDNAHybridW4A16LinearKernel(MPLinearKernel):
     ) -> None:
         c = self.config
         N, K = unpacked.shape
-        pad_elems = cache_cliff_pad_elems(K, c.act_type.itemsize) if _on_gfx1x() else 0
+        pad_elems = (
+            cache_aliasing_pad_elems(K, c.act_type.itemsize) if _on_gfx1x() else 0
+        )
         nbytes = N * (K + pad_elems) * c.act_type.itemsize
         # All-or-nothing: the compile cache key does not record which layers
         # hold a copy, so a partial cache can crash or silently skip copies.

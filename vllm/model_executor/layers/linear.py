@@ -31,7 +31,7 @@ from vllm.model_executor.layers.quantization.base_config import (
 )
 from vllm.model_executor.layers.utils import (
     dispatch_unquantized_gemm,
-    pad_weights_avoid_cache_cliff_on_gfx11,
+    maybe_pad_weight_avoid_cache_aliasing,
 )
 from vllm.model_executor.parameter import (
     BasevLLMParameter,
@@ -227,14 +227,8 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 and weight.stride(0) != 1
             ):
                 layer.weight.data = weight.t().contiguous().t()
-            return
-
-        # gfx11x bandwidth cliff: when the weight row stride lands on a 2048 B
-        # multiple, hipBLASLt (and the stride-aware wvSplitK kernel) hit an
-        # L2/MALL channel-hash collision. pad_weights_avoid_cache_cliff_on_gfx11
-        # offsets the row stride by one cache line (+128 B) to sidestep it
-        # (no-op off gfx11x).
-        layer.weight.data = pad_weights_avoid_cache_cliff_on_gfx11(layer.weight.data)
+        elif current_platform.is_rocm():
+            layer.weight.data = maybe_pad_weight_avoid_cache_aliasing(layer.weight.data)
 
     def apply(
         self,
