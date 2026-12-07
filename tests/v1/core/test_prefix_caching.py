@@ -5006,6 +5006,74 @@ def test_hash_lookahead_hybrid_mamba_hits_partial_prompt_boundary():
     assert per_group_hits[0] == 2 * hash_block_size
 
 
+@pytest.mark.parametrize("num_new_tokens", [20, 300])
+def test_dflash_hybrid_mamba_next_turn_hits_partial_prompt_boundary(num_new_tokens):
+    """A DFlash drafter group no longer forces scheduler-block hits: the next
+    turn resumes at the previous prompt's hash boundary, through the drafter's
+    cached tail block (short turn) or a null one below its window (long turn)."""
+    hash_block_size = 16
+    token_ids = list(range(1249))
+    config = _make_hybrid_kv_cache_config(hash_block_size, 200, ["full", "mamba"])
+    _replace_group(config, 1, block_size=544)
+    config.kv_cache_groups.append(
+        new_kv_cache_group(
+            ["draft"],
+            _dflash_layer(
+                sliding_window=64,
+                num_speculative_tokens=2,
+                block_size=64,
+                num_kv_heads=1,
+                head_size=1,
+                dtype=torch.float32,
+            ),
+        )
+    )
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=8192,
+        enable_caching=True,
+        num_hash_lookahead_tokens=1,
+        hash_block_size=hash_block_size,
+    )
+
+    first = make_request(
+        "first", token_ids, hash_block_size, sha256, num_hash_lookahead_tokens=1
+    )
+    assert manager.allocate_slots(first, 1248) is not None
+    first.num_computed_tokens = 1248
+    manager.new_step_starts()
+    assert manager.allocate_slots(first, 1) is not None
+    first.num_computed_tokens = 1249
+    manager.new_step_starts()
+    draft_tail = manager.coordinator.single_type_managers[2].req_to_blocks["first"][19]
+    manager.free(first)
+
+    second = make_request(
+        "second",
+        token_ids + [10_000 + i for i in range(num_new_tokens)],
+        hash_block_size,
+        sha256,
+        num_hash_lookahead_tokens=1,
+    )
+    computed_blocks, num_computed, _ = manager.get_computed_blocks(second)
+
+    assert num_computed == 1248
+    draft_hit = computed_blocks.blocks[2]
+    assert len(draft_hit) == 20
+    assert draft_hit[-1] is (
+        draft_tail if num_new_tokens == 20 else manager.block_pool.null_block
+    )
+    assert (
+        manager.allocate_slots(
+            second,
+            len(second.all_token_ids) - num_computed,
+            num_computed,
+            computed_blocks,
+        )
+        is not None
+    )
+
+
 @pytest.mark.parametrize("lookahead", [0, 1, 2])
 @pytest.mark.parametrize("diverge_offset", [0, 1, 2])
 def test_mamba_partial_hit_requires_matching_lookahead_tokens(

@@ -521,6 +521,84 @@ def test_dflash_window_hit_needs_only_the_window_before_request_end(
 
 
 @pytest.mark.parametrize(
+    ("full", "partial", "max_length", "num_request_tokens", "hit", "real"),
+    [
+        ({8}, {18}, 40, 41, 38, {8, 9}),  # extends into block 9's tail
+        ({8}, set(), 40, 41, 36, {8}),  # no tail: stops at the block edge
+        ({8}, {18}, 37, 41, 36, {8}),  # the tail lies past max_length
+        (set(), set(), 27, 41, 26, set()),  # below the window: a null tail
+    ],
+)
+def test_dflash_window_fine_grained_hit(
+    full, partial, max_length, num_request_tokens, hit, real
+):
+    """Hits finer than a block end at a cached prompt-tail boundary inside the
+    block past the full-block run, or anywhere below the window."""
+    block_pool = BlockPool(num_gpu_blocks=32, enable_caching=True, hash_block_size=2)
+    fine_hashes = [BlockHash(str(i).encode()) for i in range(22)]
+    for idx in {2 * i + 1 for i in full} | partial:
+        block_pool.cached_block_hash_to_block.insert(
+            make_block_hash_with_group_id(fine_hashes[idx], 0),
+            block_pool.blocks[idx // 2 + 10],
+        )
+
+    (blocks,), hit_length = DFlashSlidingWindowManager.find_longest_cache_hit(
+        block_hashes=fine_hashes,
+        max_length=max_length,
+        kv_cache_group_ids=[0],
+        block_pool=block_pool,
+        block_size=4,
+        manager_config=new_dflash_window_layer().manager_config,
+        alignment_tokens=2,
+        num_request_tokens=num_request_tokens,
+    )
+
+    assert hit_length == hit
+    assert [b.block_id for b in blocks] == [
+        i + 10 if i in real else 0 for i in range(-(-hit // 4))
+    ]
+
+
+def test_dflash_window_prompt_tail_hit_copies_on_write():
+    """A prompt ending inside a block keys its tail there; a longer request
+    hits it and writes past it in a private copy."""
+    block_pool = BlockPool(num_gpu_blocks=32, enable_caching=True, hash_block_size=2)
+    manager = get_sliding_window_manager(new_dflash_window_layer(), block_pool)
+    manager.cache_hit_alignment_tokens = 2
+    init_none_hash(sha256)
+    requests = [
+        Request(
+            request_id=request_id,
+            prompt_token_ids=list(range(num_tokens)),
+            sampling_params=SamplingParams(max_tokens=1),
+            pooling_params=None,
+            block_hasher=get_request_block_hasher(2, sha256),
+        )
+        for request_id, num_tokens in [("r", 39), ("s", 45)]
+    ]
+    manager.allocate_new_blocks("r", 39, 39)
+    manager.cache_blocks(requests[0], 39, replay_boundaries=[38, 39])
+    tail = manager.req_to_blocks["r"][9]
+
+    (blocks,), hit_length = DFlashSlidingWindowManager.find_longest_cache_hit(
+        block_hashes=requests[1].block_hashes,
+        max_length=44,
+        kv_cache_group_ids=[0],
+        block_pool=block_pool,
+        block_size=4,
+        manager_config=manager.manager_config,
+        alignment_tokens=2,
+        num_request_tokens=45,
+    )
+    assert hit_length == 38 and blocks[-1] is tail
+
+    manager.add_local_computed_blocks("s", blocks, hit_length, 0)
+    manager.allocate_new_blocks("s", 45, 45)
+    (copy,) = manager.take_pending_cow_copies()
+    assert copy == (tail, manager.req_to_blocks["s"][9]) and copy[1] is not tail
+
+
+@pytest.mark.parametrize(
     ("retention_interval", "cached"), [(None, [2, 3, 4, 7, 8, 9]), (0, [8])]
 )
 def test_dflash_window_sparse_retention_caches_only_what_a_replay_reads(
