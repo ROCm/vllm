@@ -86,6 +86,11 @@ class SingleTypeKVCacheManager(ABC):
         return True
 
     @classmethod
+    def fine_grained_hash_lookup(cls, config: ManagerConfig) -> bool:
+        """Whether this policy's prefix-cache hits may end inside a block."""
+        return cls.supports_fine_grained_hash_lookup
+
+    @classmethod
     def prefix_replay_tokens(cls, config: ManagerConfig) -> int:
         """Tokens replayed before a prefix hit (DeepSeek-V4.1 bounded replay)."""
         return 0
@@ -1360,11 +1365,9 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
     only past the last target token, and everything from `h` on is
     recomputed.
 
-    A hit may also end inside a block, at a prompt-tail boundary cached as a
-    partial entry, like full attention.
+    With `fine_grained_prefix_hits`, a hit may also end inside a block, at a
+    prompt-tail boundary cached as a partial entry, like full attention.
     """
-
-    supports_fine_grained_hash_lookup: ClassVar[bool] = True
 
     @dataclass(frozen=True, slots=True)
     class Params(SlidingWindowManager.Params):
@@ -1373,6 +1376,8 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
         max_in_flight_steps: int = 1
         num_lookahead_tokens: int = 0
         """Slots each allocation backs past its target tokens for the drafts."""
+        fine_grained_prefix_hits: bool = False
+        """Whether hits may end inside a block (see the class docstring)."""
 
         @property
         def tail_tokens(self) -> int:
@@ -1382,6 +1387,11 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
                 self.sliding_window
                 + self.num_speculative_tokens * self.max_in_flight_steps
             )
+
+    @classmethod
+    def fine_grained_hash_lookup(cls, config: ManagerConfig) -> bool:
+        assert isinstance(config.params, DFlashSlidingWindowManager.Params)
+        return config.params.fine_grained_prefix_hits
 
     @classmethod
     def max_admission_blocks(
@@ -1488,9 +1498,10 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
         boundary (a partial prompt tail). That block needs no drafter KV, and
         is backed by a null, when it lies wholly below `L - sliding_window + 1`.
         """
-        assert isinstance(manager_config.params, DFlashSlidingWindowManager.Params)
+        params = manager_config.params
+        assert isinstance(params, DFlashSlidingWindowManager.Params)
         assert dcp_world_size == 1
-        fine_grained = alignment_tokens < block_size
+        fine_grained = params.fine_grained_prefix_hits and alignment_tokens < block_size
         assert (
             block_size % alignment_tokens
             if fine_grained
@@ -1500,7 +1511,7 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
             block_hashes,
             block_pool.hash_block_size,
             block_size,
-            supports_fine_grained_hash_lookup=cls.supports_fine_grained_hash_lookup,
+            supports_fine_grained_hash_lookup=params.fine_grained_prefix_hits,
             alignment_tokens=alignment_tokens,
         )
         full_block_hashes = block_hashes
