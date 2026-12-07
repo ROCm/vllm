@@ -166,6 +166,52 @@ adds MXFP8 quantization to the dense linear layers of a Quark checkpoint where o
 !!! info
     `quantization_config.ignore` is an online-only exclusion: the original `quant_method` relies solely on its own ignore implementation and on the ignored layers specified in `config.json`.
 
+### Quantizing the lm_head
+
+The lm_head (`ParallelLMHead`) is neither a linear nor an MoE layer, but online
+quantization can quantize an fp16/bf16 lm_head at load time. Decode reads the
+whole lm_head every step, so on bandwidth-bound GPUs a full-precision head can
+be one of the largest per-token costs, even when a checkpoint quantizes every
+other linear layer.
+
+Select the lm_head with a [`targets`](#fine-grained-per-layer-quantization-schemes)
+pattern that contains its module name. Patterns match the full layer name, so
+`"lm_head"` only selects a top-level head; use `"re:.*lm_head$"` for models
+that nest it, such as `language_model.lm_head` in multimodal wrappers. Broad
+patterns such as `"re:.*"`, and the `linear` field, do not select it.
+
+| Target value | Recipe | Notes |
+| ------------ | ------ | ----- |
+| `{"weight": "int8_per_channel_static"}` | int8 data, per-output-channel scale, BF16 activations | Weight-only: `"activation"` may be omitted or `null`. Runs on the platform's mixed-precision (W8A16) linear kernel, e.g. `RDNAW8A16LinearKernel` on gfx11/gfx12. |
+| `{"weight": "int8_per_group_32"}` | int8 data, one scale per 32 input channels, BF16 activations | Closer to the BF16 lm_head than `int8_per_channel_static`, for 1/16 more bytes. Same kernels. |
+
+```bash
+# W4A16 checkpoint whose lm_head (language_model.lm_head) is left in bf16
+vllm serve amd/Qwen3.6-35B-A3B-Quark-UINT4-G128 \
+    --quantization-config '{"targets":{"re:.*lm_head$":{"weight":"int8_per_group_32"}}}'
+
+# Unquantized checkpoint: there is no checkpoint method to compose with
+vllm serve Qwen/Qwen3-4B --quantization online \
+    --quantization-config '{"targets":{"re:.*lm_head$":{"weight":"int8_per_channel_static"}}}'
+```
+
+- The checkpoint must leave the lm_head unquantized: online re-quantization of
+  a checkpoint-quantized lm_head raises `NotImplementedError`.
+- `targets` is mutually exclusive with `linear` and `moe`. To also quantize
+  the linear layers online, add patterns for them to `targets`.
+- `--dynamic-lm-head-quantization int8` and `int8:g32` are deprecated aliases
+  for `int8_per_channel_static` and `int8_per_group_32` with the
+  `"re:.*lm_head$"` pattern above.
+
+!!! warning
+    A lm_head tied to the input embeddings (e.g. small Qwen3 and Gemma models)
+    keeps the embeddings' fp16/bf16 weight and adds the int8 copy next to it. It
+    reduces the weight bytes read per decode step, but increases memory instead
+    of saving it; the extra size is logged at load.
+
+    Models that read `lm_head.weight` directly, such as models converted to
+    sequence classification, are not supported.
+
 ### Separate Schemes for Dense and MoE Layers
 
 You can apply different quantization schemes to dense linear layers and MoE expert layers via the `linear` and `moe` fields. Each accepts either a full spec dict, or a bare string naming an online shorthand (e.g. `"fp8_per_block"`) or weight format (e.g. `"fp8_per_block_static"`); fields not set fall back to the shorthand defaults.

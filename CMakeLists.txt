@@ -1576,7 +1576,6 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
   set(VLLM_ROCM_EXT_SRC
     "csrc/rocm/torch_bindings.cpp"
     "csrc/rocm/skinny_gemms.cu"
-    "csrc/rocm/skinny_gemms_int8.cu"
     "csrc/rocm/skinny_gemms_int4.cu"
     "csrc/rocm/skinny_gemms_w8a8.cu"
     "csrc/rocm/skinny_gemms_w8a8/instantiate_n1.cu"
@@ -1649,9 +1648,18 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
   list(FILTER VLLM_SKINNY_ARCHES EXCLUDE REGEX "gfx1250")
   if(VLLM_SKINNY_ARCHES)
     message(STATUS "Building skinny_gemms for archs: ${VLLM_SKINNY_ARCHES}")
+    # The int8 skinny GEMM is instantiated one unit per N_in (a template over
+    # N_in, see skinny_gemms_int8.h) so the units compile in parallel;
+    # skinny_gemms_int8_api.cu keeps the public entry point and dispatches on N_in.
     set(VLLM_SKINNY_SRC
       "csrc/rocm/skinny_gemms.cu"
-      "csrc/rocm/skinny_gemms_int4.cu")
+      "csrc/rocm/skinny_gemms_int4.cu"
+      "csrc/rocm/skinny_gemms_int8_api.cu"
+      "csrc/rocm/skinny_gemms_int8_n1.cu"
+      "csrc/rocm/skinny_gemms_int8_n2.cu"
+      "csrc/rocm/skinny_gemms_int8_n3.cu"
+      "csrc/rocm/skinny_gemms_int8_n4.cu"
+      "csrc/rocm/skinny_gemms_int8_n5.cu")
     hipify_sources_target(VLLM_SKINNY_HIP_SRCS _rocm_C_skinny "${VLLM_SKINNY_SRC}")
     unset(_VLLM_LAST_HIPIFY_TARGET)
     add_library(_rocm_C_skinny OBJECT ${VLLM_SKINNY_HIP_SRCS})
@@ -1675,7 +1683,7 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
 
   # Two flags control which sweep entry points are built:
   #   VLLM_SKINNY_GEMM_SWEEP       - umbrella, enables every sweep op
-  #                                  (bf16 wvSplitK_sweep + int4g + int8 +
+  #                                  (bf16 wvSplitK_sweep + int4g +
   #                                  w8a8 + moe).  Slow: the int4g/moe TUs
   #                                  dominate build time.
   #   VLLM_SKINNY_GEMM_SWEEP_BF16  - just the bf16 wvSplitK_sweep op.
