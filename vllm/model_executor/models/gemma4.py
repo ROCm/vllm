@@ -1035,7 +1035,6 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
                     or vllm_config.parallel_config.tensor_parallel_size != 1
                     or vllm_config.parallel_config.pipeline_parallel_size != 1
                     or vllm_config.lora_config is not None
-                    or cache_config.kv_sharing_fast_prefill
                     or vllm_config.load_config.load_format
                     not in ("auto", "safetensors", "hf")
                     or vllm_config.load_config.safetensors_load_strategy != "lazy"
@@ -1045,8 +1044,28 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
                 ):
                     raise ValueError(
                         "Storage PLE requires single-GPU eager, lazy safetensors "
-                        "loading, without LoRA, multithread loading or fast prefill"
+                        "loading, without LoRA or multithread loading"
                     )
+                if cache_config.kv_sharing_fast_prefill:
+                    parallel = vllm_config.parallel_config
+                    if (
+                        not vllm_config.use_v2_model_runner
+                        or vllm_config.model_config.dtype != torch.float16
+                        or parallel.prefill_context_parallel_size != 1
+                        or parallel.decode_context_parallel_size != 1
+                        or vllm_config.speculative_config is not None
+                        or vllm_config.scheduler_config.max_num_batched_tokens != 256
+                        or config.num_hidden_layers != 42
+                        or getattr(config, "num_kv_shared_layers", 0) != 18
+                        or config.hidden_size != 2560
+                        or self.hidden_size_per_layer_input != 256
+                    ):
+                        raise ValueError(
+                            "Storage PLE fast prefill requires the V2 runner, "
+                            "FP16 Gemma4 E4B, max_num_batched_tokens=256, "
+                            "no context parallelism or speculative decoding"
+                        )
+                    logger.info("Storage PLE: native Gemma4 fast prefill enabled")
                 self.embed_tokens_per_layer = StorageEmbedding(
                     storage_path, self.vocab_size_per_layer_input, total_ple_dim
                 )
