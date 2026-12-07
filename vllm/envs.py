@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     S3_ENDPOINT_URL: str | None = None
     VLLM_MODEL_REDIRECT_PATH: str | None = None
     VLLM_GEMMA4_PLE_STORAGE: str | None = None
+    VLLM_GEMMA4_W4A16_TUNING: bool = True
     VLLM_GEMMA4_VISION_FUSED_RMSNORM: bool = True
     VLLM_GEMMA4_VISION_FUSED_ROPE: bool = True
     VLLM_CACHE_ROOT: str = os.path.expanduser("~/.cache/vllm")
@@ -1598,7 +1599,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Local checkpoint containing Gemma4's disk-backed FP16 PLE table.
     "VLLM_GEMMA4_PLE_STORAGE": lambda: os.environ.get("VLLM_GEMMA4_PLE_STORAGE"),
-    # Eager FP16 Gemma4 vision fusions on gfx1153.
+    # Eager FP16 Gemma4 vision and group32 W4A16 tuning on gfx1153.
+    "VLLM_GEMMA4_W4A16_TUNING": lambda: os.environ.get("VLLM_GEMMA4_W4A16_TUNING", "1")
+    == "1",
     "VLLM_GEMMA4_VISION_FUSED_RMSNORM": lambda: os.environ.get(
         "VLLM_GEMMA4_VISION_FUSED_RMSNORM", "1"
     )

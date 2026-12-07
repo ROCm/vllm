@@ -1152,3 +1152,56 @@ def test_process_weights_pads_cliff_rows(K, expected_weight_stride, dist_init):
     assert tuple(layer.weight_packed.view(torch.int32).shape) == (N, K // 8)
     # Metadata is untouched by this change.
     assert layer.weight_scale.is_contiguous()
+
+
+@pytest.mark.parametrize("M", [89, 90])
+@pytest.mark.parametrize(
+    "N,K,padded",
+    [
+        (3072, 2560, False),
+        (6144, 2560, False),
+        (10752, 2560, False),
+        (20480, 2560, False),
+        (2560, 10240, False),
+        (2560, 2048, False),
+        (2560, 4096, False),
+        (2560, 4096, True),
+    ],
+)
+def test_gemma4_gfx1153_tuned_gemm_matches_reference(M, N, K, padded, monkeypatch):
+    """Catch wrong group/stride addressing and output writes in tuned tiles."""
+    from vllm.platforms.rocm import _GCN_ARCH
+
+    if _GCN_ARCH.split(":", 1)[0] != "gfx1153":
+        pytest.skip("gfx1153-specific tuning")
+    set_random_seed(17)
+    monkeypatch.setenv("VLLM_GEMMA4_W4A16_TUNING", "1")
+    dtype = torch.float16
+    x = (0.25 * torch.randn(M, K, device=device)).to(dtype)
+    w = torch.randint(0, 16, (N, K), device=device, dtype=torch.int32)
+    q = pack_int4_exllama_shuffle(w).contiguous()
+    scales = (0.05 * torch.rand(N, K // 32, device=device)).to(dtype)
+    zp = torch.randint(0, 16, scales.shape, device=device, dtype=torch.int32)
+    carrier = _build_packed_scale_zp(scales, zp, dtype)
+    reference = _rdna_hybrid_w4a16_reference(x, w, scales, zp, 32, bias=None)
+    if padded:
+
+        def pad(tensor, extra):
+            result = torch.empty(
+                (N, tensor.shape[1] + extra), dtype=tensor.dtype, device=device
+            )
+            view = result[:, : tensor.shape[1]]
+            view.copy_(tensor)
+            return view
+
+        q, scales, carrier = pad(q, 64), pad(scales, 32), pad(carrier, 16)
+    out = torch.full((M, N), float("nan"), dtype=dtype, device=device)
+    actual = hybrid_module.triton_w4a16_skinny_fmt_gemm(
+        x, q, scales, 32, out=out, packed_scale_zp=carrier
+    )
+    assert actual.data_ptr() == out.data_ptr()
+    torch.testing.assert_close(actual, reference, rtol=2e-2, atol=2e-2)
+
+
+def test_gemma4_gfx1153_m6_unroll_preserves_quant_group_order(monkeypatch):
+    test_gemma4_gfx1153_tuned_gemm_matches_reference(6, 3072, 2560, False, monkeypatch)
