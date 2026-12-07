@@ -354,6 +354,11 @@ class KernelConfig:
     aiter's Gluon gemm_a16w16 with an in-kernel residual add (one fp32 rounding,
     as addmm_) for batches of up to 16 tokens, instead of the hipBLASLt addmm_."""
 
+    rocm_merged_moe_front: bool = False
+    """If True, on gfx1250 the Kimi-K3 MoE front (router, latent down-projection
+    and shared-expert gate_up) runs as one merged aiter Gluon GEMM with the SiTU
+    epilogue for batches of up to 16 tokens, as gfx950 does with hipBLASLt."""
+
     moe_backend: MoEBackend = "auto"
     """Backend for MoE expert computation kernels. Out-of-tree platforms can
     add names to the in-tree options:

@@ -17,6 +17,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     get_tp_group,
 )
+from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import SiluAndMul, SituAndMul
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
@@ -471,13 +472,19 @@ class KimiMoE(nn.Module):
                 if getattr(param, "fill_on_reload", False):
                     param.data.zero_()
         self.merged_front_weight: torch.Tensor | None = None
+        self._merged_front_gluon = False
 
     def process_weights_after_loading(self) -> None:
-        from vllm.platforms.rocm import on_gfx950
+        from vllm.platforms.rocm import on_gfx950, on_gfx1250
 
         runner, shared = self.experts, self.shared_experts
+        # gfx1250: merged GEMM on aiter Gluon (hipBLASLt fp32-out takes ~340 us)
+        gluon = (
+            on_gfx1250()
+            and get_current_vllm_config().kernel_config.rocm_merged_moe_front
+        )
         if (
-            not on_gfx950()
+            not (on_gfx950() or gluon)
             or not rocm_aiter_ops.is_enabled()
             or envs.VLLM_BATCH_INVARIANT
             or not isinstance(runner, ROCmLatentMoERunner)
@@ -515,6 +522,11 @@ class KimiMoE(nn.Module):
             layer.weight.data = merged[start:end]
             start = end
         runner.merged_front_core = self._merged_front_core
+        self._merged_front_gluon = gluon
+        if gluon:
+            init_logger(__name__).info_once(
+                "Kimi-K3 merged MoE front: Gluon gemm_a16w16 (gfx1250), <=16 tokens"
+            )
 
     def _merged_front_core(
         self, hidden_states: torch.Tensor
@@ -524,9 +536,17 @@ class KimiMoE(nn.Module):
         # Above 4096 tokens the GEMMs are compute-bound and the merged GEMM's fp32
         # output round trip makes it slower. When shared experts run on the aux
         # stream, their gate_up already overlaps the router and latent GEMMs.
-        if num_tokens > 4096 or (
-            not envs.VLLM_DISABLE_SHARED_EXPERTS_STREAM
-            and num_tokens <= envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD
+        # gfx1250 (Gluon): merged wins at decode sizes even with the aux stream.
+        if (
+            (num_tokens > 16)
+            if self._merged_front_gluon
+            else (
+                num_tokens > 4096
+                or (
+                    not envs.VLLM_DISABLE_SHARED_EXPERTS_STREAM
+                    and num_tokens <= envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD
+                )
+            )
         ):
             router_logits, _ = self.gate(hidden_states)
             routed_input, shared_input = runner.apply_routed_input_transform(
@@ -538,10 +558,18 @@ class KimiMoE(nn.Module):
             shared = self.shared_experts
             assert shared is not None and self.merged_front_weight is not None
             act = cast(SituAndMul, shared.act_fn)
-            shared_input, router_logits, routed_input = moe_situ_epilogue(
-                torch.mm(
+            if self._merged_front_gluon:
+                from aiter.ops.triton.gemm.basic.gemm_a16w16 import gemm_a16w16
+
+                merged = gemm_a16w16(
+                    hidden_states, self.merged_front_weight, dtype=torch.float32
+                )
+            else:
+                merged = torch.mm(
                     hidden_states, self.merged_front_weight.t(), out_dtype=torch.float32
-                ),
+                )
+            shared_input, router_logits, routed_input = moe_situ_epilogue(
+                merged,
                 shared_intermediate_size=shared.gate_up_proj.weight.shape[0] // 2,
                 num_experts=self.gate.weight.shape[0],
                 routed_latent_size=self.moe_hidden_size,
