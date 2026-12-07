@@ -1047,6 +1047,9 @@ def safetensors_weights_iterator(
     reduces storage I/O for MoE models under EP.
     """
     loading_desc = "Loading safetensors checkpoint shards"
+    storage_ple_path = os.environ.get("VLLM_GEMMA4_PLE_STORAGE")
+    if storage_ple_path and safetensors_load_strategy != "lazy":
+        raise ValueError("Storage PLE requires safetensors_load_strategy='lazy'")
     if safetensors_load_strategy == "eager":
         loading_desc += " (eager)"
 
@@ -1164,7 +1167,27 @@ def safetensors_weights_iterator(
                 for name in f.keys():  # noqa: SIM118
                     if should_skip_weight(name, local_expert_ids):
                         continue
-                    param = f.get_tensor(name)
+                    if storage_ple_path and name.endswith(
+                        ".embed_tokens_per_layer.weight"
+                    ):
+                        from vllm.model_executor.layers.storage_embedding import (
+                            PLE_WEIGHT_NAME,
+                        )
+
+                        if name != PLE_WEIGHT_NAME or not os.path.samefile(
+                            st_file, storage_ple_path
+                        ):
+                            raise ValueError(
+                                "PLE storage must be the loaded checkpoint"
+                            )
+                        view = f.get_slice(name)
+                        if view.get_dtype() != "F16":
+                            raise ValueError("Storage PLE requires FP16 weights")
+                        param = torch.empty(
+                            view.get_shape(), dtype=torch.float16, device="meta"
+                        )
+                    else:
+                        param = f.get_tensor(name)
                     yield name, param
 
 

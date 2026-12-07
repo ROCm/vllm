@@ -18,6 +18,7 @@
 # limitations under the License.
 """Gemma 4 model implementation for vLLM."""
 
+import os
 from collections.abc import Iterable
 from dataclasses import replace
 from itertools import islice
@@ -53,6 +54,10 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding import get_rope
+from vllm.model_executor.layers.storage_embedding import (
+    PLE_STORAGE_ENV,
+    StorageEmbedding,
+)
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -823,7 +828,7 @@ class Gemma4SelfDecoderLayers(nn.Module):
         layer_idx_start: int,
         embed_tokens: VocabParallelEmbedding,
         normalizer: torch.Tensor,
-        embed_tokens_per_layer: VocabParallelEmbedding | None,
+        embed_tokens_per_layer: VocabParallelEmbedding | StorageEmbedding | None,
         embed_scale_per_layer: torch.Tensor | None,
         per_layer_model_projection: ColumnParallelLinear | None,
         per_layer_projection_norm: RMSNorm | None,
@@ -1015,7 +1020,7 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
         )
 
         # Per-Layer Embedding (PLE) components
-        self.embed_tokens_per_layer: VocabParallelEmbedding | None
+        self.embed_tokens_per_layer: VocabParallelEmbedding | StorageEmbedding | None
         self.per_layer_model_projection: ColumnParallelLinear | None
         self.per_layer_projection_norm: RMSNorm | None
         if (
@@ -1023,12 +1028,36 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
             and self.hidden_size_per_layer_input > 0
         ):
             total_ple_dim = self.hidden_size_per_layer_input * config.num_hidden_layers
-            self.embed_tokens_per_layer = VocabParallelEmbedding(
-                self.vocab_size_per_layer_input,
-                total_ple_dim,
-                quant_config=quant_config,
-                prefix=f"{prefix}.embed_tokens_per_layer",
-            )
+            storage_path = os.environ.get(PLE_STORAGE_ENV)
+            if storage_path:
+                if (
+                    not vllm_config.model_config.enforce_eager
+                    or vllm_config.parallel_config.tensor_parallel_size != 1
+                    or vllm_config.parallel_config.pipeline_parallel_size != 1
+                    or vllm_config.lora_config is not None
+                    or cache_config.kv_sharing_fast_prefill
+                    or vllm_config.load_config.load_format
+                    not in ("auto", "safetensors", "hf")
+                    or vllm_config.load_config.safetensors_load_strategy != "lazy"
+                    or vllm_config.load_config.model_loader_extra_config.get(
+                        "enable_multithread_load", False
+                    )
+                ):
+                    raise ValueError(
+                        "Storage PLE requires single-GPU eager, lazy safetensors "
+                        "loading, without LoRA, multithread loading or fast prefill"
+                    )
+                self.embed_tokens_per_layer = StorageEmbedding(
+                    storage_path, self.vocab_size_per_layer_input, total_ple_dim
+                )
+                logger.info("PLE table stays on storage: %s", storage_path)
+            else:
+                self.embed_tokens_per_layer = VocabParallelEmbedding(
+                    self.vocab_size_per_layer_input,
+                    total_ple_dim,
+                    quant_config=quant_config,
+                    prefix=f"{prefix}.embed_tokens_per_layer",
+                )
             # Scaled embedding factor (from config, not hardcoded)
             # Register as buffer so it moves to GPU with the model
             # and interacts correctly with torch.compile AOT caching.
