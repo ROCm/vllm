@@ -224,7 +224,7 @@ async def fetch_prometheus_metrics(
             if response.status != 200:
                 return None
             return _parse_prometheus_text(await response.text())
-    except (aiohttp.ClientError, asyncio.TimeoutError):
+    except (TimeoutError, aiohttp.ClientError):
         return None
 
 
@@ -2273,11 +2273,6 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
             raise ValueError(
                 "Sampling parameters are only supported by openai-compatible backends."
             )
-
-        # The Responses API accepts every sampling parameter above except
-        # min_p, which it would silently drop as an unknown field.
-        if args.backend == "openai-responses" and "min_p" in sampling_params:
-            raise ValueError("--min-p is not supported by the Responses API.")
 
         if "temperature" not in sampling_params:
             print(

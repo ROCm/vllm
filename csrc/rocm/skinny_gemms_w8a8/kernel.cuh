@@ -12,7 +12,7 @@
 #include <string>
 #include <type_traits>
 
-#include "../../cuda_compat.h"
+#include "core/cuda_compat.h"
 
 #if defined(__HIPCC__) && \
     (defined(__gfx90a__) || defined(__gfx942__) || defined(__gfx950__))

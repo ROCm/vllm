@@ -19,7 +19,7 @@
 #include <utility>  // std::in_range
 #include <type_traits>
 
-#include "../cuda_compat.h"
+#include "core/cuda_compat.h"
 #include "dispatch_utils.h"
 #include "rocm_arch_dispatch.h"
 

@@ -690,7 +690,7 @@ def test_rdna_hybrid_w4a16_prefill_dequant_reserves_min_kv(
     # the activation headroom: enough for the layer unless KV claims 8 GiB.
     _stub_memory_snapshot(monkeypatch, free_gib=60)
     monkeypatch.setattr(
-        "vllm.v1.core.kv_cache_utils.max_memory_usage_bytes",
+        "vllm.v1.core.kv_cache_planning.max_memory_usage_bytes",
         lambda vllm_config, specs: min_kv_gib * 2**30,
     )
     set_random_seed(0)
@@ -794,27 +794,31 @@ def _hip_skinny_reference(
     scales_nkg: torch.Tensor,
     *,
     group_size: int,
-    zp_bias: int,
+    zp_nkg: torch.Tensor | None,
 ) -> torch.Tensor:
-    """Reference for symmetric HIP skinny: C = A @ (W - zp_bias) * S.
+    """Reference for HIP skinny: C = A @ (W - zp) * S.
 
     group_size=-1 (per-channel) resolves to a single group of size K, i.e.
     scales_nkg is [N, 1] and every column of w_int4_nk shares one scale.
+    ``zp_nkg`` is [N, K//G] int32 raw zero points for the asymmetric case, or
+    None for symmetric uint4b8, where the kernel subtracts a constant 8.
     """
     K = a_mk.shape[1]
     N = w_int4_nk.shape[0]
     G = K if group_size == -1 else group_size
     num_groups = K // G
 
-    w_fp = (w_int4_nk.to(torch.float32) - zp_bias).view(N, num_groups, G)
+    w_g = w_int4_nk.to(torch.float32).view(N, num_groups, G)
+    zp = 8.0 if zp_nkg is None else zp_nkg.to(torch.float32).unsqueeze(-1)
     s = scales_nkg.to(torch.float32).unsqueeze(-1)
-    w_dequant = (w_fp * s).view(N, K)
+    w_dequant = ((w_g - zp) * s).view(N, K)
 
     return (a_mk.to(torch.float32) @ w_dequant.t()).to(a_mk.dtype)
 
 
 @pytest.mark.skipif(not on_gfx1x(), reason="Hybrid path is gfx11/gfx12 only")
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("has_zp", [False, True])
 @pytest.mark.parametrize(
     "M,K,N,G",
     [
@@ -834,10 +838,47 @@ def _hip_skinny_reference(
         # body, which carries its own GROUP_SIZE==0 instantiation distinct
         # from the shallow rows above.
         (1, 8192, 256, -1),
+        # M is the kernel's batch dimension; 4 and 5 reach dispatch tuples that
+        # 1..3 never take, and 5 is MAX_SKINNY_BATCH_SIZE.
+        (4, 512, 256, 32),
+        (4, 256, 512, 64),
+        (5, 512, 256, 128),
+        (5, 256, 256, 32),
+        # N == 8 is exactly one packed zero-point word.
+        (1, 256, 8, 32),
+        # K must exceed THRDS * A_CHUNK * UNRL for the K loop to run a whole
+        # unrolled block; every K above is below that bound, so without these
+        # the deep-K path goes untested. 2560 is not a multiple of the 1024 K
+        # step the batch 2 and 4 tuples take, so it also hits the ragged tail.
+        (1, 4096, 256, 128),
+        (2, 2560, 256, 32),
+        (3, 4096, 256, 64),
+        (4, 2560, 256, 128),
+        (5, 4096, 256, 32),
+        # On gfx115x, batch 1 with K == 4096, or symmetric with K a multiple of
+        # 8192, takes a tuple with A_CHUNK = 32 instead of 16. G = 32 is the
+        # tight case there: each lane's A_CHUNK spans exactly one scale group.
+        (1, 4096, 256, 32),
+        (1, 8192, 256, 128),
+        (1, 16384, 256, 64),
+        # K * batch beyond what LDS holds (32768 fp16 elements), so gfx115x
+        # walks K in chunks; elsewhere the op rejects these, as the layer
+        # routes them to Triton. The per-row window shrinks as the batch grows,
+        # so these cover a single reload and several, with and without a short
+        # final chunk. 20992 is not a multiple of the K step either, so it
+        # crosses a chunk boundary *and* has a ragged K tail.
+        (2, 20480, 512, 64),
+        (3, 16384, 512, 32),
+        (4, 16384, 512, 128),
+        (5, 21504, 512, 32),
+        (5, 20992, 512, 128),
     ],
 )
-def test_hip_skinny_wvSplitK_int4_g(dtype, M, K, N, G):
+def test_hip_skinny_wvSplitK_int4_g(dtype, M, K, N, G, has_zp):
     """Test HIP wvSplitK_int4_g kernel directly via _custom_ops."""
+    if has_zp and G == -1:
+        pytest.skip("per-channel (group_size=-1) W4A16 is symmetric-only")
+
     import vllm._custom_ops as ops
     from vllm.utils.platform_utils import num_compute_units
 
@@ -854,14 +895,78 @@ def test_hip_skinny_wvSplitK_int4_g(dtype, M, K, N, G):
         0.05 * torch.rand((N, K // G_resolved), device=device, dtype=torch.float32)
     ).to(dtype)
 
-    cu_count = num_compute_units()
-    out = ops.wvSplitK_int4_g(b_packed_i8, a, scales, cu_count, G)
+    zp_nkg = None
+    zp_packed = None
+    if has_zp:
+        zp_nkg = torch.randint(
+            0, 16, (N, K // G_resolved), device=device, dtype=torch.int32
+        )
+        zp_packed = _pack_zp_rows_for_kernel(zp_nkg)
 
-    ref = _hip_skinny_reference(a, w_int4_nk, scales, group_size=G, zp_bias=8)
+    cu_count = num_compute_units()
+    out = ops.wvSplitK_int4_g(b_packed_i8, a, scales, cu_count, G, zp_packed)
+
+    ref = _hip_skinny_reference(a, w_int4_nk, scales, group_size=G, zp_nkg=zp_nkg)
 
     # rtol=1e-2, atol=5e-2 holds with margin: per-channel vs group_size=128 at
     # matched deep K (both dtypes, several seeds) shows no assert_close
     # failures; worst observed per-element margin is ~+0.0077 (bf16, K=18944).
+    torch.testing.assert_close(out, ref, rtol=1e-2, atol=5e-2)
+
+
+@pytest.mark.skipif(not on_gfx1x(), reason="Hybrid path is gfx11/gfx12 only")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("G", [32, 128])
+@pytest.mark.parametrize("has_zp", [False, True])
+@pytest.mark.parametrize("M", [2, 64], ids=["M=2_decode", "M=64_prefill"])
+def test_hip_skinny_padded_group_stride(dtype, G, has_zp, M):
+    """Scale and zero-point rows may be padded past K // group_size.
+
+    Both paths index them by their own row stride, so a padded row is read
+    correctly rather than bleeding into the next row. M picks the path: the
+    HIP skinny kernel at 2, the Triton prefill kernel at 64.
+    """
+    from vllm.utils.platform_utils import num_compute_units
+
+    set_random_seed(0)
+    K, N = 2048, 256
+    num_groups = K // G
+    pad = 7
+
+    a = (0.25 * torch.randn((M, K), device=device, dtype=torch.float32)).to(dtype)
+    w_int4_nk = torch.randint(0, 16, (N, K), device=device, dtype=torch.int32)
+    b_packed_i8 = pack_int4_exllama_shuffle(w_int4_nk).view(torch.int8)
+
+    scales = (0.05 * torch.rand((N, num_groups), device=device)).to(dtype)
+    scales_padded = torch.zeros((N, num_groups + pad), device=device, dtype=dtype)
+    scales_padded[:, :num_groups] = scales
+    scales_view = scales_padded[:, :num_groups]
+    assert scales_view.stride(0) == num_groups + pad
+
+    zp_nkg = zp_view = carrier_view = None
+    if has_zp:
+        zp_nkg = torch.randint(0, 16, (N, num_groups), device=device, dtype=torch.int32)
+        zp_packed = _pack_zp_rows_for_kernel(zp_nkg)
+        zp_padded = torch.zeros(
+            (N // 8, num_groups + pad), device=device, dtype=torch.int32
+        )
+        zp_padded[:, :num_groups] = zp_packed
+        zp_view = zp_padded[:, :num_groups]
+        # The Triton path reads asymmetric zero points only from the
+        # scale/zp carrier, which the layer builds at load time.
+        carrier = hybrid_module.pack_scale_zp_carrier(scales, zp_nkg, dtype)
+        carrier_padded = torch.zeros(
+            (N, num_groups + pad), device=device, dtype=carrier.dtype
+        )
+        carrier_padded[:, :num_groups] = carrier
+        carrier_view = carrier_padded[:, :num_groups]
+
+    cu_count = num_compute_units()
+    out = torch.ops.vllm.rdna_hybrid_w4a16_apply(
+        a, b_packed_i8, scales_view, zp_view, None, cu_count, G, carrier_view
+    )
+    ref = _hip_skinny_reference(a, w_int4_nk, scales, group_size=G, zp_nkg=zp_nkg)
+
     torch.testing.assert_close(out, ref, rtol=1e-2, atol=5e-2)
 
 
@@ -878,6 +983,8 @@ def test_hip_skinny_wvSplitK_int4_g(dtype, M, K, N, G):
         (1, 256, 256, 64),
         (1, 512, 256, 32),
         (1, 512, 256, 128),
+        # Past LDS: HIP on gfx115x, Triton elsewhere.
+        (2, 20480, 256, 64),
         (32, 512, 256, 64),
         (64, 1024, 256, 128),
         (1, 256, 256, -1),
@@ -910,7 +1017,7 @@ def test_rdna_hybrid_w4a16_dispatch(dtype, M, K, N, G):
         a, b_packed_i8, scales, None, None, cu_count, G
     )
 
-    ref = _hip_skinny_reference(a, w_int4_nk, scales, group_size=G, zp_bias=8)
+    ref = _hip_skinny_reference(a, w_int4_nk, scales, group_size=G, zp_nkg=None)
 
     # See test_hip_skinny_wvSplitK_int4_g above for the measured tolerance
     # headroom on the per-channel cases, including deep K.

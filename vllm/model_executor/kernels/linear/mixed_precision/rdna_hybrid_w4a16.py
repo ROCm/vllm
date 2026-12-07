@@ -99,7 +99,7 @@ def _fits_in_memory_budget(nbytes: int, device: torch.device) -> bool:
     # Same budget the KV cache is later sized from. Keep room for the
     # activation peak and for KV of one max_model_len request (the floor the
     # engine enforces), else startup fails later with a generic KV-cache error.
-    from vllm.v1.core.kv_cache_utils import max_memory_usage_bytes
+    from vllm.v1.core.kv_cache_planning import max_memory_usage_bytes
     from vllm.v1.worker.gpu.attn_utils import get_kv_cache_spec
 
     vllm_config = get_current_vllm_config()
