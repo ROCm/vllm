@@ -175,7 +175,8 @@ jobs:
         tests/kernels/quantization/test_rdna_hybrid_w4a16.py
         tests/kernels/quantization/test_rocm_compressed_tensors_w4a16.py
         tests/kernels/quantization/test_rocm_skinny_gemms.py
-        tests/kernels/quantization/test_dynamic_int8_lm_head.py
+        tests/kernels/quantization/test_rdna_w8a16.py
+        tests/quantization/test_online_lm_head.py
         tests/kernels/test_wvsplitk_fused_silu.py
         tests/models/multimodal/processing/test_openvla.py
 

@@ -2181,14 +2181,13 @@ def wvSplitK_sweep(
 
 
 def wvSplitK_int8(
-    a: torch.Tensor,
-    b: torch.Tensor,
+    weight: torch.Tensor,
+    activation: torch.Tensor,
     scale: torch.Tensor,
     cu_count: int,
-    bias: torch.Tensor = None,
-    group_size: int = -1,
+    bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    return torch.ops._rocm_C.wvSplitK_int8(a, b, scale, bias, cu_count, group_size)
+    return torch.ops._rocm_C.wvSplitK_int8(weight, activation, scale, bias, cu_count)
 
 
 if hasattr(torch.ops, "_rocm_C") and hasattr(torch.ops._rocm_C, "wvSplitK_int8"):
@@ -2200,11 +2199,10 @@ if hasattr(torch.ops, "_rocm_C") and hasattr(torch.ops._rocm_C, "wvSplitK_int8")
         in_scale: torch.Tensor,
         in_bias: torch.Tensor | None,
         CuCount: int,
-        group_size: int,
     ) -> torch.Tensor:
-        N = in_b.size(0)
-        M = in_a.size(0)
-        return torch.empty((N, M), dtype=in_b.dtype, device=in_b.device)
+        return torch.empty(
+            (in_b.size(0), in_a.size(0)), dtype=in_b.dtype, device=in_b.device
+        )
 
 
 def wvSplitK_w8a8(

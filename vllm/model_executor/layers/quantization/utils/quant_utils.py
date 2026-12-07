@@ -310,6 +310,8 @@ kInt8StaticTensorAsym = QuantKey(torch.int8, kStaticTensorScale, symmetric=False
 kInt8DynamicTensorAsym = QuantKey(torch.int8, kDynamicTensorScale, symmetric=False)
 kDynamic32Scale = ScaleDesc(torch.float32, False, GroupShape(1, 32))
 kInt8Dynamic32Sym = QuantKey(torch.int8, kDynamic32Scale, symmetric=True)
+kStatic32Scale = ScaleDesc(torch.float32, True, GroupShape(1, 32))
+kInt8Static32Sym = QuantKey(torch.int8, kStatic32Scale, symmetric=True)
 
 # INT4 W4A8 quantization keys
 

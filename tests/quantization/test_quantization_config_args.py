@@ -6,6 +6,7 @@ import pytest
 
 from tests.quantization.utils import quant_config_args, quant_spec
 from vllm.config.quantization import (
+    _WEIGHT_QUANT_KEY_NAMES,
     QUANT_KEY_NAMES,
     QuantizationConfigArgs,
     QuantSpec,
@@ -170,11 +171,14 @@ def test_resolve_quantization_config_with_checkpoint_quantization():
 
 
 def test_quant_key_names_round_trip():
-    # Every advertised name should round-trip through QuantSpec without error
-    # and produce the same QuantKey it maps to.
+    # Every advertised name should round-trip through QuantSpec activation
+    # parsing without error and produce the same QuantKey it maps to.
     for name, expected in QUANT_KEY_NAMES.items():
-        assert quant_spec(weight=name).weight == expected, name
         assert quant_spec(activation=name).activation == expected, name
+        # Ambiguous names (e.g. "int8_per_group_32") resolve to the static key
+        # for weights.
+        expected_weight = _WEIGHT_QUANT_KEY_NAMES.get(name, expected)
+        assert quant_spec(weight=name).weight == expected_weight, name
 
 
 def test_static_block_weight_paired_with_dynamic_block_activation():

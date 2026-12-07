@@ -248,6 +248,18 @@ def kernel_parameters(layer: torch.nn.Module) -> dict[str, torch.nn.Parameter]:
     return params
 
 
+def register_or_replace_parameter(
+    layer: torch.nn.Module, name: str, param: torch.nn.Parameter
+) -> None:
+    """`replace_parameter`, except that a parameter not registered yet is
+    registered as `param` itself rather than as a plain `Parameter`, keeping
+    its class: kernels such as Marlin and Conch require vLLM parameter types."""
+    if getattr(layer, name, None) is None:
+        layer.register_parameter(name, param)
+    else:
+        replace_parameter(layer, name, param)
+
+
 def get_packed_modules_mapping(model: torch.nn.Module) -> dict[str, list[str]]:
     parent_map = getattr(model, "packed_modules_mapping", None)
     parent_map = copy.deepcopy(parent_map) if parent_map is not None else {}

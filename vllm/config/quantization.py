@@ -24,6 +24,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8StaticTensorSym,
     kInt4Static32,
     kInt8Dynamic32Sym,
+    kInt8Static32Sym,
     kInt8StaticChannelSym,
     kMxfp4Dynamic,
     kMxfp4Static,
@@ -48,6 +49,12 @@ QUANT_KEY_NAMES: dict[str, QuantKey] = {
     "int8_per_group_32": kInt8Dynamic32Sym,
     # Load-time MXFP4-to-int4 for Kimi-K3 on gfx942.
     "int4_per_group_32": kInt4Static32,
+}
+
+# Ambiguous format names select the dynamic behavior for activations and the
+# static one for weights; `*_static`/`*_dynamic` names stay field-independent.
+_WEIGHT_QUANT_KEY_NAMES: dict[str, QuantKey] = {
+    "int8_per_group_32": kInt8Static32Sym,
 }
 
 
@@ -91,16 +98,20 @@ class QuantSpec:
     activation: QuantKeyField = None
     """Activation quantization key, or a name from QUANT_KEY_NAMES."""
 
+    @field_validator("weight", mode="before")
+    @classmethod
+    def _coerce_weight_quant_key(cls, v: Any) -> Any:
+        if isinstance(v, str) and v in _WEIGHT_QUANT_KEY_NAMES:
+            return _WEIGHT_QUANT_KEY_NAMES[v]
+        return v
+
     def __str__(self) -> str:
         def quant_key_str(quant_key: QuantKey | None) -> str:
             if quant_key is None:
                 return "None"
+            names = (*QUANT_KEY_NAMES.items(), *_WEIGHT_QUANT_KEY_NAMES.items())
             return next(
-                (
-                    name
-                    for name, known_quant_key in QUANT_KEY_NAMES.items()
-                    if known_quant_key == quant_key
-                ),
+                (name for name, known_key in names if known_key == quant_key),
                 str(quant_key),
             )
 
@@ -125,11 +136,12 @@ class QuantizationConfigArgs:
     """Layers to skip quantization for. Online quantization also supports
     fnmatch-style patterns."""
 
-    targets: dict[str, str] | None = None
+    targets: dict[str, str | QuantSpec] | None = None
     """Per-layer online quantization overrides, keyed by exact layer name or
     regex patterns with a `re:`, or fnmatch-style patterns for online
-    quantization, mapping to an online shorthand name (see
-    `_ONLINE_SHORTHANDS`). A layer that matches no pattern is left unquantized.
+    quantization. A target can map to an online shorthand name (see
+    `_ONLINE_SHORTHANDS`) or a quantization spec containing `weight` and
+    `activation` keys. A layer that matches no pattern is left unquantized.
     Mutually exclusive with `linear` and `moe`.
     """
 
@@ -156,16 +168,25 @@ class QuantizationConfigArgs:
             return v
         if not isinstance(v, dict):
             raise TypeError(f"targets must be a dict, got {type(v).__name__}")
-        for pattern, shorthand in v.items():
+        targets: dict[str, str | QuantSpec] = {}
+        for pattern, target in v.items():
             if not isinstance(pattern, str):
                 raise ValueError(
                     f"targets keys must be strings, got {type(pattern).__name__}"
                 )
-            if not isinstance(shorthand, str) or shorthand not in _ONLINE_SHORTHANDS:
+            if isinstance(target, str):
+                if target not in _ONLINE_SHORTHANDS:
+                    raise ValueError(
+                        f"targets[{pattern}] = {target} is not a valid "
+                        f"online shorthand name; expected one of "
+                        f"{sorted(_ONLINE_SHORTHANDS)}"
+                    )
+            elif isinstance(target, dict):
+                target = QuantSpec(**target)
+            elif not isinstance(target, QuantSpec):
                 raise ValueError(
-                    f"targets[{pattern}] = {shorthand} is not a valid "
-                    f"online shorthand name; expected one of "
-                    f"{sorted(_ONLINE_SHORTHANDS)}"
+                    f"targets[{pattern}] must be an online shorthand name or "
+                    f"a quantization spec, got {type(target).__name__}"
                 )
             if pattern.startswith("re:"):
                 try:
@@ -174,7 +195,8 @@ class QuantizationConfigArgs:
                     raise ValueError(
                         f"targets key {pattern} is not a valid regex: {e}"
                     ) from e
-        return v
+            targets[pattern] = target
+        return targets
 
     @model_validator(mode="after")
     def _validate_targets_exclusivity(self) -> "QuantizationConfigArgs":
