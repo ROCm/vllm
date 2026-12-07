@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""No-RoPE FP4 indexer quantization for the AITER row-group layout.
+"""No-RoPE FP4 indexer quantization for the AITER row-group layout (gfx950)
+or the natural one (gfx1250).
 
 Each 128-element head has four UE8M0 scales and 64 E2M1 payload bytes.
-Cache writes preserve the physical page stride of the merged MLA cache.
+Cache writes preserve the physical page stride of the merged MLA cache. A
+natural page holds its 64 keys' payloads token-major, then their scales.
 """
 
 import torch
@@ -81,22 +83,33 @@ def _quantize(values):
 
 @triton.jit
 def _quantize_query(
-    Q, Payload, Scales, QS: tl.constexpr, QH: tl.constexpr, H: tl.constexpr
+    Q,
+    Payload,
+    Scales,
+    QS: tl.constexpr,
+    QH: tl.constexpr,
+    H: tl.constexpr,
+    NATURAL: tl.constexpr = False,
 ):
     row, head = tl.program_id(0), tl.program_id(1)
     group = tl.arange(0, 4)
-    scale_offsets = row * 256 + group * 64 + (head % 16) * 4 + head // 16
+    if NATURAL:
+        scale_offsets = (row * H + head) * 4 + group
+    else:
+        scale_offsets = row * 256 + group * 64 + (head % 16) * 4 + head // 16
     if head < H:
         values = tl.load(Q + row * QS + head * QH + tl.arange(0, 128)).to(tl.float32)
         packed, scales = _quantize(values)
         tl.store(Payload + (row * H + head) * 64 + tl.arange(0, 64), packed)
         tl.store(Scales + scale_offsets, scales)
-    else:
+    elif not NATURAL:
         tl.store(Scales + scale_offsets, tl.full((4,), 0, tl.uint8))
 
 
 @triton.jit
-def _quantize_key(K, Cache, Slots, KS: tl.constexpr, CS: tl.constexpr):
+def _quantize_key(
+    K, Cache, Slots, KS: tl.constexpr, CS: tl.constexpr, NATURAL: tl.constexpr = False
+):
     row = tl.program_id(0)
     slot = tl.load(Slots + row).to(tl.int64)
     if slot >= 0:
@@ -104,25 +117,36 @@ def _quantize_key(K, Cache, Slots, KS: tl.constexpr, CS: tl.constexpr):
         packed, scales = _quantize(values)
         page, offset = slot // 64, slot % 64
         byte = tl.arange(0, 64)
-        tl.store(
-            Cache + page * CS + (byte // 16) * 1024 + offset * 16 + byte % 16, packed
-        )
-        # AITER's 64-slot scale axis is a transposed 16 x 4 tile.
-        shuffled = (offset % 16) * 4 + offset // 16
-        tl.store(Cache + page * CS + 4096 + tl.arange(0, 4) * 64 + shuffled, scales)
+        if NATURAL:
+            tl.store(Cache + page * CS + offset * 64 + byte, packed)
+            tl.store(Cache + page * CS + 4096 + offset * 4 + tl.arange(0, 4), scales)
+        else:
+            tl.store(
+                Cache + page * CS + (byte // 16) * 1024 + offset * 16 + byte % 16,
+                packed,
+            )
+            # AITER's 64-slot scale axis is a transposed 16 x 4 tile.
+            shuffled = (offset % 16) * 4 + offset // 16
+            tl.store(Cache + page * CS + 4096 + tl.arange(0, 4) * 64 + shuffled, scales)
 
 
-def quantize_queries(q: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantize [rows, heads, 128] without folding scales into head weights."""
+def quantize_queries(
+    q: torch.Tensor, natural: bool = False
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize [rows, heads, 128] without folding scales into head weights.
+    Natural scales are [rows, heads, 4]; the row-group ones a shuffled tile."""
     if q.ndim != 3 or q.shape[2] != 128 or q.stride(2) != 1:
         raise ValueError("FP4 index queries require contiguous 128-element heads")
     rows, heads, _ = q.shape
     if heads not in (16, 32, 64):
         raise ValueError("FP4 row-group queries support 16, 32 or 64 heads")
     payload = torch.empty((rows, heads, 64), device=q.device, dtype=torch.uint8)
-    scales = torch.empty((rows, 1, 4, 16, 4), device=q.device, dtype=torch.uint8)
+    shape = (rows, heads, 4) if natural else (rows, 1, 4, 16, 4)
+    scales = torch.empty(shape, device=q.device, dtype=torch.uint8)
     if rows:
-        _quantize_query[(rows, 64)](q, payload, scales, q.stride(0), q.stride(1), heads)
+        _quantize_query[(rows, heads if natural else 64)](
+            q, payload, scales, q.stride(0), q.stride(1), heads, natural
+        )
     return payload, scales
 
 
@@ -145,7 +169,9 @@ def cache_views(cache: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return payload, scales
 
 
-def store_keys(keys: torch.Tensor, cache: torch.Tensor, slots: torch.Tensor) -> None:
+def store_keys(
+    keys: torch.Tensor, cache: torch.Tensor, slots: torch.Tensor, natural: bool = False
+) -> None:
     """Quantize normalized keys into merged cache pages; negative slots are padding."""
     cache_views(cache)
     if keys.ndim != 2 or keys.shape[1] != 128 or keys.stride(1) != 1:
@@ -154,7 +180,7 @@ def store_keys(keys: torch.Tensor, cache: torch.Tensor, slots: torch.Tensor) -> 
         raise ValueError("Each key requires one contiguous slot entry")
     if keys.shape[0]:
         _quantize_key[(keys.shape[0],)](
-            keys, cache, slots, keys.stride(0), cache.stride(0)
+            keys, cache, slots, keys.stride(0), cache.stride(0), natural
         )
 
 

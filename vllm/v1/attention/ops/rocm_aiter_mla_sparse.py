@@ -25,6 +25,7 @@ from vllm.utils.torch_utils import (
     direct_register_custom_op,
 )
 from vllm.v1.attention.backends.mla.indexer import (
+    DeepSeekV32IndexerDecodeMetadata,
     DeepseekV32IndexerMetadata,
     DeepseekV32IndexerPrefillMetadata,
 )
@@ -1491,6 +1492,51 @@ def exchange_shardq_topk(
     topk_buffer[:, :width].index_copy_(0, rows, gathered)
 
 
+def rocm_mxfp4_paged_mqa_logits(
+    q: torch.Tensor,
+    q_scale: torch.Tensor,
+    kv_cache: torch.Tensor,
+    weights: torch.Tensor,
+    decode_metadata: DeepSeekV32IndexerDecodeMetadata,
+    max_model_len: int,
+) -> torch.Tensor:
+    """gfx1250 MXFP4 paged MQA logits (aiter's Gluon kernel) over the natural
+    cache [num_blocks, 64, 1, 68] at its page stride.
+
+    q / q_scale: [B, next_n, H, 64] / [B, next_n, H, 4] uint8. A flattened
+    uniform verify batch (one row a token, a block-table row a token) is scored a
+    request at a time, so its rows share each key load. Shapes only decide that,
+    so a captured graph replays the same launch.
+    """
+    from aiter.ops.triton.attention.mqa_logits_mxfp4 import mxfp4_paged_mqa_logits
+
+    batch, next_n = q.shape[:2]
+    rows = batch * next_n
+    block_table = decode_metadata.block_table
+    per_req = decode_metadata.write_max_decode_len
+    if (
+        next_n == 1
+        and decode_metadata.decode_is_uniform
+        and 1 < per_req <= 8
+        and rows % per_req == 0
+        and block_table.shape[0] == rows
+    ):
+        q = q.reshape(rows // per_req, per_req, *q.shape[2:])
+        q_scale = q_scale.reshape(rows // per_req, per_req, *q_scale.shape[2:])
+        block_table = block_table[::per_req]
+    out = _decode_logits_workspace(rows, max_model_len)
+    return mxfp4_paged_mqa_logits(
+        q,
+        q_scale,
+        kv_cache,
+        weights,
+        decode_metadata.seq_lens.reshape(-1),
+        block_table,
+        max_model_len,
+        out=out,
+    )
+
+
 def rocm_aiter_sparse_attn_indexer_fake(
     hidden_states: torch.Tensor,
     k_cache_prefix: LayerNameType,
@@ -1516,6 +1562,7 @@ def rocm_aiter_sparse_attn_indexer_fake(
     dcp_rank: int = 0,
     dcp_world_size: int = 1,
     cp_interleave: int = 1,
+    q_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     return topk_indices_buffer
 
@@ -1546,7 +1593,11 @@ def rocm_aiter_sparse_attn_indexer(
     dcp_rank: int = 0,
     dcp_world_size: int = 1,
     cp_interleave: int = 1,
+    q_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    """q_scale (Kimi-K3.1, gfx1250): q_fp8 is MXFP4 [T, H, 64] uint8 with e8m0
+    q_scale [T, H, 4], kv_cache the natural MXFP4 cache (inserted by the caller)
+    and head_dim its 64 value bytes a key."""
     from vllm._aiter_ops import rocm_aiter_ops
     from vllm.model_executor.layers.sparse_attn_indexer import (
         _merge_dcp_topk_global,
@@ -1688,9 +1739,11 @@ def rocm_aiter_sparse_attn_indexer(
         )
         # Under ShardQ the chunks index the shardq_gather_indices tokens. The
         # candidate source and consumers keep their rows in that order too.
-        prefill_q, prefill_weights = q_fp8, weights
+        prefill_q, prefill_weights, prefill_q_scale = q_fp8, weights, q_scale
         if (indices := prefill_metadata.shardq_gather_indices) is not None:
             prefill_q, prefill_weights = q_fp8[indices], weights[indices]
+            if q_scale is not None:
+                prefill_q_scale = q_scale[indices]
         for chunk in prefill_metadata.chunks:
             local_length = chunk.total_seq_lens
             cu_lens, token_to_seq = chunk.cu_seq_lens, chunk.token_to_seq
@@ -1737,14 +1790,31 @@ def rocm_aiter_sparse_attn_indexer(
                     token_to_seq=token_to_seq,
                     cache_layout=resolved_cache_layout,
                 )
-            logits = rocm_fp8_mqa_logits(
-                prefill_q[chunk.token_start : chunk.token_end],
-                (k_fp8, k_scale.view(torch.float32)),
-                prefill_weights[chunk.token_start : chunk.token_end],
-                chunk.cu_seqlen_ks,
-                chunk.cu_seqlen_ke,
-                max_window=chunk.max_seqlen_k,
-            )
+            if prefill_q_scale is not None:
+                from aiter.ops.triton.attention.mqa_logits_mxfp4 import (
+                    mxfp4_mqa_logits,
+                )
+
+                logits = mxfp4_mqa_logits(
+                    prefill_q[chunk.token_start : chunk.token_end],
+                    prefill_q_scale[chunk.token_start : chunk.token_end],
+                    k_fp8.view(torch.uint8),
+                    k_scale,
+                    prefill_weights[chunk.token_start : chunk.token_end],
+                    chunk.cu_seqlen_ks,
+                    chunk.cu_seqlen_ke,
+                    clean_logits=False,
+                    max_window=chunk.max_seqlen_k,
+                )
+            else:
+                logits = rocm_fp8_mqa_logits(
+                    prefill_q[chunk.token_start : chunk.token_end],
+                    (k_fp8, k_scale.view(torch.float32)),
+                    prefill_weights[chunk.token_start : chunk.token_end],
+                    chunk.cu_seqlen_ks,
+                    chunk.cu_seqlen_ke,
+                    max_window=chunk.max_seqlen_k,
+                )
             if candidate_blocks is not None:
                 from vllm.model_executor.layers.sparse_attn_indexer import (
                     _apply_candidate_mask,
@@ -1837,31 +1907,53 @@ def rocm_aiter_sparse_attn_indexer(
             # decode_threshold since we unstrictly split
             # prefill and decode by decode_threshold
             # (currently set to 1 + speculative tokens)
-            padded_q_fp8_decode_tokens = pack_seq_triton(
-                q_fp8[:num_decode_tokens], decode_lens
-            )
+            if q_scale is not None:  # exact-byte padding of the MXFP4 rows
+                padded_q_fp8_decode_tokens = pack_seq_triton(
+                    q_fp8[:num_decode_tokens], decode_lens, pad_value=0
+                )
+                padded_q_scale = pack_seq_triton(
+                    q_scale[:num_decode_tokens], decode_lens, pad_value=0
+                )
+            else:
+                padded_q_fp8_decode_tokens = pack_seq_triton(
+                    q_fp8[:num_decode_tokens], decode_lens
+                )
         else:
             padded_q_fp8_decode_tokens = q_fp8[:num_decode_tokens].reshape(
                 decode_lens.shape[0], -1, *q_fp8.shape[1:]
             )
+            if q_scale is not None:
+                padded_q_scale = q_scale[:num_decode_tokens].reshape(
+                    decode_lens.shape[0], -1, *q_scale.shape[1:]
+                )
         # TODO: move and optimize below logic with triton kernels
         batch_size = padded_q_fp8_decode_tokens.shape[0]
         next_n = padded_q_fp8_decode_tokens.shape[1]
         assert batch_size == decode_metadata.seq_lens.shape[0]
         num_padded_tokens = batch_size * next_n
 
-        logits = rocm_fp8_paged_mqa_logits(
-            padded_q_fp8_decode_tokens,
-            kv_cache,
-            weights[:num_padded_tokens],
-            decode_metadata.seq_lens,
-            decode_metadata.block_table,
-            decode_metadata.schedule_metadata,
-            max_model_len=decode_max_model_len,
-            compress_ratio=compress_ratio,
-            cache_layout=cache_layout,
-            dcp_world_size=dcp_world_size,
-        )
+        if q_scale is not None:
+            logits = rocm_mxfp4_paged_mqa_logits(
+                padded_q_fp8_decode_tokens,
+                padded_q_scale,
+                kv_cache,
+                weights[:num_padded_tokens],
+                decode_metadata,
+                decode_max_model_len,
+            )
+        else:
+            logits = rocm_fp8_paged_mqa_logits(
+                padded_q_fp8_decode_tokens,
+                kv_cache,
+                weights[:num_padded_tokens],
+                decode_metadata.seq_lens,
+                decode_metadata.block_table,
+                decode_metadata.schedule_metadata,
+                max_model_len=decode_max_model_len,
+                compress_ratio=compress_ratio,
+                cache_layout=cache_layout,
+                dcp_world_size=dcp_world_size,
+            )
 
         if candidate_blocks is not None:
             from vllm.model_executor.layers.sparse_attn_indexer import (
