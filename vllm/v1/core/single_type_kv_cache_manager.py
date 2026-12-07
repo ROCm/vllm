@@ -1359,7 +1359,12 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
     cached blocks only in `[L - sliding_window + 1, h)`: the drafter reads
     only past the last target token, and everything from `h` on is
     recomputed.
+
+    A hit may also end inside a block, at a prompt-tail boundary cached as a
+    partial entry, like full attention.
     """
+
+    supports_fine_grained_hash_lookup: ClassVar[bool] = True
 
     @dataclass(frozen=True, slots=True)
     class Params(SlidingWindowManager.Params):
@@ -1477,10 +1482,20 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
         `num_request_tokens` (`L`) defaults to `max_length`, which asks
         for the tail before the hit itself, like plain sliding window.
         Underestimating `L` only asks for more blocks than needed.
+
+        With `alignment_tokens` finer than `block_size`, the hit can extend
+        into the block past the full-block run, at its highest cached interior
+        boundary (a partial prompt tail). That block needs no drafter KV, and
+        is backed by a null, when it lies wholly below `L - sliding_window + 1`.
         """
         assert isinstance(manager_config.params, DFlashSlidingWindowManager.Params)
         assert dcp_world_size == 1
-        assert alignment_tokens % block_size == 0
+        fine_grained = alignment_tokens < block_size
+        assert (
+            block_size % alignment_tokens
+            if fine_grained
+            else alignment_tokens % block_size
+        ) == 0
         block_hashes = resolve_block_hashes(
             block_hashes,
             block_pool.hash_block_size,
@@ -1488,6 +1503,13 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
             supports_fine_grained_hash_lookup=cls.supports_fine_grained_hash_lookup,
             alignment_tokens=alignment_tokens,
         )
+        full_block_hashes = block_hashes
+        if fine_grained:
+            # list or lazy BlobBlockHashes view
+            assert isinstance(block_hashes, Sequence)
+            full_block_hashes = BlockHashListWithBlockSize(
+                block_hashes, alignment_tokens, block_size
+            )
         if num_request_tokens is None:
             num_request_tokens = max_length
         max_num_blocks = max_length // block_size
@@ -1499,21 +1521,80 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
         num_blocks = min(first_block, max_num_blocks)
         while num_blocks < max_num_blocks and (
             cached_block := block_pool.get_cached_block(
-                block_hashes[num_blocks], kv_cache_group_ids
+                full_block_hashes[num_blocks], kv_cache_group_ids
             )
         ):
             for computed, cached in zip(computed_blocks, cached_block):
                 computed[num_blocks] = cached
             num_blocks += 1
-        num_blocks = (
-            num_blocks
-            * block_size
-            // alignment_tokens
-            * (alignment_tokens // block_size)
-        )
+        if not fine_grained:
+            num_blocks = (
+                num_blocks
+                * block_size
+                // alignment_tokens
+                * (alignment_tokens // block_size)
+            )
         for computed in computed_blocks:
             del computed[num_blocks:]
-        return computed_blocks, num_blocks * block_size
+        hit_length = num_blocks * block_size
+        if not fine_grained:
+            return computed_blocks, hit_length
+
+        assert isinstance(block_hashes, Sequence)
+        scale_factor = block_size // alignment_tokens
+        first_fine_idx = num_blocks * scale_factor
+        max_fine_idx = min(
+            first_fine_idx + scale_factor - 1,
+            max_length // alignment_tokens,
+            len(block_hashes),
+        )
+        if num_blocks < first_block:
+            # Below the window, so never read: back it with a null.
+            if max_fine_idx > first_fine_idx:
+                for computed in computed_blocks:
+                    computed.append(block_pool.null_block)
+                hit_length = max_fine_idx * alignment_tokens
+            return computed_blocks, hit_length
+        for fine_idx in range(max_fine_idx - 1, first_fine_idx - 1, -1):
+            if cached_tail := block_pool.get_cached_block(
+                block_hashes[fine_idx], kv_cache_group_ids
+            ):
+                for computed, cached in zip(computed_blocks, cached_tail):
+                    computed.append(cached)
+                hit_length = (fine_idx + 1) * alignment_tokens
+                break
+        return computed_blocks, hit_length
+
+    def _has_partial_local_hit(
+        self,
+        new_computed_blocks: Sequence[KVCacheBlock],
+        num_local_computed_tokens: int,
+    ) -> bool:
+        # A hit ending in a null block below the window has no tail to copy.
+        return (
+            super()._has_partial_local_hit(
+                new_computed_blocks, num_local_computed_tokens
+            )
+            and not new_computed_blocks[-1].is_null
+        )
+
+    def cache_blocks(
+        self,
+        request: Request,
+        num_tokens: int,
+        retention_interval: int | None = None,
+        *,
+        replay_boundaries: Sequence[int],
+    ) -> None:
+        super().cache_blocks(
+            request,
+            num_tokens,
+            retention_interval=retention_interval,
+            replay_boundaries=replay_boundaries,
+        )
+        if self.cache_hit_alignment_tokens < self.block_size:
+            # Key the prompt tail inside its block, as full attention does.
+            FullAttentionManager._cache_partial_tail_block(self, request, num_tokens)  # type: ignore[arg-type]
 
     @classmethod
     def reachable_block_mask(
