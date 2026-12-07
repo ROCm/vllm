@@ -149,8 +149,10 @@ def _indexer(
     interleave: int,
     skip_insert: bool = False,
     q_scale: torch.Tensor | None = None,
+    gluon_topk: bool = False,
 ) -> None:
-    """q_scale: MXFP4 q (gfx1250 natural cache, keys inserted by the caller)."""
+    """q_scale: MXFP4 q (gfx1250 natural cache, keys inserted by the caller).
+    gluon_topk: decode top-k on aiter's Gluon row-split kernel."""
     metadata = get_forward_context().attn_metadata
     m = (
         cast(DeepseekV32IndexerMetadata, metadata[prefix])
@@ -221,15 +223,22 @@ def _indexer(
             max_model_len=width,
             cache_layout="NORMAL",
         )
-    rocm_aiter_ops.indexer_top_k_decode(
-        logits,
-        1,
-        ends,
-        out[:rows],
-        out.shape[1],
-        stable=True,
-        values=scores[:rows],
-    )
+    if gluon_topk:
+        from aiter.ops.triton.topk_decode import top_k_per_row_decode_gluon
+
+        top_k_per_row_decode_gluon(
+            logits, 1, ends, out[:rows], out.shape[1], values=scores[:rows]
+        )
+    else:
+        rocm_aiter_ops.indexer_top_k_decode(
+            logits,
+            1,
+            ends,
+            out[:rows],
+            out.shape[1],
+            stable=True,
+            values=scores[:rows],
+        )
     out[rows : q.shape[0]].fill_(-1)
 
 
@@ -249,6 +258,7 @@ def _fake(
     interleave: int,
     skip_insert: bool = False,
     q_scale: torch.Tensor | None = None,
+    gluon_topk: bool = False,
 ) -> None:
     pass
 
@@ -586,6 +596,9 @@ class KimiK3DSAIndexer(nn.Module):
             and vllm_config.model_config.dtype == torch.bfloat16
             and vllm_config.kernel_config.rocm_fused_dsa_prologue
         )
+        self.gluon_topk = (
+            on_gfx1250() and vllm_config.kernel_config.rocm_gluon_decode_topk
+        )
         self.indexer_op = (
             None
             if self.use_fp4 and not self.fp4_native
@@ -730,6 +743,7 @@ class KimiK3DSAIndexer(nn.Module):
                 indexer_op._parallel_config.cp_kv_cache_interleave_size,
                 self.fuse_k_norm or self.fp4_native,
                 q_scale,
+                self.gluon_topk,
             )
             return self.topk_indices_buffer
         if self.fp4_native:

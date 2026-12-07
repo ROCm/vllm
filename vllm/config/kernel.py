@@ -364,6 +364,12 @@ class KernelConfig:
     key quant + cache write, query quant and head weights as one Triton launch
     (bitwise the same bytes) instead of a copy, F.layer_norm and three kernels."""
 
+    rocm_gluon_decode_topk: bool = False
+    """If True, on gfx1250 the Kimi-K3.1 DCP indexer's decode top-k runs on
+    aiter's Gluon row-split kernel (top_k_per_row_decode_gluon) instead of the
+    one-block radix kernel: same indices, order and values, each row split over
+    many workgroups."""
+
     moe_backend: MoEBackend = "auto"
     """Backend for MoE expert computation kernels. Out-of-tree platforms can
     add names to the in-tree options:
