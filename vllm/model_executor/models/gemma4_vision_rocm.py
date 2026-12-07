@@ -119,7 +119,8 @@ def _install_vision_rope(model):
     The shared Transformers module/class and decoder RoPE are never modified.
     """
     import logging
-    from types import FunctionType, MethodType
+    from functools import update_wrapper
+    from types import CellType, FunctionType, MethodType
 
     import torch
     from transformers.models.gemma4.modeling_gemma4 import (
@@ -131,14 +132,6 @@ def _install_vision_rope(model):
     if torch.version.hip is None:
         return
     hf_forward = Gemma4VisionAttention.forward
-    # Skip upstream wrappers/implementations that no longer use this callee.
-    if (
-        not isinstance(hf_forward, FunctionType)
-        or hf_forward.__globals__.get("apply_multidimensional_rope")
-        is not apply_multidimensional_rope
-        or "apply_multidimensional_rope" not in hf_forward.__code__.co_names
-    ):
-        return
     candidates: list[Gemma4VisionAttention] = []
     for tower in model.modules():
         if type(tower) is Gemma4VisionModel:
@@ -152,18 +145,54 @@ def _install_vision_rope(model):
     if not candidates:
         return
     kernel = _make_vision_rope_kernel()
-    namespace = dict(hf_forward.__globals__)
-    namespace["apply_multidimensional_rope"] = _vision_rope_dispatch(
-        apply_multidimensional_rope, kernel
-    )
-    fused_forward = FunctionType(
-        hf_forward.__code__,
-        namespace,
-        hf_forward.__name__,
-        hf_forward.__defaults__,
-        hf_forward.__closure__,
-    )
-    fused_forward.__kwdefaults__ = hf_forward.__kwdefaults__
+    rope = _vision_rope_dispatch(apply_multidimensional_rope, kernel)
+
+    def clone_forward(function):
+        if not isinstance(function, FunctionType):
+            return None
+        namespace = function.__globals__
+        closure = function.__closure__
+        wrapped = None
+        if (
+            namespace.get("apply_multidimensional_rope") is apply_multidimensional_rope
+            and "apply_multidimensional_rope" in function.__code__.co_names
+        ):
+            namespace = dict(namespace)
+            namespace["apply_multidimensional_rope"] = rope
+        else:
+            original = getattr(function, "__wrapped__", None)
+            if original is None or not closure:
+                return None
+            # Keep upstream decorators (including deprecated-kwarg handling)
+            # around an instance-local clone of their wrapped function.
+            try:
+                if not any(cell.cell_contents is original for cell in closure):
+                    return None
+                wrapped = clone_forward(original)
+                if wrapped is None:
+                    return None
+                closure = tuple(
+                    CellType(wrapped) if cell.cell_contents is original else cell
+                    for cell in closure
+                )
+            except ValueError:  # An unsupported wrapper with an empty cell.
+                return None
+        cloned = FunctionType(
+            function.__code__,
+            namespace,
+            function.__name__,
+            function.__defaults__,
+            closure,
+        )
+        update_wrapper(cloned, function)
+        cloned.__kwdefaults__ = function.__kwdefaults__
+        if wrapped is not None:
+            cloned.__dict__["__wrapped__"] = wrapped
+        return cloned
+
+    fused_forward = clone_forward(hf_forward)
+    if fused_forward is None:
+        return
 
     def forward(self, *args, **kwargs):
         if self.training or torch.is_grad_enabled():

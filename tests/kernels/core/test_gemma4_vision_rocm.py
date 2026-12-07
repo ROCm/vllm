@@ -57,3 +57,56 @@ def test_vision_rope_preserves_two_axes_and_fp16_rounding(strided):
         expected = apply_multidimensional_rope(x, cos, sin, positions)
         actual = forward(x, cos, sin, positions)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_vision_rope_binding_preserves_decorator_and_uses_kernel(monkeypatch):
+    """A correct standalone kernel must also run through the HF attention wrapper."""
+    from transformers import Gemma4VisionConfig
+    from transformers.models.gemma4.modeling_gemma4 import (
+        Gemma4VisionAttention,
+        Gemma4VisionModel,
+    )
+
+    from vllm.model_executor.models import gemma4_vision_rocm as fusion
+
+    config = Gemma4VisionConfig(
+        num_hidden_layers=1,
+        hidden_size=768,
+        intermediate_size=1536,
+        num_attention_heads=12,
+    )
+    config._attn_implementation = "eager"
+    tower = Gemma4VisionModel(config).cuda().half().eval()
+    attention = next(m for m in tower.modules() if type(m) is Gemma4VisionAttention)
+    shared_forward = Gemma4VisionAttention.forward
+    hidden = torch.randn(1, 16, 768, device="cuda", dtype=torch.float16)
+    cos = torch.randn(1, 16, 64, device="cuda", dtype=torch.float16)
+    sin = torch.randn_like(cos)
+    kwargs = {
+        "position_embeddings": (cos, sin),
+        "position_ids": torch.zeros(1, 16, 2, device="cuda", dtype=torch.long),
+    }
+    with torch.inference_mode():
+        expected = attention(hidden, **kwargs)[0]
+    kernel = fusion._make_vision_rope_kernel()
+    launches = []
+
+    class CountedKernel:
+        def __getitem__(self, grid):
+            def launch(*args, **options):
+                launches.append(grid)
+                return kernel[grid](*args, **options)
+
+            return launch
+
+    monkeypatch.setattr(fusion, "_make_vision_rope_kernel", CountedKernel)
+    fusion._install_vision_rope(tower)
+    assert Gemma4VisionAttention.forward is shared_forward
+    with torch.inference_mode(), pytest.warns(FutureWarning, match="past_key_values"):
+        actual = attention(hidden, past_key_values=None, **kwargs)[0]
+    assert len(launches) == 2  # Q and K each execute the fused GPU kernel.
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    with torch.enable_grad():
+        fallback = attention(hidden, **kwargs)[0]
+    assert len(launches) == 2
+    torch.testing.assert_close(fallback, expected, rtol=0, atol=0)
