@@ -39,7 +39,7 @@ from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.mem_utils import MemorySnapshot
 from vllm.utils.torch_utils import direct_register_custom_op
 
-from .MPLinearKernel import MPLinearKernel, MPLinearLayerConfig
+from .MPLinearKernel import MPLinearKernel, MPLinearLayerConfig, _shallow_copy
 
 logger = init_logger(__name__)
 
@@ -1112,7 +1112,6 @@ class RDNAHybridW4A16LinearKernel(MPLinearKernel):
         c = self.config
 
         w_q_raw = getattr(layer, self.w_q_name)
-        w_s_raw = getattr(layer, self.w_s_name)
 
         # Unpack raw weights and normalize to [N, K] int32
         unpacked = unpack_quantized_values_into_int32(
@@ -1131,6 +1130,8 @@ class RDNAHybridW4A16LinearKernel(MPLinearKernel):
         w_q_skinny = pack_skinny_int4(unpacked)
 
         # ---- Prepare skinny scales: normalize to [N, K//G] ----
+        # Permute shallow copies, so the kept loader params keep their dims.
+        w_s_raw = _shallow_copy(getattr(layer, self.w_s_name))
         permute_param_layout_(w_s_raw, input_dim=1, output_dim=0)
         # gfx115x: keep the metadata row off the 512 B cliff.  Scales and the
         # packed zero points must share one row stride -- the HIP kernel reads
@@ -1149,7 +1150,7 @@ class RDNAHybridW4A16LinearKernel(MPLinearKernel):
         zp_unpacked = None
         if c.zero_points:
             assert self.w_zp_name is not None
-            w_zp_raw = getattr(layer, self.w_zp_name)
+            w_zp_raw = _shallow_copy(getattr(layer, self.w_zp_name))
             # Normalize zp layout to (N, num_groups)
             permute_param_layout_(w_zp_raw, input_dim=1, output_dim=0, packed_dim=0)
             # zp_unpacked: [N, num_groups] with raw uint4 values [0..15].
