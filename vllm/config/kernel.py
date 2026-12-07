@@ -349,6 +349,11 @@ class KernelConfig:
     models, hardware and parallel layouts support it is model-specific; an
     unsupported deployment is refused at startup."""
 
+    rocm_gluon_latent_up_proj: bool = False
+    """If True, on gfx1250 the Kimi-K3 latent-MoE up-projection shard runs on
+    aiter's Gluon gemm_a16w16 with an in-kernel residual add (one fp32 rounding,
+    as addmm_) for batches of up to 16 tokens, instead of the hipBLASLt addmm_."""
+
     moe_backend: MoEBackend = "auto"
     """Backend for MoE expert computation kernels. Out-of-tree platforms can
     add names to the in-tree options:

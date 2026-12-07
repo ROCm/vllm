@@ -87,6 +87,12 @@ class ROCmLatentMoERunner(MoERunner):
             )
         self._logged_sharded_tail = False
         self._quantized_routed_input: bool | None = None
+        from vllm.platforms.rocm import on_gfx1250
+
+        self._gluon_up_proj = (
+            get_current_vllm_config().kernel_config.rocm_gluon_latent_up_proj
+            and on_gfx1250()
+        )
 
     def _shard_up_proj_tail(
         self,
@@ -122,7 +128,13 @@ class ROCmLatentMoERunner(MoERunner):
 
         # hidden_shard += latent @ up_proj_shard.T, accumulated in the GEMM's
         # beta-add epilogue so folding in the shared partial costs no kernel.
-        hidden_shard.addmm_(latent, up_proj_shard.t())
+        # Gluon configs up to M=16 have a residual epilogue; larger M stays on addmm_.
+        if self._gluon_up_proj and latent.shape[0] <= 16:
+            torch.ops.vllm.kimi_k3_latent_up_proj_add(
+                latent, up_proj_shard, shared_output, shard_start
+            )
+        else:
+            hidden_shard.addmm_(latent, up_proj_shard.t())
 
         return self._maybe_reduce_final_output(
             shared_output, trunc_size, output_is_reduced=False
@@ -327,4 +339,33 @@ direct_register_custom_op(
     op_func=_kimi_k3_moe_front,
     fake_impl=_kimi_k3_moe_front_fake,
     tags=(torch.Tag.needs_fixed_stride_order,),
+)
+
+
+def _kimi_k3_latent_up_proj_add(
+    latent: torch.Tensor,
+    weight: torch.Tensor,
+    shared_output: torch.Tensor,
+    shard_start: int,
+) -> None:
+    from aiter.ops.triton.gemm.basic.gemm_a16w16 import gemm_a16w16
+
+    hidden_shard = shared_output.narrow(-1, shard_start, weight.shape[0])
+    gemm_a16w16(latent, weight, y=hidden_shard, add_residual=True)
+
+
+def _kimi_k3_latent_up_proj_add_fake(
+    latent: torch.Tensor,
+    weight: torch.Tensor,
+    shared_output: torch.Tensor,
+    shard_start: int,
+) -> None:
+    return None
+
+
+direct_register_custom_op(
+    op_name="kimi_k3_latent_up_proj_add",
+    op_func=_kimi_k3_latent_up_proj_add,
+    mutates_args=["shared_output"],
+    fake_impl=_kimi_k3_latent_up_proj_add_fake,
 )
