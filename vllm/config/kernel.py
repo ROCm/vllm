@@ -359,6 +359,11 @@ class KernelConfig:
     and shared-expert gate_up) runs as one merged aiter Gluon GEMM with the SiTU
     epilogue for batches of up to 16 tokens, as gfx950 does with hipBLASLt."""
 
+    rocm_fused_dsa_prologue: bool = False
+    """If True, on gfx1250 the Kimi-K3 MXFP4 DSA indexer runs its key LayerNorm,
+    key quant + cache write, query quant and head weights as one Triton launch
+    (bitwise the same bytes) instead of a copy, F.layer_norm and three kernels."""
+
     moe_backend: MoEBackend = "auto"
     """Backend for MoE expert computation kernels. Out-of-tree platforms can
     add names to the in-tree options:
