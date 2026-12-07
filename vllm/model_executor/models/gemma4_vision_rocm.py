@@ -244,11 +244,14 @@ def _vision_norm_forward(original, fused_norm):
             or not weight.is_contiguous()
         ):
             return original(hidden_states)
+        epsilon = getattr(self, "variance_epsilon", getattr(self, "eps", None))
+        if epsilon is None:
+            return original(hidden_states)
         flat = x.view(-1, x.shape[-1])
         output = torch.empty_like(flat)
         # C kernel: float(x) * rsqrt(mean(float(x)^2) + eps) * float(w),
         # followed by one FP16 cast. None skips the scale multiply entirely.
-        fused_norm(output, flat, weight, self.eps)
+        fused_norm(output, flat, weight, epsilon)
         return output.view(x.shape)
 
     return forward

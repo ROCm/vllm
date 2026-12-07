@@ -24,9 +24,10 @@ pytestmark = pytest.mark.skipif(
 @pytest.mark.parametrize("width", [64, 768])
 @pytest.mark.parametrize("with_scale", [False, True])
 @pytest.mark.parametrize("strided", [False, True])
-def test_vision_norm_preserves_hf_scale_and_layout(width, with_scale, strided):
+@pytest.mark.parametrize("epsilon", [1e-6, 1e-2])
+def test_vision_norm_preserves_hf_scale_and_layout(width, with_scale, strided, epsilon):
     torch.manual_seed(31)
-    norm = Gemma4RMSNorm(width, with_scale=with_scale).cuda().half().eval()
+    norm = Gemma4RMSNorm(width, eps=epsilon, with_scale=with_scale).cuda().half().eval()
     if with_scale:
         with torch.no_grad():
             norm.weight.uniform_(-1, 2)
