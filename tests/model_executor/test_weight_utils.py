@@ -6,12 +6,20 @@ from unittest.mock import Mock
 
 import huggingface_hub.constants
 import pytest
+import torch
 from huggingface_hub.utils import LocalEntryNotFoundError
+from safetensors.torch import save_file
 
+from vllm.model_executor.layers.storage_embedding import (
+    PLE_STORAGE_ENV,
+    PLE_WEIGHT_NAME,
+    StorageEmbedding,
+)
 from vllm.model_executor.model_loader.weight_utils import (
     download_weights_from_hf,
     drop_checkpoint_cache,
     maybe_remap_kv_scale_name,
+    safetensors_weights_iterator,
 )
 
 
@@ -309,3 +317,74 @@ def test_drop_checkpoint_cache_releases_local_weight_files(
 
 if __name__ == "__main__":
     test_download_weights_from_hf()
+
+
+@pytest.fixture
+def storage_ple_checkpoint(tmp_path):
+    table = torch.arange(35, dtype=torch.float16).reshape(7, 5) / 7
+    path = tmp_path / "model.safetensors"
+    save_file({PLE_WEIGHT_NAME: table, "other": torch.ones(2)}, str(path))
+    return path, table
+
+
+def _load_storage_ple(path, monkeypatch):
+    monkeypatch.setenv(PLE_STORAGE_ENV, str(path))
+    weights = dict(safetensors_weights_iterator([str(path)], False, "lazy"))
+    layer = StorageEmbedding(str(path), 7, 5).half()
+    layer.weight_loader(layer.weight, weights[PLE_WEIGHT_NAME])
+    return layer, weights
+
+
+def test_storage_ple_rows_preserve_order_duplicates_and_boundaries(
+    storage_ple_checkpoint, monkeypatch
+):
+    path, table = storage_ple_checkpoint
+    layer, weights = _load_storage_ple(path, monkeypatch)
+    assert weights[PLE_WEIGHT_NAME].is_meta
+    assert torch.equal(weights["other"], torch.ones(2))
+    ids = torch.tensor([[6, 0, 3], [3, 1, 6]])
+    assert torch.equal(layer(ids), torch.nn.functional.embedding(ids, table))
+    assert layer.rows_read == 4
+    assert layer.bytes_read == 4 * 5 * 2
+    assert sum(p.numel() for p in layer.parameters()) == 0
+    assert layer(torch.empty(0, dtype=torch.int64)).shape == (0, 5)
+    layer.close()
+
+
+@pytest.mark.parametrize("token_id", [-1, 7])
+def test_storage_ple_invalid_ids_are_rejected(
+    storage_ple_checkpoint, monkeypatch, token_id
+):
+    layer, _ = _load_storage_ple(storage_ple_checkpoint[0], monkeypatch)
+    with pytest.raises(IndexError):
+        layer(torch.tensor([token_id]))
+
+
+def test_storage_ple_wrong_source_and_eager_loading_are_rejected(
+    storage_ple_checkpoint, monkeypatch, tmp_path
+):
+    path, _ = storage_ple_checkpoint
+    other = tmp_path / "different.safetensors"
+    other.write_bytes(path.read_bytes())
+    monkeypatch.setenv(PLE_STORAGE_ENV, str(other))
+    with pytest.raises(ValueError, match="loaded checkpoint"):
+        list(safetensors_weights_iterator([str(path)], False, "lazy"))
+    with pytest.raises(ValueError, match="strategy"):
+        list(safetensors_weights_iterator([str(path)], False, "eager"))
+
+
+def test_storage_ple_disabled_mode_loads_original_weights(
+    storage_ple_checkpoint, monkeypatch
+):
+    path, table = storage_ple_checkpoint
+    monkeypatch.delenv(PLE_STORAGE_ENV, raising=False)
+    weights = dict(safetensors_weights_iterator([str(path)], False, "lazy"))
+    assert torch.equal(weights[PLE_WEIGHT_NAME], table)
+
+
+def test_storage_ple_truncated_table_is_rejected(storage_ple_checkpoint):
+    path, _ = storage_ple_checkpoint
+    with path.open("r+b") as file:
+        file.truncate(path.stat().st_size - 16)
+    with pytest.raises(ValueError, match="Truncated"):
+        StorageEmbedding(str(path), 7, 5)

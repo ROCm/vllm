@@ -14,6 +14,7 @@ weight copy. The triton kernel transposes tiles in-register. An optional
 dense copy is cached when ``rdna_hybrid_w4a16_prefill_dequant`` is enabled.
 """
 
+import os
 from contextlib import AbstractContextManager, nullcontext
 
 import torch
@@ -93,6 +94,17 @@ def _on_gfx115x() -> bool:
     from vllm.platforms.rocm import on_gfx115x
 
     return on_gfx115x()
+
+
+def _on_gfx1153() -> bool:
+    if (
+        os.environ.get("VLLM_GEMMA4_W4A16_TUNING", "1") != "1"
+        or not current_platform.is_rocm()
+    ):
+        return False
+    from vllm.platforms.rocm import _GCN_ARCH
+
+    return _GCN_ARCH.split(":", 1)[0] == "gfx1153"
 
 
 def _fits_in_memory_budget(nbytes: int, device: torch.device) -> bool:
@@ -235,6 +247,7 @@ def _triton_w4a16_skinny_fmt_kernel(
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
     LAYOUT_BARRIER: tl.constexpr,
+    LOOP_UNROLL: tl.constexpr = 1,
 ):
     """Fused W4A16 GEMM reading skinny weights [N, K//8].
 
@@ -274,7 +287,7 @@ def _triton_w4a16_skinny_fmt_kernel(
 
     accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
 
-    for k_start in range(0, tl.cdiv(K, BLOCK_K)):
+    for k_start in tl.range(0, tl.cdiv(K, BLOCK_K), loop_unroll_factor=LOOP_UNROLL):
         offs_k = k_start * BLOCK_K + tl.arange(0, BLOCK_K)
         mask_k = offs_k < K
 
@@ -434,6 +447,27 @@ def _select_skinny_gfx11_config(
 ) -> tuple[int, int, int, int]:
     """Return (BLOCK_M, BLOCK_N, BLOCK_K, num_warps) for the gfx11 skinny GEMM."""
     if dtype == torch.float16:
+        # Group32 Gemma prefill on gfx1153: three 32-row tiles schedule only
+        # 96 rows at M=89/90. HIP-graph sweeps favor this smaller accumulator
+        # over 64x64 / 128x32 tiles and over eight warps. Keep the original
+        # selector for other shapes, group sizes, and architectures.
+        if (
+            M in (89, 90)
+            and group_size == 32
+            and (N, K)
+            in {
+                (20480, 2560),  # gate/up
+                (2560, 10240),  # down
+                (3072, 2560),  # sliding QKV
+                (2560, 2048),  # sliding O
+                (6144, 2560),  # full QKV
+                (2560, 4096),  # full O, including independently padded rows
+                (10752, 2560),  # per-layer model projection
+            }
+            and _on_gfx1153()
+        ):
+            return 32, 64, 32, 4
+
         # Profile-guided default for Qwen3-VL-like multimodal prefill.
         qwen3_prefill_shapes = {
             (19456, 2560),  # gate_up_proj-like
@@ -655,9 +689,48 @@ def triton_w4a16_skinny_fmt_gemm(
             BLOCK_M, BLOCK_N, BLOCK_K = 128, 128, 32
         BLOCK_K = min(BLOCK_K, group_size)
 
+    # One wave per 32x64 tile wins HIP-graph measurements for the selected
+    # QKV/wide projections and the independently padded full-O layout.
+    # Long-K down and contiguous O retain four waves.
+    if (
+        M in (89, 90)
+        and group_size == 32
+        and has_zp
+        and a.dtype == torch.float16
+        and _on_gfx1153()
+    ):
+        contiguous_rows = (
+            stride_bn == K8 and stride_sn == num_groups and stride_pn == num_groups
+        )
+        if (contiguous_rows and K == 2560 and N in (3072, 6144, 10752, 20480)) or (
+            (N, K) == (2560, 4096)
+            and (stride_bn, stride_sn, stride_pn)
+            == (K8 + 64, num_groups + 32, num_groups + 16)
+        ):
+            num_warps = 1
+
     grid = (triton.cdiv(M, BLOCK_M), triton.cdiv(N, BLOCK_N))
 
     extra_kwargs = {} if num_stages is None else {"num_stages": num_stages}
+    # Unroll only measured gfx1153 regimes. Each iteration still decodes one
+    # quantization group and accumulates in the original K order. Independently
+    # padded rows prefer the original loop, so check all three actual strides.
+    loop_unroll = 1
+    if (
+        (
+            (M in (89, 90) and N == 2560 and K in (2048, 4096))
+            or (M == 6 and N == 3072 and K == 2560)
+        )
+        and group_size == 32
+        and has_zp
+        and a.dtype == torch.float16
+        and stride_bn == K8
+        and stride_sn == num_groups
+        and stride_pn == num_groups
+        and _on_gfx1153()
+    ):
+        loop_unroll = 4 if M == 6 else 2
+
     # Triton < 3.9 does not hoist the conversion that the barrier blocks, and
     # with one warp the barrier measured slower on most shapes on gfx1151.
     layout_barrier = (
@@ -685,6 +758,7 @@ def triton_w4a16_skinny_fmt_gemm(
         BLOCK_N=BLOCK_N,
         BLOCK_K=BLOCK_K,
         LAYOUT_BARRIER=layout_barrier,
+        LOOP_UNROLL=loop_unroll,
         num_warps=num_warps,
         **extra_kwargs,
     )

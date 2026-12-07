@@ -131,6 +131,15 @@ class InputProcessor:
                 self.structured_outputs_config,
                 self.tokenizer,
             )
+            if (
+                self.vllm_config.cache_config.kv_sharing_fast_prefill
+                and params.prompt_logprobs is not None
+            ):
+                raise VLLMValidationError(
+                    "prompt_logprobs is incorrect with --kv-sharing-fast-prefill; "
+                    "disable fast prefill for prompt scoring.",
+                    parameter="prompt_logprobs",
+                )
             if params.prompt_logprob_token_ids is not None:
                 if not self.vllm_config.use_v2_model_runner:
                     raise VLLMValidationError(

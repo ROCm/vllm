@@ -32,6 +32,10 @@ if TYPE_CHECKING:
     S3_SECRET_ACCESS_KEY: str | None = None
     S3_ENDPOINT_URL: str | None = None
     VLLM_MODEL_REDIRECT_PATH: str | None = None
+    VLLM_GEMMA4_PLE_STORAGE: str | None = None
+    VLLM_GEMMA4_W4A16_TUNING: bool = True
+    VLLM_GEMMA4_VISION_FUSED_RMSNORM: bool = True
+    VLLM_GEMMA4_VISION_FUSED_ROPE: bool = True
     VLLM_CACHE_ROOT: str = os.path.expanduser("~/.cache/vllm")
     VLLM_CONFIG_ROOT: str = os.path.expanduser("~/.config/vllm")
     VLLM_USAGE_STATS_SERVER: str = "https://stats.vllm.ai"
@@ -1593,6 +1597,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_MODEL_REDIRECT_PATH": lambda: os.environ.get(
         "VLLM_MODEL_REDIRECT_PATH", None
     ),
+    # Local checkpoint containing Gemma4's disk-backed FP16 PLE table.
+    "VLLM_GEMMA4_PLE_STORAGE": lambda: os.environ.get("VLLM_GEMMA4_PLE_STORAGE"),
+    # Eager FP16 Gemma4 vision and group32 W4A16 tuning on gfx1153.
+    "VLLM_GEMMA4_W4A16_TUNING": lambda: os.environ.get("VLLM_GEMMA4_W4A16_TUNING", "1")
+    == "1",
+    "VLLM_GEMMA4_VISION_FUSED_RMSNORM": lambda: os.environ.get(
+        "VLLM_GEMMA4_VISION_FUSED_RMSNORM", "1"
+    )
+    == "1",
+    "VLLM_GEMMA4_VISION_FUSED_ROPE": lambda: os.environ.get(
+        "VLLM_GEMMA4_VISION_FUSED_ROPE", "1"
+    )
+    == "1",
     # Whether to use atomicAdd reduce in gptq/awq marlin kernel.
     "VLLM_MARLIN_USE_ATOMIC_ADD": lambda: (
         os.environ.get("VLLM_MARLIN_USE_ATOMIC_ADD", "0") == "1"
