@@ -84,16 +84,13 @@ class RDNAHybridW4A16Experts(mk.FusedMoEExpertsModular):
     TRITON_WIDE_TILE_MIN_ROWS = 192
 
     # Group sizes up to this take the small-group prefill alignments and
-    # tiles: BLOCK_SIZE_K is capped at the group size, which starves the
-    # narrow tiles tuned for group size 128.
+    # tiles, whose K tile spans several quantization groups.
     SMALL_GROUP_SIZE_MAX = 64
     # Padding blocks still run the whole K loop, and a short prefill on a
-    # large-E model touches most experts with a few rows each, so align to 64
-    # until experts average a full 128-row block. Below 64 the M tile cannot
-    # amortize the int4 dequant. On gfx1151 (Qwen3-30B-A3B, group size 32)
-    # 64 was 1.10-1.58x faster than 128 from 6 to 1024 tokens.
-    TRITON_SMALL_GROUP_BLOCK_SIZE_M = 64
-    TRITON_SMALL_GROUP_BLOCK_SIZE_M_LARGE = 128
+    # large-E model touches most experts with a few rows each, so align to 32
+    # until experts average a full 64-row block.
+    TRITON_SMALL_GROUP_BLOCK_SIZE_M = 32
+    TRITON_SMALL_GROUP_BLOCK_SIZE_M_LARGE = 64
 
     def __init__(
         self,
@@ -239,21 +236,20 @@ class RDNAHybridW4A16Experts(mk.FusedMoEExpertsModular):
 
     def _small_group_triton_config(self, K: int, block_size_m: int) -> dict:
         """Tiles for group sizes up to SMALL_GROUP_SIZE_MAX, tuned on gfx1151
-        for Qwen3-30B-A3B (group size 32, E=128, gemm1 K=2048, gemm2 K=768).
-        Unlike the group size 128 tiles, these gain from num_stages > 1."""
-        if K < 1024:
-            # Narrower than the 128 alignment: apply() repeats expert_ids.
-            block_m, block_n, num_warps, num_stages = 64, 128, 8, 4
-        elif block_size_m == self.TRITON_SMALL_GROUP_BLOCK_SIZE_M:
-            # With little padding, gemm1 is bound by the int4 load + dequant.
-            block_m, block_n, num_warps, num_stages = 64, 32, 2, 4
+        for Qwen3-30B-A3B (group size 32, E=128, gemm1 K=2048, gemm2 K=768),
+        one per (GEMM, alignment). Unlike the group size 128 tiles, these gain
+        from num_stages > 1, and BLOCK_SIZE_K spans several groups."""
+        gemm2 = K < 1024
+        if block_size_m == self.TRITON_SMALL_GROUP_BLOCK_SIZE_M:
+            tile = (32, 64, 64, 4, 2, 3) if gemm2 else (32, 32, 128, 4, 4, 3)
         else:
-            block_m, block_n, num_warps, num_stages = 128, 64, 8, 2
+            tile = (64, 64, 64, 1, 2, 1) if gemm2 else (64, 64, 64, 4, 2, 1)
+        block_m, block_n, block_k, group_m, num_warps, num_stages = tile
         return {
             "BLOCK_SIZE_M": block_m,
             "BLOCK_SIZE_N": block_n,
-            "BLOCK_SIZE_K": self._group_size,
-            "GROUP_SIZE_M": 1,
+            "BLOCK_SIZE_K": block_k,
+            "GROUP_SIZE_M": group_m,
             "num_warps": num_warps,
             "num_stages": num_stages,
         }
