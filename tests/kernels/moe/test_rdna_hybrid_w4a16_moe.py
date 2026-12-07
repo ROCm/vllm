@@ -211,11 +211,21 @@ def test_rdna_hybrid_w4a16_moe(m, n, k, e, topk, dtype, group_size, workspace_in
 )
 @pytest.mark.parametrize("group_size", [32, 64])
 def test_rdna_hybrid_w4a16_moe_small_group_large_alignment(group_size, workspace_init):
-    """Experts average a full large block: the 128-row small-group alignment,
-    with gemm2's 64-row tile below it."""
+    """Experts average a full large block: the large small-group alignment."""
     m, n, k, e, topk = 512, 768, 2048, 8, 2
     assert m * topk / e >= RDNAHybridW4A16Experts.TRITON_SMALL_GROUP_BLOCK_SIZE_M_LARGE
     _run(m, n, k, e, topk, group_size)
+
+
+@pytest.mark.skipif(
+    not rdna_hybrid_w4a16_moe_kernel_available(),
+    reason="RDNA hybrid W4A16 MoE kernel is not available",
+)
+@pytest.mark.parametrize("asym", [False, True])
+def test_rdna_hybrid_w4a16_moe_k_tile_does_not_divide_k(asym, workspace_init):
+    """K = 96 is three groups of 32, so the multi-group K tiles of both GEMMs
+    do not divide it and the launch falls back to one group per tile."""
+    _run(64, 96, 96, 8, 2, 32, asym=asym)
 
 
 @pytest.mark.skipif(
@@ -252,7 +262,7 @@ def test_rdna_hybrid_w4a16_moe_moe_wna16_layout(
 # m=64 and m=512 reach both small-group prefill alignments.
 @pytest.mark.parametrize("m", [1, 4, 64, 512])
 @pytest.mark.parametrize("n,k", [(256, 256), (1024, 2048), (2048, 512)])
-@pytest.mark.parametrize("group_size", [32, 128])
+@pytest.mark.parametrize("group_size", [32, 64, 128])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_rdna_hybrid_w4a16_moe_asym(m, n, k, group_size, dtype, workspace_init):
     """Per-group zero points on both the HIP decode and Triton paths."""
