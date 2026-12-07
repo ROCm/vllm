@@ -83,7 +83,8 @@ def dsa_indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
         # kernel accepts physical page strides.
         model_config = vllm_config.model_config
         model_type = None if model_config is None else model_config.hf_config.model_type
-        if model_type == "kimi_k31":
+        # The K3.1 wrapper builds its language model from text_config ("kimi_linear").
+        if model_type in ("kimi_k31", "kimi_linear"):
             if not on_gfx1250():
                 raise ValueError(
                     "indexer_kv_dtype='mxfp4' for Kimi-K3.1 on ROCm requires gfx1250."
