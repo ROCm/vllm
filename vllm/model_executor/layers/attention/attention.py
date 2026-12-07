@@ -730,6 +730,7 @@ class Attention(nn.Module, AttentionLayerBase):
                 ),
             )
             spec_config = vllm_config.speculative_config
+            cache_config = vllm_config.cache_config
             if (
                 self.is_draft_layer
                 and spec_config is not None
@@ -742,6 +743,7 @@ class Attention(nn.Module, AttentionLayerBase):
                     num_speculative_tokens=vllm_config.num_speculative_tokens,
                     max_in_flight_steps=vllm_config.max_concurrent_batches,
                     num_lookahead_tokens=vllm_config.num_lookahead_tokens,
+                    fine_grained_prefix_hits=(cache_config.draft_fine_prefix_hits),
                 )
             return SlidingWindowManager.layer_config(
                 spec, sliding_window=self.sliding_window

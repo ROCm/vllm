@@ -815,7 +815,7 @@ def _unsupported_fine_grained_managers(
             manager_cls.__name__
             for group, manager_cls in zip(kv_cache_groups, classes)
             if group.prefix_cacheable
-            and not manager_cls.supports_fine_grained_hash_lookup
+            and not manager_cls.fine_grained_hash_lookup(group.manager_config)
             and resolve_dcp_kv_block_size(group, dcp_world_size) != hash_block_size
         }
     )

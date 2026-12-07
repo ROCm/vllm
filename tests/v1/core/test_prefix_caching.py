@@ -5018,13 +5018,13 @@ def test_dflash_hybrid_mamba_next_turn_hits_partial_prompt_boundary(num_new_toke
     config.kv_cache_groups.append(
         new_kv_cache_group(
             ["draft"],
-            _dflash_layer(
+            DFlashSlidingWindowManager.layer_config(
+                AttentionSpec(
+                    block_size=64, num_kv_heads=1, head_size=1, dtype=torch.float32
+                ),
                 sliding_window=64,
                 num_speculative_tokens=2,
-                block_size=64,
-                num_kv_heads=1,
-                head_size=1,
-                dtype=torch.float32,
+                fine_grained_prefix_hits=True,
             ),
         )
     )
@@ -5072,6 +5072,57 @@ def test_dflash_hybrid_mamba_next_turn_hits_partial_prompt_boundary(num_new_toke
         )
         is not None
     )
+
+
+def test_dflash_hybrid_mamba_hits_stay_block_aligned_by_default():
+    """Without fine-grained drafter hits, the next turn falls back to
+    scheduler-block hits."""
+    hash_block_size = 16
+    token_ids = list(range(1249))
+    config = _make_hybrid_kv_cache_config(hash_block_size, 200, ["full", "mamba"])
+    _replace_group(config, 1, block_size=544)
+    config.kv_cache_groups.append(
+        new_kv_cache_group(
+            ["draft"],
+            _dflash_layer(
+                sliding_window=64,
+                num_speculative_tokens=2,
+                block_size=64,
+                num_kv_heads=1,
+                head_size=1,
+                dtype=torch.float32,
+            ),
+        )
+    )
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=8192,
+        enable_caching=True,
+        num_hash_lookahead_tokens=1,
+        hash_block_size=hash_block_size,
+    )
+    first = make_request(
+        "first", token_ids, hash_block_size, sha256, num_hash_lookahead_tokens=1
+    )
+    for num_computed in (1088, 1249):
+        assert (
+            manager.allocate_slots(first, num_computed - first.num_computed_tokens)
+            is not None
+        )
+        first.num_computed_tokens = num_computed
+        manager.new_step_starts()
+    manager.free(first)
+
+    second = make_request(
+        "second",
+        token_ids + [10_000 + i for i in range(20)],
+        hash_block_size,
+        sha256,
+        num_hash_lookahead_tokens=1,
+    )
+    _, num_computed, _ = manager.get_computed_blocks(second)
+    assert not manager.coordinator.enable_partial_hash_hits
+    assert num_computed == manager.coordinator.scheduler_block_size == 1088
 
 
 @pytest.mark.parametrize("lookahead", [0, 1, 2])

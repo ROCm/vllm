@@ -548,7 +548,9 @@ def test_dflash_window_fine_grained_hit(
         kv_cache_group_ids=[0],
         block_pool=block_pool,
         block_size=4,
-        manager_config=new_dflash_window_layer().manager_config,
+        manager_config=new_dflash_window_layer(
+            fine_grained_prefix_hits=True
+        ).manager_config,
         alignment_tokens=2,
         num_request_tokens=num_request_tokens,
     )
@@ -563,7 +565,9 @@ def test_dflash_window_prompt_tail_hit_copies_on_write():
     """A prompt ending inside a block keys its tail there; a longer request
     hits it and writes past it in a private copy."""
     block_pool = BlockPool(num_gpu_blocks=32, enable_caching=True, hash_block_size=2)
-    manager = get_sliding_window_manager(new_dflash_window_layer(), block_pool)
+    manager = get_sliding_window_manager(
+        new_dflash_window_layer(fine_grained_prefix_hits=True), block_pool
+    )
     manager.cache_hit_alignment_tokens = 2
     init_none_hash(sha256)
     requests = [
