@@ -5,7 +5,7 @@ import importlib.util
 import math
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 
 import pytest
 import torch
@@ -507,7 +507,7 @@ def test_dflare_v2_speculator_dispatch(monkeypatch):
         ),
     )
 
-    assert init_speculator(config, torch.device("cpu")) is sentinel
+    assert init_speculator(config, torch.device("cpu"), cast(Any, None)) is sentinel
 
 
 def test_context_cache_path_is_owned_by_gemma_dflare():

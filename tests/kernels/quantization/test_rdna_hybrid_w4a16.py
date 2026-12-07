@@ -1179,3 +1179,40 @@ def test_process_weights_pads_cliff_rows(K, expected_weight_stride, dist_init):
     assert tuple(layer.weight_packed.view(torch.int32).shape) == (N, K // 8)
     # Metadata is untouched by this change.
     assert layer.weight_scale.is_contiguous()
+
+
+@pytest.mark.skipif(not on_gfx1x(), reason="Hybrid path is gfx11/gfx12 only")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("has_zp", [False, True])
+@pytest.mark.parametrize("K", [9728, 16384])
+def test_rdna_hybrid_w4a16_medium_skinny_matches_reference(dtype, has_zp, K):
+    """HIP skinny with an activation larger than LDS matches FP32 dequant."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA/HIP device not available")
+
+    from vllm.utils.platform_utils import num_compute_units
+
+    set_random_seed(0)
+    M, N, G = 4, 256, 128
+    lds_capacity_elements = 64 * 1024 // 2  # per-workgroup LDS, fp16 elements
+    assert M <= MAX_SKINNY_BATCH_SIZE and lds_capacity_elements < K * M
+
+    x_mk = (0.25 * torch.randn((M, K), device=device, dtype=torch.float32)).to(dtype)
+    w_int4_nk = torch.randint(0, 16, (N, K), device=device, dtype=torch.int32)
+    w_q = pack_int4_exllama_shuffle(w_int4_nk).contiguous().view(torch.int8)
+    scales = (0.05 * torch.rand((N, K // G), device=device, dtype=torch.float32)).to(
+        dtype
+    )
+    zp = (
+        torch.randint(0, 16, (N, K // G), device=device, dtype=torch.int32)
+        if has_zp
+        else None
+    )
+    w_zp = _pack_zp_rows_for_kernel(zp) if zp is not None else None
+
+    output = torch.ops.vllm.rdna_hybrid_w4a16_apply(
+        x_mk, w_q, scales, w_zp, None, num_compute_units(), G
+    )
+    reference = _rdna_hybrid_w4a16_reference(x_mk, w_int4_nk, scales, zp, G, bias=None)
+
+    torch.testing.assert_close(output, reference, rtol=2e-2, atol=2e-2)
