@@ -503,8 +503,9 @@ class KimiMoE(nn.Module):
             return
         assert self.routed_expert_down_proj is not None
         layers = (shared.gate_up_proj, self.gate, self.routed_expert_down_proj)
+        # shared gate_up shard: 1536 rows at TP8 (gfx950), 3072 at TP4 (gfx1250)
         if [tuple(layer.weight.shape) for layer in layers] != [
-            (1536, 7168),
+            (3072 if gluon else 1536, 7168),
             (896, 7168),
             (3584, 7168),
         ] or not all(
