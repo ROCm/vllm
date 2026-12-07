@@ -1108,6 +1108,12 @@ class Gemma4ForConditionalGeneration(
                 prefix=maybe_prefix(prefix, "vision_tower"),
             )
 
+        from vllm.model_executor.models.gemma4_vision_rocm import (
+            configure_gemma4_vision,
+        )
+
+        configure_gemma4_vision(self.vision_tower, vllm_config)
+
         # ---- Audio tower (variants with audio_config) ----
         self.embed_audio: Gemma4MultimodalEmbedder | None
         if config.audio_config is not None:
