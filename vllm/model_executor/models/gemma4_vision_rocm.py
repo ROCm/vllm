@@ -24,8 +24,157 @@ def configure_gemma4_vision(tower, vllm_config):
 
     if _GCN_ARCH.split(":", 1)[0] != "gfx1153":
         return
+    if os.environ.get("VLLM_GEMMA4_VISION_FUSED_ROPE", "1") == "1":
+        _install_vision_rope(tower)
     if os.environ.get("VLLM_GEMMA4_VISION_FUSED_RMSNORM", "1") == "1":
         _install_vision_rmsnorm(tower)
+
+
+def _make_vision_rope_kernel():
+    """Axial FP16 rotation; no kernel imports on the disabled path.
+
+    Rounding follows HF and the axial fusion in vLLM PR #60478. Unlike that
+    general strided kernel, this uses contiguous flat tiles and parallelizes
+    across heads for the measured [1, 630, 12, 64] inputs on gfx1153.
+    """
+    from vllm.triton_utils import tl, triton
+
+    @triton.jit
+    def kernel(
+        X, C, S, Y, SIZE: tl.constexpr, HEADS: tl.constexpr, BLOCK: tl.constexpr
+    ):
+        i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        valid = i < SIZE
+        # Two separate 32-channel axes, each rotating its two 16-channel
+        # quarters. A full-head rotate_half would incorrectly mix H and W.
+        d = i % 64
+        partner = i ^ 16
+        table = (i // (HEADS * 64)) * 64 + d
+        x = tl.load(X + i, valid, other=0).to(tl.float32)
+        r = tl.load(X + partner, valid, other=0).to(tl.float32)
+        c = tl.load(C + table, valid, other=0).to(tl.float32)
+        s = tl.load(S + table, valid, other=0).to(tl.float32)
+        r = tl.where((d % 32) < 16, -r, r)
+        # Eager HF materializes BOTH products in FP16 before adding. Keep
+        # these casts and disable product/add contraction with enable_fp_fusion=False.
+        a = (x * c).to(tl.float16).to(tl.float32)
+        b = (r * s).to(tl.float16).to(tl.float32)
+        y = (a + b).to(tl.float16)
+        tl.store(Y + i, y, valid)
+
+    return kernel
+
+
+def _vision_rope_dispatch(original, kernel):
+    import torch
+
+    def apply(x, cos, sin, position_ids, unsqueeze_dim=2):
+        # Unsupported layouts use HF without copies or changed broadcasting.
+        # There is no cross-call tensor cache, shape agreement or host readback.
+        if (
+            torch.is_grad_enabled()
+            or not x.is_cuda
+            or x.dtype != torch.float16
+            or x.ndim != 4
+            or x.shape[-1] != 64
+            or x.numel() == 0
+            or not x.is_contiguous()
+            or unsqueeze_dim != 2
+            or position_ids is None
+            or position_ids.ndim != 3
+            or position_ids.shape != (*x.shape[:2], 2)
+            or cos.shape != (*x.shape[:2], 64)
+            or sin.shape != cos.shape
+            or cos.dtype != x.dtype
+            or sin.dtype != x.dtype
+            or cos.device != x.device
+            or sin.device != x.device
+            or not cos.is_contiguous()
+            or not sin.is_contiguous()
+        ):
+            return original(x, cos, sin, position_ids, unsqueeze_dim=unsqueeze_dim)
+        output = torch.empty_like(x)
+        size = x.numel()
+        kernel[((size + 255) // 256,)](
+            x,
+            cos,
+            sin,
+            output,
+            SIZE=size,
+            HEADS=x.shape[2],
+            BLOCK=256,
+            num_warps=4,
+            enable_fp_fusion=False,
+        )
+        return output
+
+    return apply
+
+
+def _install_vision_rope(model):
+    """Replace only the RoPE callee in instance-local HF vision forwards.
+
+    A private function globals dictionary retains the installed HF forward's
+    projections, clipping, norm overrides, backend dispatch, kwargs and hooks.
+    The shared Transformers module/class and decoder RoPE are never modified.
+    """
+    import logging
+    from types import FunctionType, MethodType
+
+    import torch
+    from transformers.models.gemma4.modeling_gemma4 import (
+        Gemma4VisionAttention,
+        Gemma4VisionModel,
+        apply_multidimensional_rope,
+    )
+
+    if torch.version.hip is None:
+        return
+    hf_forward = Gemma4VisionAttention.forward
+    # Skip upstream wrappers/implementations that no longer use this callee.
+    if (
+        not isinstance(hf_forward, FunctionType)
+        or hf_forward.__globals__.get("apply_multidimensional_rope")
+        is not apply_multidimensional_rope
+        or "apply_multidimensional_rope" not in hf_forward.__code__.co_names
+    ):
+        return
+    candidates: list[Gemma4VisionAttention] = []
+    for tower in model.modules():
+        if type(tower) is Gemma4VisionModel:
+            candidates.extend(
+                m
+                for m in tower.modules()
+                if type(m) is Gemma4VisionAttention
+                and m.head_dim == 64
+                and "forward" not in m.__dict__
+            )
+    if not candidates:
+        return
+    kernel = _make_vision_rope_kernel()
+    namespace = dict(hf_forward.__globals__)
+    namespace["apply_multidimensional_rope"] = _vision_rope_dispatch(
+        apply_multidimensional_rope, kernel
+    )
+    fused_forward = FunctionType(
+        hf_forward.__code__,
+        namespace,
+        hf_forward.__name__,
+        hf_forward.__defaults__,
+        hf_forward.__closure__,
+    )
+    fused_forward.__kwdefaults__ = hf_forward.__kwdefaults__
+
+    def forward(self, *args, **kwargs):
+        if self.training or torch.is_grad_enabled():
+            return hf_forward(self, *args, **kwargs)
+        return fused_forward(self, *args, **kwargs)
+
+    for attention in candidates:
+        attention.forward = MethodType(forward, attention)
+    logging.getLogger(__name__).info(
+        "Gemma4 vision fused axial RoPE: %d forwards", len(candidates)
+    )
 
 
 def _install_vision_rmsnorm(model):
