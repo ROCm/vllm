@@ -1432,6 +1432,8 @@ class SparseAttnIndexer(CustomOp):
         vllm_config = get_current_vllm_config()
         parallel_config = vllm_config.parallel_config
         self.topk_backend = vllm_config.kernel_config.sparse_indexer_topk_backend
+        # gfx1250 Kimi-K3.1 decode top-k on aiter's Gluon kernel (the op gates it)
+        self.gluon_decode_topk = vllm_config.kernel_config.rocm_gluon_decode_topk
         get_indexer_topk(self.topk_backend)
         self.logits_dtype = STR_DTYPE_TO_TORCH_DTYPE[
             vllm_config.attention_config.resolve_indexer_logits_dtype("float32")
@@ -1614,6 +1616,7 @@ class SparseAttnIndexer(CustomOp):
                 dcp_world_size=self.dcp_world_size,
                 cp_interleave=self._parallel_config.cp_kv_cache_interleave_size,
                 q_scale=q_scale,
+                gluon_decode_topk=self.gluon_decode_topk,
             )
         raise RuntimeError(
             "Sparse attention indexer ROCm path requires AITER or a supported "

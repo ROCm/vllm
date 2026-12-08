@@ -1563,6 +1563,7 @@ def rocm_aiter_sparse_attn_indexer_fake(
     dcp_world_size: int = 1,
     cp_interleave: int = 1,
     q_scale: torch.Tensor | None = None,
+    gluon_decode_topk: bool = False,
 ) -> torch.Tensor:
     return topk_indices_buffer
 
@@ -1594,6 +1595,7 @@ def rocm_aiter_sparse_attn_indexer(
     dcp_world_size: int = 1,
     cp_interleave: int = 1,
     q_scale: torch.Tensor | None = None,
+    gluon_decode_topk: bool = False,
 ) -> torch.Tensor:
     """q_scale (Kimi-K3.1, gfx1250): q_fp8 is MXFP4 [T, H, 64] uint8 with e8m0
     q_scale [T, H, 4], kv_cache the natural MXFP4 cache (inserted by the caller)
@@ -1998,6 +2000,28 @@ def rocm_aiter_sparse_attn_indexer(
         else:
             max_compressed_seq_len = layer_attn_metadata.max_seq_len // compress_ratio
         if (
+            gluon_decode_topk
+            and k31
+            and num_rows <= 64
+            and decode_metadata.seq_lens.numel() == num_rows
+            and logits.dtype == torch.float32
+            and logits.shape[1] >= topk_tokens
+            and topk_tokens in (512, 1024, 2048, 4096, 8192)
+        ):
+            # aiter's Gluon row-split kernel (opt-in): the same k entries a row
+            # with smallest-index ties, in ascending index order. Measured
+            # faster than the radix kernel up to 64 rows at every context
+            # length and slower beyond, so larger steps keep the radix kernel.
+            from aiter.ops.triton.topk_decode import top_k_per_row_decode_gluon
+
+            top_k_per_row_decode_gluon(
+                logits,
+                1,
+                decode_metadata.seq_lens.reshape(-1),
+                topk_indices,
+                topk_tokens,
+            )
+        elif (
             (
                 k31
                 and rocm_aiter_ops.is_enabled()
