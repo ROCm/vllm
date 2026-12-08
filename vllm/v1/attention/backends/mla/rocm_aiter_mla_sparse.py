@@ -1250,6 +1250,11 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
             and self.dcp_world_size == 1
             and rocm_aiter_ops.sparse_mla_takes_req_topk()
         )
+        # fp8_k3_mla_640: bf16 (q_nope, q_pe) quantized inside the attention kernel
+        self.k3_fused_q = (
+            self.kv_cache_dtype == "fp8_k3_mla_640"
+            and get_current_vllm_config().kernel_config.rocm_sparse_mla_fused_q
+        )
         # Dense-MHA prefill gathers cache rows into a bf16 workspace and would
         # misread packed mxfp4_mla rows.
         self.supports_dense_mha_prefill = (  # type: ignore[misc]
@@ -1690,9 +1695,13 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         # fp32 scales + bf16 rope); only the Triton sparse MLA kernel reads it,
         # and it wants a bf16 query.
         fp8_ds_mla_cache = self.kv_cache_dtype in _PACKED_RECORD_DTYPES
+        # the bf16 (q_nope, q_pe) pair the k3_640 kernel quantizes, else None
+        q_pair = None
         if isinstance(q, tuple):
             ql_nope, q_pe = q
-            if self.kv_cache_dtype == "fp8_k3_mla_640":
+            if self.k3_fused_q:
+                q_pair, q = q, ql_nope
+            elif self.kv_cache_dtype == "fp8_k3_mla_640":
                 q = rocm_aiter_ops.k3_mla_640().k3_mla_640_q_pack(ql_nope, q_pe)
             elif fp8_attention and not fp8_ds_mla_cache:
                 q = layer._decode_concat_quant_fp8_op(  # type: ignore[attr-defined]
@@ -1723,7 +1732,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                 self.topk_indices_buffer[:num_actual_toks], attn_metadata.topk_tokens
             )
             rocm_aiter_ops.triton_sparse_mla_fwd(
-                q,
+                q if q_pair is None else q_pair,
                 kv_c_and_k_pe_cache.view(torch.uint8),
                 output,
                 self.scale,
@@ -1798,10 +1807,10 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                 device=q.device,
             )
             k3_640 = self.kv_cache_dtype == "fp8_k3_mla_640"
-            if k3_640 and not q.is_contiguous():
+            if k3_640 and q_pair is None and not q.is_contiguous():
                 q = q.contiguous()
             lse = rocm_aiter_ops.triton_sparse_mla_fwd(
-                q,
+                q if q_pair is None else q_pair,
                 kv_c_and_k_pe_cache.view(torch.uint8).unsqueeze(1),
                 output,
                 self.scale,
@@ -1862,7 +1871,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                 device=q.device,
             )
             rocm_aiter_ops.triton_sparse_mla_fwd(
-                q,
+                q if q_pair is None else q_pair,
                 # The packed DSA record is 656 bytes wide, not the 576 of a
                 # plain QK row, so aiter only recognises it as a 3-D block
                 # cache. One record per block keeps the slot numbering the

@@ -4612,7 +4612,7 @@ class rocm_aiter_ops:
 
     @staticmethod
     def triton_sparse_mla_fwd(
-        q: torch.Tensor,
+        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         kv_buffer: torch.Tensor,
         o: torch.Tensor | None,
         sm_scale: float,
@@ -4661,7 +4661,8 @@ class rocm_aiter_ops:
         kernel supports (bf16 q, fp8_ds_mla, no scales/sink/extra) run there.
         """
         assert (o is None) != (out_mxfp8 is None)
-        fp8_q = q.dtype == FP8_DTYPE
+        # q may be fp8_k3_mla_640's bf16 (q_nope, q_pe) pair
+        fp8_q = not isinstance(q, tuple) and q.dtype == FP8_DTYPE
         if dot_precision is None:
             dot_precision = "fp8" if fp8_q else "bf16"
         # The FlyDSL supports() check knows nothing of the inverse-RoPE

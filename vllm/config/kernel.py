@@ -379,6 +379,12 @@ class KernelConfig:
     under VLLM_BATCH_INVARIANT or when the query heads are not a multiple of
     the KV heads."""
 
+    rocm_sparse_mla_fused_q: bool = False
+    """If True, on gfx1250 the Kimi-K3 sparse MLA (fp8_k3_mla_640 cache) passes
+    the bf16 (q_nope, q_pe) pair to aiter's sparse_mla_fwd, which quantizes q
+    inside the attention kernel (the same bits), instead of packing it first
+    with k3_mla_640_q_pack."""
+
     moe_backend: MoEBackend = "auto"
     """Backend for MoE expert computation kernels. Out-of-tree platforms can
     add names to the in-tree options:
