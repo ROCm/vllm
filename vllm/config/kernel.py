@@ -372,6 +372,13 @@ class KernelConfig:
     at DCP1, and on the paged MXFP4 indexer's dense decode, the indices come
     back in ascending order with smallest-index ties."""
 
+    rocm_fused_ar_attn_res: bool = False
+    """If True, on gfx1250 the Kimi-K3 attention o_proj and routed-MoE TP
+    all-reduces run fused with the AttnRes that consumes them (aiter's Lamport
+    one-shot all-reduce + AttnRes kernel) for steps of up to 128 rows; larger
+    steps keep the all-reduce followed by AttnRes. The all-reduce is bit-exact;
+    the AttnRes output may differ in the last bit (another fp32 sum order)."""
+
     rocm_swa_split_draft_attn: bool = False
     """If True, on gfx1250 the Triton attention backend sends short multi-token
     queries over a causal sliding window (the DSpark drafter) to aiter's

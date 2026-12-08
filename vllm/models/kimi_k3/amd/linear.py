@@ -16,6 +16,7 @@ from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_world_size,
     get_tp_group,
+    tensor_model_parallel_all_reduce,
 )
 from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import SiluAndMul, SituAndMul
@@ -289,6 +290,69 @@ def _apply_attn_res(
         )
     assert isinstance(result, torch.Tensor)
     return result
+
+
+def _all_reduce_attn_res(
+    partial: torch.Tensor,
+    prefix_sum: torch.Tensor | None,
+    block_residual: torch.Tensor,
+    proj: ReplicatedLinear,
+    norm: RMSNorm,
+    num_valid_blocks: int,
+    *,
+    output_norm: RMSNorm | None = None,
+    block_write_idx: int = -1,
+    quant_key: QuantKey | None = None,
+) -> tuple[torch.Tensor | QuantizedActivation, torch.Tensor]:
+    """AttnRes whose delta (or, without prefix_sum, prefix) is the TP all-reduce
+    of this rank's partial: aiter's fused Lamport all-reduce + AttnRes where it
+    takes the shape (up to 128 rows), else all-reduce, then _apply_attn_res.
+    Returns (output, prefix_sum after the update)."""
+    comm = get_tp_group().device_communicator
+    aiter_ar = getattr(comm, "aiter_ar_comm", None)
+    if (
+        aiter_ar is not None
+        and getattr(comm, "use_aiter_allreduce", False)
+        and not aiter_ar.disabled
+        and (prefix_sum is None or prefix_sum.is_contiguous())
+        and aiter_ar.aiter_ca.should_lamport_ar_attn_res(partial, num_valid_blocks)
+    ):
+        fuse_quant = quant_key == kFp8DynamicTokenSym
+        result, ar_out = aiter_ar.aiter_ca.lamport_fused_ar_attn_res(
+            partial,
+            prefix_sum,
+            block_residual,
+            norm.weight,
+            proj.weight.squeeze(0),
+            None if output_norm is None else output_norm.weight,
+            num_valid_blocks,
+            block_write_idx,
+            norm.variance_epsilon,
+            0.0 if output_norm is None else output_norm.variance_epsilon,
+            quant_dtype=cast(torch.dtype, kFp8DynamicTokenSym.dtype)
+            if fuse_quant
+            else None,
+        )
+        new_prefix = ar_out if prefix_sum is None else prefix_sum
+        if fuse_quant:
+            data, scale = result
+            result = QuantizedActivation(
+                data, scale, new_prefix.dtype, new_prefix.shape, kFp8DynamicTokenSym
+            )
+        return result, new_prefix
+    reduced = tensor_model_parallel_all_reduce(partial)
+    new_prefix = reduced if prefix_sum is None else prefix_sum
+    return _apply_attn_res(
+        new_prefix,
+        block_residual,
+        proj,
+        norm,
+        num_valid_blocks,
+        delta=None if prefix_sum is None else reduced,
+        output_norm=output_norm,
+        block_write_idx=block_write_idx,
+        quant_key=quant_key,
+    ), new_prefix
 
 
 class KimiMoE(nn.Module):
@@ -888,6 +952,36 @@ class KimiDecoderLayer(nn.Module):
                 prefix=f"{prefix}.mlp_res_proj",
             )
 
+        from vllm.platforms.rocm import on_gfx1250
+
+        # gfx1250: o_proj and routed-MoE all-reduces fused into the next AttnRes
+        self.fused_ar_attn_res = (
+            self.use_attn_residuals
+            and vllm_config.kernel_config.rocm_fused_ar_attn_res
+            and on_gfx1250()
+            and get_tensor_model_parallel_world_size() > 1
+            and not envs.VLLM_BATCH_INVARIANT
+            and isinstance(
+                self.self_attn,
+                (KimiK3DeltaAttention, KimiK3DSAAttention, KimiMLAAttention),
+            )
+        )
+        if self.fused_ar_attn_res:
+            self.self_attn.o_proj.reduce_results = False
+        moe_config = (
+            self.mlp.experts.moe_config if isinstance(self.mlp, KimiMoE) else None
+        )
+        # True when mlp returns this rank's partial sum (the next AttnRes reduces)
+        self.mlp_output_is_partial = (
+            self.fused_ar_attn_res
+            and moe_config is not None
+            and moe_config.dp_size == moe_config.ep_size == moe_config.pcp_size == 1
+            and not moe_config.is_sequence_parallel
+        )
+        if self.mlp_output_is_partial:
+            assert moe_config is not None
+            moe_config.skip_final_all_reduce = True
+
     def _run_self_attn(
         self,
         positions: torch.Tensor,
@@ -904,6 +998,7 @@ class KimiDecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
         prefix_delta: torch.Tensor | None = None,
+        delta_is_partial: bool = False,
         **kwargs,
     ) -> (
         tuple[torch.Tensor, torch.Tensor]
@@ -912,7 +1007,7 @@ class KimiDecoderLayer(nn.Module):
         if self.use_attn_residuals:
             assert residual is not None
             return self.forward_attn_residual(
-                positions, hidden_states, residual, prefix_delta
+                positions, hidden_states, residual, prefix_delta, delta_is_partial
             )
 
         assert prefix_delta is None
@@ -936,6 +1031,7 @@ class KimiDecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         block_residual: torch.Tensor,
         prefix_delta: torch.Tensor | None,
+        delta_is_partial: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         prefix_sum = hidden_states
         attention_quant_key = (
@@ -943,22 +1039,59 @@ class KimiDecoderLayer(nn.Module):
             if isinstance(self.self_attn, (KimiK3DeltaAttention, KimiMLAAttention))
             else None
         )
-        hidden_states = _apply_attn_res(
-            prefix_sum,
-            block_residual,
-            self.self_attention_res_proj,
-            self.self_attention_res_norm,
-            self.prev_valid_blocks,
-            delta=prefix_delta,
-            output_norm=self.input_layernorm,
-            block_write_idx=(self.block_write_idx if self.is_block_write_layer else -1),
-            quant_key=attention_quant_key,
-        )
+        block_write_idx = self.block_write_idx if self.is_block_write_layer else -1
+        if delta_is_partial:
+            # the previous layer's MoE output: its TP all-reduce fused in here
+            assert prefix_delta is not None
+            hidden_states, _ = _all_reduce_attn_res(
+                prefix_delta,
+                prefix_sum,
+                block_residual,
+                self.self_attention_res_proj,
+                self.self_attention_res_norm,
+                self.prev_valid_blocks,
+                output_norm=self.input_layernorm,
+                block_write_idx=block_write_idx,
+                quant_key=attention_quant_key,
+            )
+        else:
+            hidden_states = _apply_attn_res(
+                prefix_sum,
+                block_residual,
+                self.self_attention_res_proj,
+                self.self_attention_res_norm,
+                self.prev_valid_blocks,
+                delta=prefix_delta,
+                output_norm=self.input_layernorm,
+                block_write_idx=block_write_idx,
+                quant_key=attention_quant_key,
+            )
 
         if self.is_block_write_layer:
             prefix_sum = None
 
         hidden_states = self._run_self_attn(positions, hidden_states)
+
+        mlp_valid_blocks = self.prev_valid_blocks + (
+            1 if self.is_block_write_layer else 0
+        )
+        mlp_quant_key = (
+            self.mlp.get_input_quant_key() if isinstance(self.mlp, KimiMLP) else None
+        )
+        if self.fused_ar_attn_res:
+            # o_proj left its output unreduced: the all-reduce is fused in here
+            hidden_states, prefix_sum = _all_reduce_attn_res(
+                hidden_states,
+                prefix_sum,
+                block_residual,
+                self.mlp_res_proj,
+                self.mlp_res_norm,
+                mlp_valid_blocks,
+                output_norm=self.post_attention_layernorm,
+                quant_key=mlp_quant_key,
+            )
+            hidden_states = self.mlp(hidden_states)
+            return prefix_sum, block_residual, hidden_states
 
         if prefix_sum is None:
             prefix_sum = hidden_states
@@ -966,9 +1099,6 @@ class KimiDecoderLayer(nn.Module):
         else:
             prefix_delta = hidden_states
 
-        mlp_valid_blocks = self.prev_valid_blocks + (
-            1 if self.is_block_write_layer else 0
-        )
         hidden_states = _apply_attn_res(
             prefix_sum,
             block_residual,
@@ -977,11 +1107,7 @@ class KimiDecoderLayer(nn.Module):
             mlp_valid_blocks,
             delta=prefix_delta,
             output_norm=self.post_attention_layernorm,
-            quant_key=(
-                self.mlp.get_input_quant_key()
-                if isinstance(self.mlp, KimiMLP)
-                else None
-            ),
+            quant_key=mlp_quant_key,
         )
 
         hidden_states = self.mlp(hidden_states)
@@ -1190,16 +1316,27 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
             block_residual[:, : residual.size(1), :].copy_(residual)
         residual = block_residual
         prefix_delta = None
+        # prefix_delta is the last MoE's unreduced partial (rocm_fused_ar_attn_res)
+        delta_is_partial = False
 
         for layer_idx, layer in enumerate(
             self.layers[self.start_layer : self.end_layer],
             start=self.start_layer,
         ):
             kernel = step.layer(layer_idx) if step is not None else None
-            hidden_states, residual, prefix_delta = (kernel or layer)(
-                positions, hidden_states, residual, prefix_delta
-            )
+            if kernel is not None:
+                hidden_states, residual, prefix_delta = kernel(
+                    positions, hidden_states, residual, prefix_delta
+                )
+            else:
+                hidden_states, residual, prefix_delta = layer(
+                    positions, hidden_states, residual, prefix_delta, delta_is_partial
+                )
+            delta_is_partial = kernel is None and layer.mlp_output_is_partial
             if (layer_idx + 1) in self.aux_hidden_state_layers:
+                if delta_is_partial:
+                    prefix_delta = tensor_model_parallel_all_reduce(prefix_delta)
+                    delta_is_partial = False
                 self._maybe_add_hidden_state(
                     aux_hidden_states,
                     layer_idx + 1,
@@ -1208,19 +1345,31 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
                 )
 
         if not get_pp_group().is_last_rank:
+            if delta_is_partial:
+                prefix_delta = tensor_model_parallel_all_reduce(prefix_delta)
             hidden_states = hidden_states + prefix_delta
             return IntermediateTensors(
                 {"hidden_states": hidden_states, "residual": residual}
             )
 
-        hidden_states = _apply_attn_res(
-            hidden_states,
-            residual,
-            self.output_attn_res_proj,
-            self.output_attn_res_norm,
-            attn_res_block_num,
-            delta=prefix_delta,
-        )
+        if delta_is_partial:
+            hidden_states, _ = _all_reduce_attn_res(
+                prefix_delta,
+                hidden_states,
+                residual,
+                self.output_attn_res_proj,
+                self.output_attn_res_norm,
+                attn_res_block_num,
+            )
+        else:
+            hidden_states = _apply_attn_res(
+                hidden_states,
+                residual,
+                self.output_attn_res_proj,
+                self.output_attn_res_norm,
+                attn_res_block_num,
+                delta=prefix_delta,
+            )
         # NOTE: the final norm is applied in compute_logits instead of here.
         if aux_hidden_states:
             return hidden_states, aux_hidden_states
