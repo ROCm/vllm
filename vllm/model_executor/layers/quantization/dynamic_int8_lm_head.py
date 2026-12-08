@@ -233,6 +233,9 @@ class DynamicInt8LMHeadMethod(QuantizeMethodBase):
 
         # Keep original weights for fallback and embedding
         self._w_orig = weight.contiguous()
+        # Detach the parameter from that storage: replace_parameter() would
+        # otherwise write the quantized weight into it (#62407).
+        layer.weight.data = weight.new_empty(0)
 
         vllm_config = get_current_vllm_config()
         spec = (
