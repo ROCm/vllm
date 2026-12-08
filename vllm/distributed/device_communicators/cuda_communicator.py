@@ -86,6 +86,14 @@ class CudaCommunicator(DeviceCommunicatorBase):
         self.use_flashinfer_allreduce = use_flashinfer_allreduce
         self.use_flashinfer_pcie_ipc_allreduce = use_flashinfer_pcie_ipc_allreduce
         self.use_aiter_allreduce = use_aiter_allreduce
+        # gfx1250: custom all-reduce (AITER's or vLLM's) is tuned for decode only;
+        # inputs of more rows (prefill, large batches) stay on RCCL
+        self.custom_ar_max_rows: int | None = None
+        if current_platform.is_rocm():
+            from vllm.platforms.rocm import on_gfx1250
+
+            if on_gfx1250():
+                self.custom_ar_max_rows = 128
 
         # lazy import to avoid documentation build error
         from vllm.distributed.device_communicators.custom_all_reduce import (
@@ -431,11 +439,16 @@ class CudaCommunicator(DeviceCommunicatorBase):
             out = fi_ar_comm.all_reduce(input_)
             assert out is not None
             return out
+        # static shape check, so every rank (and a CUDA graph) picks the same path
+        custom_ar_rows_ok = self.custom_ar_max_rows is None or (
+            input_.dim() >= 2 and input_.shape[0] <= self.custom_ar_max_rows
+        )
         aiter_ar_comm = self.aiter_ar_comm
         if (
             self.use_aiter_allreduce
             and aiter_ar_comm is not None
             and not aiter_ar_comm.disabled
+            and custom_ar_rows_ok
             and aiter_ar_comm.should_custom_ar(input_)
         ):
             out = aiter_ar_comm.custom_all_reduce(input_)
@@ -445,6 +458,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if (
             ca_comm is not None
             and not ca_comm.disabled
+            and custom_ar_rows_ok
             and ca_comm.should_custom_ar(input_)
         ):
             out = ca_comm.custom_all_reduce(input_)

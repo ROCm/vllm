@@ -1280,7 +1280,8 @@ class RocmPlatform(Platform):
 
     @classmethod
     def use_custom_allreduce(cls) -> bool:
-        # We only enable custom allreduce for MI300 series and gfx1250 (MI455X)
+        # MI300 series and gfx1250 (MI455X; custom AR up to 128 rows only, see
+        # CudaCommunicator.custom_ar_max_rows)
         return any(gfx in _GCN_ARCH for gfx in ["gfx94", "gfx95", "gfx1250"])
 
     @classmethod
