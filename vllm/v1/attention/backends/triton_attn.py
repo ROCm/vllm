@@ -386,6 +386,14 @@ class TritonAttentionBackend(AttentionBackend):
             return True
         return block_size % 16 == 0
 
+    @classmethod
+    def get_preferred_block_size(cls, default_block_size: int) -> int:
+        # gfx1151's launch tables are tuned for 16-token pages; at the default
+        # 64, some shapes decode slower (e.g. Gemma-4-31B).
+        if _ON_GFX1151:
+            return 16
+        return super().get_preferred_block_size(default_block_size)
+
     forward_includes_kv_cache_update: bool = False
 
     @classmethod
