@@ -222,7 +222,8 @@ def _indexer(
             max_model_len=width,
             cache_layout="NORMAL",
         )
-    if gluon_topk:
+    # the Gluon kernel is faster than the radix kernel up to 64 rows only
+    if gluon_topk and rows <= 64:
         from aiter.ops.triton.topk_decode import top_k_per_row_decode_gluon
 
         top_k_per_row_decode_gluon(

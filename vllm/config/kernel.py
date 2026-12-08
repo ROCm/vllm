@@ -360,11 +360,12 @@ class KernelConfig:
     epilogue for batches of up to 16 tokens, as gfx950 does with hipBLASLt."""
 
     rocm_gluon_decode_topk: bool = False
-    """If True, on gfx1250 the Kimi-K3.1 DCP indexer's decode top-k runs on
-    aiter's Gluon row-split kernel (top_k_per_row_decode_gluon) instead of the
-    one-block radix kernel: same indices, order and values, each row split over
-    many workgroups. The paged MXFP4 indexer's dense decode top-k (DCP1) takes
-    it too: ascending index order with smallest-index ties there."""
+    """If True, on gfx1250 the Kimi-K3.1 indexer's decode top-k (DCP and DCP1)
+    runs on aiter's Gluon row-split kernel (top_k_per_row_decode_gluon) instead
+    of the one-block radix kernel for steps of up to 64 rows, each row split
+    over many workgroups. Under DCP the indices, order and values are the same;
+    at DCP1, and on the paged MXFP4 indexer's dense decode, the indices come
+    back in ascending order with smallest-index ties."""
 
     moe_backend: MoEBackend = "auto"
     """Backend for MoE expert computation kernels. Out-of-tree platforms can
