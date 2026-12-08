@@ -454,6 +454,7 @@ def _topk(
     out: torch.Tensor,
     k: int,
     step_rows: int | None = None,
+    gluon: bool = False,
 ) -> None:
     """Top-k over each row's [0, lengths[row]); -1 pads rows shorter than k.
 
@@ -467,7 +468,19 @@ def _topk(
     if rows == 0:
         return
     kernel_rows = rows if step_rows is None else step_rows
-    if width >= k and not _vllm_topk(kernel_rows, k):
+    if (
+        gluon
+        and kernel_rows <= 64
+        and width >= k
+        and k in (512, 1024, 2048, 4096, 8192)
+    ):
+        # aiter's gfx1250 Gluon row-split kernel: selects from [0, lengths[row])
+        # only, smallest-index ties, ascending index order. Measured faster than
+        # the radix kernel up to 64 rows at every context length, slower beyond.
+        from aiter.ops.triton.topk_decode import top_k_per_row_decode_gluon
+
+        top_k_per_row_decode_gluon(logits, 1, lengths.reshape(-1), out, k)
+    elif width >= k and not _vllm_topk(kernel_rows, k):
         _aiter_topk()(
             logits,
             1,
@@ -545,6 +558,7 @@ class _Layer:
     candidates: torch.Tensor | None
     block: int
     full_graph: bool
+    gluon_topk: bool = False
 
     @property
     def num_heads(self) -> int:
@@ -584,6 +598,7 @@ def _layer(
     compress_ratio: int,
     candidate_blocks: torch.Tensor | None,
     candidate_block_size: int,
+    gluon_topk: bool = False,
 ) -> _Layer:
     from vllm.v1.attention.backends.mla.rocm_paged_mxfp4_indexer import (
         RocmMxfp4IndexerMetadata,
@@ -617,6 +632,7 @@ def _layer(
         candidates=candidate_blocks,
         block=candidate_block_size,
         full_graph=forward_context.cudagraph_runtime_mode == CUDAGraphMode.FULL,
+        gluon_topk=gluon_topk,
     )
 
 
@@ -733,6 +749,7 @@ def _dense_decode(layer: _Layer, logits_width: int, candidate_write: bool) -> No
         layer.topk_buffer[:rows, : layer.topk_tokens],
         layer.topk_tokens,
         _decode_step_rows(metadata, rows),
+        layer.gluon_topk,
     )
 
 
@@ -866,6 +883,7 @@ def rocm_mxfp4_sparse_attn_indexer(
     candidate_blocks: torch.Tensor | None = None,
     candidate_block_size: int = 0,
     candidate_write: bool = False,
+    gluon_decode_topk: bool = False,
 ) -> torch.Tensor:
     """Dense indexer: every layer that scores the whole context, the
     candidate source included. With `candidate_blocks` and not
@@ -899,6 +917,7 @@ def rocm_mxfp4_sparse_attn_indexer(
         compress_ratio,
         candidate_blocks,
         candidate_block_size,
+        gluon_decode_topk,
     )
     metadata = layer.metadata
     _fill_topk_rows(layer, hidden_states.shape[0])
@@ -930,6 +949,7 @@ def rocm_mxfp4_sparse_mqa_indexer(
     candidate_blocks: torch.Tensor,
     candidate_block_size: int,
     num_candidate_cols: int,
+    gluon_decode_topk: bool = False,
 ) -> torch.Tensor:
     """Candidate consumer: score only the source's pool where the builder's
     length gate says it pays, else the dense walk masked to the pool."""
@@ -956,6 +976,7 @@ def rocm_mxfp4_sparse_mqa_indexer(
         compress_ratio,
         candidate_blocks,
         candidate_block_size,
+        gluon_decode_topk,
     )
     metadata = layer.metadata
     _fill_topk_rows(layer, hidden_states.shape[0])

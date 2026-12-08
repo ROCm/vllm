@@ -13,6 +13,7 @@ from torch import nn
 
 from vllm.config import get_current_vllm_config
 from vllm.model_executor.layers.sparse_attn_indexer import SparseAttnIndexer
+from vllm.platforms.rocm import on_gfx1250
 from vllm.v1.attention.ops.rocm_paged_mxfp4_indexer import (
     rocm_mxfp4_sparse_attn_indexer,
     rocm_mxfp4_sparse_mqa_indexer,
@@ -23,6 +24,13 @@ class RocmSparseAttnIndexer(SparseAttnIndexer):
     """`SparseAttnIndexer` whose HIP path walks the paged MXFP4 cache with
     aiter's kernel. A two-level indexer's source layer also publishes its
     candidate pool here."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.gluon_decode_topk = (
+            on_gfx1250()
+            and get_current_vllm_config().kernel_config.rocm_gluon_decode_topk
+        )
 
     def forward_hip(
         self,
@@ -51,6 +59,7 @@ class RocmSparseAttnIndexer(SparseAttnIndexer):
             candidate_blocks=self.candidate_blocks,
             candidate_block_size=self.candidate_block_size,
             candidate_write=self.candidate_write,
+            gluon_decode_topk=self.gluon_decode_topk,
         )
 
 
@@ -88,6 +97,10 @@ class RocmSparseMQAIndexer(nn.Module):
         self.candidate_blocks = candidate_blocks
         self.candidate_block_size = candidate_block_size
         self.num_candidate_cols = candidate_blocks.shape[1] * candidate_block_size
+        self.gluon_decode_topk = (
+            on_gfx1250()
+            and get_current_vllm_config().kernel_config.rocm_gluon_decode_topk
+        )
 
     def forward(
         self,
@@ -113,4 +126,5 @@ class RocmSparseMQAIndexer(nn.Module):
             self.candidate_blocks,
             self.candidate_block_size,
             self.num_candidate_cols,
+            self.gluon_decode_topk,
         )
