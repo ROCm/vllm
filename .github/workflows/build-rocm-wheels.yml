@@ -182,7 +182,7 @@ jobs:
   test-kernels-performance:
     # TEMPORARILY DISABLED: noneng runners are offline (since 2026-06-23).
     # Remove `if: false` once the runner pool is restored.
-    if: false
+    if: ${{ vars.ENABLE_TEST_KERNELS_PERFORMANCE_JOB == 'true' }}
     name: test-kernels (performance)
     needs: build-wheel
     uses: ./.github/workflows/test-rocm-kernels.yml
