@@ -368,7 +368,8 @@ class KernelConfig:
     """If True, on gfx1250 the Kimi-K3.1 DCP indexer's decode top-k runs on
     aiter's Gluon row-split kernel (top_k_per_row_decode_gluon) instead of the
     one-block radix kernel: same indices, order and values, each row split over
-    many workgroups."""
+    many workgroups. The paged MXFP4 indexer's dense decode top-k (DCP1) takes
+    it too: ascending index order with smallest-index ties there."""
 
     moe_backend: MoEBackend = "auto"
     """Backend for MoE expert computation kernels. Out-of-tree platforms can
