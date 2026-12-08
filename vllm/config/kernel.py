@@ -372,6 +372,13 @@ class KernelConfig:
     at DCP1, and on the paged MXFP4 indexer's dense decode, the indices come
     back in ascending order with smallest-index ties."""
 
+    rocm_swa_split_draft_attn: bool = False
+    """If True, on gfx1250 the Triton attention backend sends short multi-token
+    queries over a causal sliding window (the DSpark drafter) to aiter's
+    window-split swa_split_attention instead of unified_attention. Not used
+    under VLLM_BATCH_INVARIANT or when the query heads are not a multiple of
+    the KV heads."""
+
     moe_backend: MoEBackend = "auto"
     """Backend for MoE expert computation kernels. Out-of-tree platforms can
     add names to the in-tree options:

@@ -9,7 +9,7 @@ import torch
 
 import vllm.envs as envs
 from vllm._aiter_ops import rocm_aiter_ops
-from vllm.config import CUDAGraphMode, VllmConfig
+from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config
 from vllm.config.cache import CacheDType
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -602,6 +602,37 @@ class TritonAttentionImpl(AttentionImpl):
                 )
         self._set_kv_ptr_range = current_platform.is_rocm()
 
+        # gfx1250: aiter's window-split kernel for short multi-token queries over a
+        # causal sliding window (drafters), where the split-KV path would leave one
+        # segment walking the whole window. (kernel, supported), or None.
+        self._swa_split = None
+        if (
+            current_platform.is_rocm()
+            and get_current_vllm_config().kernel_config.rocm_swa_split_draft_attn
+            and not envs.VLLM_BATCH_INVARIANT
+            and self.num_heads % self.num_kv_heads == 0
+            and self.sliding_window[0] >= 0
+            and self.sliding_window[1] == 0
+            and self._kv_quant_mode == KVQuantMode.NONE
+            and self.chunk_lookback < 0
+            and not self.use_td
+        ):
+            from vllm.platforms.rocm import on_gfx1250
+
+            if on_gfx1250():
+                try:
+                    from aiter.ops.triton.attention.swa_split_attention import (
+                        swa_split_attention,
+                        swa_split_attention_supported,
+                    )
+
+                    self._swa_split = (
+                        swa_split_attention,
+                        swa_split_attention_supported,
+                    )
+                except ImportError:
+                    pass
+
     def forward(
         self,
         layer: torch.nn.Module,
@@ -719,6 +750,40 @@ class TritonAttentionImpl(AttentionImpl):
         softmax_segm_expsum = attn_metadata.softmax_segm_expsum
 
         mm_prefix_range_tensor = attn_metadata.mm_prefix_range_tensor
+
+        if (
+            self._swa_split is not None
+            and max_seqlen_q > 1
+            and output_scale is None
+            and mm_prefix_range_tensor is None
+            and attn_metadata.rswa_window is None
+            and self._swa_split[1](
+                query,
+                key_cache,
+                value_cache,
+                max_seqlen_q,
+                attn_metadata.causal,
+                self.sliding_window,
+                self.logits_soft_cap,
+                alibi_slopes=self.alibi_slopes,
+                sinks=self.sinks,
+            )
+        ):
+            self._swa_split[0](
+                query[:num_actual_tokens],
+                key_cache,
+                value_cache,
+                output[:num_actual_tokens],
+                cu_seqlens_q,
+                max_seqlen_q,
+                seqused_k,
+                max_seqlen_k,
+                self.scale,
+                True,
+                self.sliding_window,
+                block_table,
+            )
+            return output
 
         unified_attention(
             q=query[:num_actual_tokens],
