@@ -14,6 +14,7 @@ import torch
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import get_current_vllm_config
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
@@ -28,6 +29,8 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kMxfp4Static,
 )
+
+logger = init_logger(__name__)
 
 
 class AiterGluonMxfp4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
@@ -211,6 +214,10 @@ class AiterGluonMxfp4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
 
         from aiter.ops.triton.moe.moe_op_gemm_a8w4 import moe_a8w4_forward
 
+        logger.info_once(
+            "Kimi-K3 routed MoE: AITER Gluon a8w4 chain (moe_a8w4_forward)",
+            scope="global",
+        )
         return moe_a8w4_forward(
             hidden_states,
             router_logits,
