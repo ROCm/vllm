@@ -26,7 +26,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     unpack_quantized_values_into_int32,
 )
 from vllm.model_executor.layers.utils import (
-    cache_cliff_pad_elems,
+    cache_aliasing_pad_elems,
     rocm_unquantized_gemm_impl,
 )
 from vllm.model_executor.parameter import (
@@ -39,7 +39,7 @@ from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.mem_utils import MemorySnapshot
 from vllm.utils.torch_utils import direct_register_custom_op
 
-from .MPLinearKernel import MPLinearKernel, MPLinearLayerConfig
+from .MPLinearKernel import MPLinearKernel, MPLinearLayerConfig, _shallow_copy
 
 logger = init_logger(__name__)
 
@@ -99,7 +99,7 @@ def _fits_in_memory_budget(nbytes: int, device: torch.device) -> bool:
     # Same budget the KV cache is later sized from. Keep room for the
     # activation peak and for KV of one max_model_len request (the floor the
     # engine enforces), else startup fails later with a generic KV-cache error.
-    from vllm.v1.core.kv_cache_utils import max_memory_usage_bytes
+    from vllm.v1.core.kv_cache_planning import max_memory_usage_bytes
     from vllm.v1.worker.gpu.attn_utils import get_kv_cache_spec
 
     vllm_config = get_current_vllm_config()
@@ -937,6 +937,11 @@ def _rdna_hybrid_w4a16_apply_impl(
         with _profile_scope(f"hybrid_dequant_w4a16 {M}x{N}x{K} {_gz}"):
             return rocm_unquantized_gemm_impl(x_2d, w_dequant, bias)
 
+    # The Triton kernel reads zero points only from the carrier; without it an
+    # asymmetric layer would silently be dequantized as symmetric.
+    assert w_zp is None or packed_scale_zp is not None, (
+        "asymmetric W4A16 needs packed_scale_zp on the Triton path"
+    )
     with _profile_scope(f"hybrid_triton_w4a16 {M}x{N}x{K} {_gz}"):
         # Asymmetric layers carry the packed scale/zp carrier (scale + zero-point folded
         # into one load); symmetric layers pass packed_scale_zp=None and the kernel
@@ -1058,7 +1063,9 @@ class RDNAHybridW4A16LinearKernel(MPLinearKernel):
     ) -> None:
         c = self.config
         N, K = unpacked.shape
-        pad_elems = cache_cliff_pad_elems(K, c.act_type.itemsize) if _on_gfx1x() else 0
+        pad_elems = (
+            cache_aliasing_pad_elems(K, c.act_type.itemsize) if _on_gfx1x() else 0
+        )
         nbytes = N * (K + pad_elems) * c.act_type.itemsize
         # All-or-nothing: the compile cache key does not record which layers
         # hold a copy, so a partial cache can crash or silently skip copies.
@@ -1105,7 +1112,6 @@ class RDNAHybridW4A16LinearKernel(MPLinearKernel):
         c = self.config
 
         w_q_raw = getattr(layer, self.w_q_name)
-        w_s_raw = getattr(layer, self.w_s_name)
 
         # Unpack raw weights and normalize to [N, K] int32
         unpacked = unpack_quantized_values_into_int32(
@@ -1124,6 +1130,8 @@ class RDNAHybridW4A16LinearKernel(MPLinearKernel):
         w_q_skinny = pack_skinny_int4(unpacked)
 
         # ---- Prepare skinny scales: normalize to [N, K//G] ----
+        # Permute shallow copies, so the kept loader params keep their dims.
+        w_s_raw = _shallow_copy(getattr(layer, self.w_s_name))
         permute_param_layout_(w_s_raw, input_dim=1, output_dim=0)
         # gfx115x: keep the metadata row off the 512 B cliff.  Scales and the
         # packed zero points must share one row stride -- the HIP kernel reads
@@ -1142,7 +1150,7 @@ class RDNAHybridW4A16LinearKernel(MPLinearKernel):
         zp_unpacked = None
         if c.zero_points:
             assert self.w_zp_name is not None
-            w_zp_raw = getattr(layer, self.w_zp_name)
+            w_zp_raw = _shallow_copy(getattr(layer, self.w_zp_name))
             # Normalize zp layout to (N, num_groups)
             permute_param_layout_(w_zp_raw, input_dim=1, output_dim=0, packed_dim=0)
             # zp_unpacked: [N, num_groups] with raw uint4 values [0..15].

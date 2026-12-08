@@ -32,6 +32,7 @@ In v1, an extensive set of metrics are exposed via a Prometheus-compatible `/met
 - `vllm:cpu_active_seconds_total` (Counter) - Numerator of system-wide CPU utilization.
 - `vllm:cpu_elapsed_seconds_total` (Counter) - Denominator of system-wide CPU utilization.
 - `vllm:request_success_total` (Counter) - Number of finished requests (by finish reason).
+- `vllm:admission_rejections_total` (Counter) - Admission attempts rejected by a queue limit, by reason.
 - `vllm:request_prompt_tokens` (Histogram) - Histogram of input prompt token counts.
 - `vllm:request_generation_tokens` (Histogram) - Histogram of generation token counts.
 - `vllm:time_to_first_token_seconds` (Histogram) - Time to first token (TTFT).

@@ -8,7 +8,7 @@
 
 #include <stdexcept>
 
-#include "../cuda_compat.h"
+#include "core/cuda_compat.h"
 #include "dispatch_utils.h"
 
 #include "skinny_gemms_w8a8/kernel.cuh"  // arch helpers + scalar<> traits

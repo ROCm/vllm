@@ -9,7 +9,7 @@
 #include <stdexcept>
 #include <algorithm>
 
-#include "../cuda_compat.h"
+#include "core/cuda_compat.h"
 #include "dispatch_utils.h"
 #include "rocm_arch_dispatch.h"
 
