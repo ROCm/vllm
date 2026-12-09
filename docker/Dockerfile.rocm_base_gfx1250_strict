@@ -7,33 +7,13 @@ ARG TORCHVISION_VERSION=0.28.0+rocm10.3.0a20261203
 ARG TORCHAUDIO_VERSION=2.11.0.3+rocm10.3.0a20261203
 ARG TRITON_BRANCH="0a6e13e6" # release/internal/3.9.x as of 10/22/2026
 ARG TRITON_VERSION=3.9.0+git0a6e13e6.rocm10.3.0a20261203
-# gfx1250-strict (MI450/MI455 A0) on ROCm 10.3. Unlike the 10.2.0 release, the 10.3 nightlies ship
-# gfx1250-strict device code inside the gfx1250 device packages (TheRock package_metadata.py maps the
-# -strict target onto the gfx1250 package owner), so torch, torchvision and every SDK library come from
-# wheels and nothing but Triton is built from source. Verified in 10.3.0a20261203:
-#   torch          torch/.kpack/torch_gfx1250-strict.kpack
-#   torchvision    torchvision/.kpack/torchvision_gfx1250-strict.kpack
-#   rocm-sdk       blas/fft/miopen/rand/rccl/solver/sparse _lib_gfx1250-strict.kpack,
-#                  hipblaslt/library/gfx1250-strict/ (the Tensile catalog, not a kpack),
-#                  plus libMIOpenCKGroupedConv_gfx1250-strict.so (missing on 10.2, which broke conv2d)
-# A -strict arch therefore installs the gfx1250 device packages; see the device loop below.
-# Not covered: the torch wheel's AOTriton images are gfx1250 only, so flash/mem-efficient SDPA has no
-# gfx1250-strict images and torch falls back to the math path, as it did on 10.2.
 ARG TRITON_REPO="https://github.com/ROCm/triton.git"
-# release_for_aiter (3.9.0): unlike TRITON_BRANCH (0a6e13e6, initial strict support only), its LLVM accepts the
-# f16/bf16/fp8/iu8 WMMA the A0 has on gfx1250-strict; 0a6e13e6 plus the WMMA patch miscompiles f16/bf16 tl.dot.
 ARG TRITON_STRICT_COMMIT="65ee8992f31b2cfdd57914a1080364c068ac9d06"
-# 10.3's torch pins its own triton exactly, so replacing it trips pip check. The nightly's triton is
-# built against 10.3's LLVM, which may already accept the strict WMMA that 10.2's rejected; set this
-# to 1 to build TRITON_STRICT_COMMIT instead, and relax the final stage's pip check if you do.
 ARG TRITON_FROM_SOURCE=0
-# ROCr reports MI450/MI455 A0 as gfx1250-strict only with HSA_DISABLE_GFX12_STRICT=0; empty keeps
-# the base target, i.e. no change. Set it to 0 for an image built for gfx1250-strict.
 ARG HSA_DISABLE_GFX12_STRICT=""
 ARG FA_BRANCH="4a948e9c"
 ARG FA_REPO="https://github.com/Dao-AILab/flash-attention.git"
 ARG AITER_BRANCH="v0.1.29.post1"
-# 0 = JIT-compile AITER kernels at runtime (e.g. for gfx1250-strict, which AITER cannot prebuild yet).
 ARG AITER_PREBUILD_KERNELS=1
 ARG AITER_REPO="https://github.com/ROCm/aiter.git"
 ARG MORI_BRANCH="v1.2.5"
