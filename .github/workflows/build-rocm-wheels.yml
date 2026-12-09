@@ -165,7 +165,7 @@ jobs:
       test_name: correctness
       runs_on: linux-strix-halo-gpu-rocm-oem
       ci_image: ghcr.io/rocm/vllm/gfx11-ci:latest
-      combined_test_timeout_minutes: 20
+      combined_test_timeout_minutes: 10
       per_test_timeout_seconds: 300
       pytorch_index: ${{ github.event.inputs.pytorch_index || 'https://nightly.repo.amd.com/rocm/whl-next' }}
       pytest_args: >-

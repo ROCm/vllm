@@ -20,6 +20,7 @@ from vllm.config.quantization import (
     QuantSpec,
     resolve_quantization_config,
 )
+from vllm.distributed import cleanup_dist_env_and_memory
 from vllm.model_executor.kernels.linear import (
     MPLinearLayerConfig,
     choose_mp_linear_kernel,
@@ -60,6 +61,15 @@ from vllm.platforms import current_platform
 DEVICE = current_platform.device_type
 # Not a multiple of the vocab padding, so the head has zero-filled rows.
 VOCAB, HIDDEN = 4000, 2048
+
+# Per-test global cleanup costs more than these tests; clean up once per file.
+pytestmark = pytest.mark.skip_global_cleanup
+
+
+@pytest.fixture(scope="module", autouse=True)
+def cleanup_after_all_tests():
+    yield
+    cleanup_dist_env_and_memory()
 
 
 @dataclass(frozen=True)
