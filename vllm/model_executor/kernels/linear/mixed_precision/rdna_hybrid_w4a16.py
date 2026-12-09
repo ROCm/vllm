@@ -858,14 +858,26 @@ def pack_scale_zp_carrier(
 # ---------------------------------------------------------------------------
 
 
+# Below this row count, the copy's own cost outweighs whatever cache-aliasing
+# benefit padding buys, making it a net regression rather than a speedup.
+# Measured on Gemma-2B-AWQ, the only shape/arch this has been validated on
+# (gfx1151, where this padding applies at all -- see _on_gfx1151() below);
+# this sits past the crossover with margin rather than pinning it down
+# precisely.
+_ACT_PAD_MIN_M = 1536
+
+
 def _pad_activation_rows(x_2d: torch.Tensor) -> torch.Tensor:
     """Copy ``x_2d`` into a row-padded buffer when its row stride is on the cliff.
 
     The packed weight is padded once at load time, but activations are produced
-    fresh every step, so this materialises a padded copy.
+    fresh every step, so this materialises a padded copy. Skipped below
+    ``_ACT_PAD_MIN_M`` rows, where the copy itself is the bigger cost.
     """
     pad_bytes = _act_pad_bytes(x_2d.shape[1] * x_2d.element_size())
     if not (pad_bytes and _on_gfx1151()):
+        return x_2d
+    if x_2d.shape[0] < _ACT_PAD_MIN_M:
         return x_2d
     pad_elems = pad_bytes // x_2d.element_size()
     buf = torch.empty(
