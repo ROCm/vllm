@@ -32,6 +32,7 @@ from vllm.model_executor.models.utils import (
     get_draft_quant_config,
     maybe_prefix,
 )
+from vllm.v1.worker.gpu.spec_decode.dflare.config import DFlareSpeculatorConfig
 
 
 def _rotate_half(hidden_states: torch.Tensor) -> torch.Tensor:
@@ -342,6 +343,9 @@ class DFlareModel(DFlashQwen3Model):
         prefix: str = "",
     ) -> None:
         nn.Module.__init__(self)
+        # Context K/V is projected in _project_context_kv, never by the
+        # parent's MXFP8 context projection.
+        self._context_kv_proj = None
         speculative_config = vllm_config.speculative_config
         assert speculative_config is not None
         self.config = speculative_config.draft_model_config.hf_config
@@ -714,6 +718,9 @@ class DFlareModel(DFlashQwen3Model):
 
 class DFlareForCausalLM(DFlashQwen3ForCausalLM):
     """vLLM draft-model wrapper for AngelSlim DFlare checkpoints."""
+
+    # The speculator this is a draft model of (see SpeculativeDraftModel).
+    speculator_config_class = DFlareSpeculatorConfig
 
     model_cls = DFlareModel
     model: DFlareModel  # type: ignore[assignment]
