@@ -2316,6 +2316,21 @@ class EngineArgs:
         if self.mamba_cache_mode is not None:
             logger.warning_once(_MAMBA_CACHE_MODE_DEPRECATION_MESSAGE)
 
+        # Fixed launchers may inherit environment settings without forwarding
+        # engine arguments. Arm the existing model AND attention-metadata path
+        # together, before VllmConfig validation and worker initialization.
+        kv_sharing_fast_prefill = self.kv_sharing_fast_prefill
+        if (
+            os.environ.get("HYPERLOOM_GEMMA4_KV_SHARING_FAST_PREFILL", "0") == "1"
+            and model_config.hf_text_config.model_type == "gemma4_text"
+            and getattr(model_config.hf_text_config, "num_kv_shared_layers", 0) > 0
+            and model_config.dtype in (torch.float16, torch.bfloat16)
+            and self.pipeline_parallel_size == 1
+            and self.speculative_config is None
+        ):
+            kv_sharing_fast_prefill = True
+            logger.info("Hyperloom enabled Gemma4 KV-sharing fast prefill")
+
         cache_config = CacheConfig(
             block_size=self.block_size,  # type: ignore[arg-type]
             gpu_memory_utilization=self.gpu_memory_utilization,
@@ -2328,7 +2343,7 @@ class EngineArgs:
             prefix_caching_hash_algo=self.prefix_caching_hash_algo,
             prefix_cache_retention_interval=self.prefix_cache_retention_interval,
             kv_cache_dtype_skip_layers=self.kv_cache_dtype_skip_layers,
-            kv_sharing_fast_prefill=self.kv_sharing_fast_prefill,
+            kv_sharing_fast_prefill=kv_sharing_fast_prefill,
             swa_bounded_replay=self.swa_bounded_replay,
             mamba_cache_dtype=self.mamba_cache_dtype,
             mamba_ssm_cache_dtype=self.mamba_ssm_cache_dtype,
