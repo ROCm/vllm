@@ -205,6 +205,15 @@ def _check_batch(v, module, lens):
         assert _max_rel(rows, ref, v) <= TOL[v.dtype], f"{v.name}: sequence {i}, S={s}"
 
 
+def _padded_rows(q, pad=24):
+    """NaN rows shaped as q, `pad` elements apart, and the padding."""
+    row = q[0].numel()
+    buf = torch.full(
+        (q.shape[0], row + pad), float("nan"), dtype=q.dtype, device=q.device
+    )
+    return buf[:, :row].view(q.shape), buf[:, row:]
+
+
 def _unit(v):
     """A test case: the variants of one shape and dtype."""
     dt = "bf16" if v.dtype == torch.bfloat16 else "fp16"
@@ -269,6 +278,32 @@ def test_built_in_variants_match_reference(unit):
         if m > 1:
             causal = _reference(q, kv, s, v.window)
             assert _max_rel(causal, ref) > 10 * TOL[v.dtype], f"{v.name}, image"
+
+
+@pytest.mark.parametrize("unit", sorted({_unit(v) for v in hip.variants()}))
+def test_decode_padded_output_rows_match_dense(unit):
+    """Output rows apart by more than their width get the dense output's
+    bits, and nothing is written between them."""
+    _skip_unless_rdna35_or_rdna4()
+    for v in hip.variants():
+        if _unit(v) != unit:
+            continue
+        module = hip.load(v)
+        s = max(1024, v.window + 64, v.page_size + 1000)
+        for lens in [[s, 48]] if v.batched else [[s], [48]]:
+            _, q, kv, block_table = _batch_inputs(v, lens)
+            scratch = hip.make_scratch(v, q.device, len(lens) if v.batched else 0)
+            seq_lens = torch.tensor(lens, device=q.device, dtype=torch.int32)
+            dense = torch.full_like(q, float("nan"))
+            padded, padding = _padded_rows(q)
+            for out in (dense, padded):
+                module.decode_attn(
+                    q, kv, block_table, out, *scratch, seq_lens, q.shape[2] ** -0.5
+                )
+            torch.accelerator.synchronize()
+            assert not dense.isnan().any(), f"{v.name} {lens}"
+            assert torch.equal(padded, dense), f"{v.name} {lens}"
+            assert padding.isnan().all(), f"{v.name} {lens}"
 
 
 @pytest.mark.parametrize(
@@ -1182,6 +1217,33 @@ def test_prefill_batch_matches_reference(unit):
                 v.window,
                 f"{unit} {name}: sequence {i} (M={m}, S={s})",
             )
+
+
+@pytest.mark.parametrize(
+    "unit",
+    sorted({_prefill_unit(v) for v in _causal_prefill_rows() if v.page_size == 16}),
+)
+def test_padded_output_rows_match_dense(unit):
+    """Output rows apart by more than their width get the dense output's
+    bits, and nothing is written between them."""
+    _skip_unless_rdna35_or_rdna4()
+    v = next(v for v in _prefill_rows() if _prefill_unit(v) == unit)
+    m = hip.PREFILL_MIN_M + 50
+    cases = [(0, [(m, m + 4096)]), (0, [(2085, 2085)])]
+    cases += [(0, lens) for lens in _BATCHES.values()]
+    if v.head_size in hip.SUPPORTED_HEAD_SIZES:
+        cases.append((2, [(1, 3000), (1, 77), (130, 2000), (40, 40)]))
+    for decodes, lens in cases:
+        lens = [(m, s + v.window if m != s else s) for m, s in lens]
+        q, kv, block_table, starts, seq_lens = _prefill_batch(v, lens)
+        dense = torch.full_like(q, float("nan"))
+        padded, padding = _padded_rows(q)
+        for out in (dense, padded):
+            _serve_batch(v, q, kv, block_table, starts, seq_lens, out, decodes)
+        torch.accelerator.synchronize()
+        assert not dense.isnan().any(), f"{unit} {lens}"
+        assert torch.equal(padded, dense), f"{unit} {lens}"
+        assert padding.isnan().all(), f"{unit} {lens}"
 
 
 @pytest.mark.parametrize(
