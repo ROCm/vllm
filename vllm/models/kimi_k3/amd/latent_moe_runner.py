@@ -89,10 +89,12 @@ class ROCmLatentMoERunner(MoERunner):
         self._quantized_routed_input: bool | None = None
         from vllm.platforms.rocm import on_gfx1250
 
-        self._gluon_up_proj = (
-            get_current_vllm_config().kernel_config.rocm_gluon_latent_up_proj
-            and on_gfx1250()
-        )
+        kernel_config = get_current_vllm_config().kernel_config
+        self._gluon_up_proj = kernel_config.rocm_gluon_latent_up_proj and on_gfx1250()
+        if self._shared_experts is not None:
+            self._shared_experts.launch_after_routed = (
+                kernel_config.rocm_latent_moe_routed_first
+            )
 
     def _shard_up_proj_tail(
         self,

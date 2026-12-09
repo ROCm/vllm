@@ -58,6 +58,10 @@ class SharedExperts(torch.nn.Module):
 
         self._mk_can_overlap_shared_experts = mk_can_overlap_shared_experts
 
+        # Fork early, launch aux in `wait`: graph capture records routed branch first.
+        self.launch_after_routed = False
+        self._deferred_input: list[torch.Tensor | None] = [None, None]
+
         # With fully-sharded LoRA the shared experts' LoRA layers issue TP
         # collectives themselves, so they must not run on the aux stream
         # (see _disable_shared_experts_overlap).
@@ -154,6 +158,9 @@ class SharedExperts(torch.nn.Module):
         idx = self._output_idx
         assert self._output[idx] is None
         self._input_ready_event[idx].record(current_stream())
+        if self.launch_after_routed:
+            self._deferred_input[idx] = shared_experts_input
+            return True
         with torch.cuda.stream(self._stream):
             self._input_ready_event[idx].wait(self._stream)
             self._output[idx] = self._layer(shared_experts_input)
@@ -163,7 +170,15 @@ class SharedExperts(torch.nn.Module):
     def wait(self) -> None:
         """Block the main stream until `maybe_forward_async` output is ready."""
         assert self._stream is not None
-        self._output_ready_event[self._output_idx].wait(current_stream())
+        idx = self._output_idx
+        deferred_input = self._deferred_input[idx]
+        if deferred_input is not None:
+            self._deferred_input[idx] = None
+            with torch.cuda.stream(self._stream):
+                self._input_ready_event[idx].wait(self._stream)
+                self._output[idx] = self._layer(deferred_input)
+                self._output_ready_event[idx].record(self._stream)
+        self._output_ready_event[idx].wait(current_stream())
 
     @property
     def _output_idx(self) -> int:
