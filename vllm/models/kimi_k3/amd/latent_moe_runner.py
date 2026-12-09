@@ -130,8 +130,7 @@ class ROCmLatentMoERunner(MoERunner):
 
         # hidden_shard += latent @ up_proj_shard.T, accumulated in the GEMM's
         # beta-add epilogue so folding in the shared partial costs no kernel.
-        # Gluon configs up to M=16 have a residual epilogue; larger M stays on addmm_.
-        if self._gluon_up_proj and latent.shape[0] <= 16:
+        if self._gluon_up_proj:
             torch.ops.vllm.kimi_k3_latent_up_proj_add(
                 latent, up_proj_shard, shared_output, shard_start
             )
