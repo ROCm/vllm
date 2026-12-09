@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Kernel test utils."""
 
+import math
 from collections.abc import Sequence
 from typing import Any
 from unittest.mock import patch
@@ -14,6 +15,7 @@ from vllm.model_executor.custom_op import op_registry
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.utils import moe_kernel_quantize_input
+from vllm.model_executor.layers.quantization.utils.quant_utils import get_fp8_min_max
 
 # For now, disable "test_aot_dispatch_dynamic" since there are some
 # bugs related to this test in PyTorch 2.4.
@@ -135,6 +137,58 @@ def fp8_ulp_distance(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         return torch.where(u >= 0x80, 0xFF - u, u + 0x80)
 
     return (key(a) - key(b)).abs()
+
+
+def assert_rope_close(
+    out: torch.Tensor,
+    x: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    head_size: int,
+    is_neox: bool,
+    product_eps: float = torch.finfo(torch.float32).eps,
+) -> None:
+    """`out` is `x` rotated by the table, up to one output ulp plus the rounding of
+    the products. `product_eps` is the rounding unit of the products: the default
+    for fp32 products, the dtype's eps for products pre-rounded to the dtype."""
+    rot = cos_sin_cache.shape[-1]
+    x = x.reshape(positions.numel(), -1, head_size)
+    out = out.reshape_as(x)
+    cos, sin = cos_sin_cache.double()[positions].chunk(2, dim=-1)
+    cos, sin = cos[:, None], sin[:, None]
+    xr = x[..., :rot].double()
+    a, b = xr.chunk(2, dim=-1) if is_neox else (xr[..., 0::2], xr[..., 1::2])
+    ref = [a * cos - b * sin, b * cos + a * sin]
+    mag = [(a * cos).abs() + (b * sin).abs(), (b * cos).abs() + (a * sin).abs()]
+    ref, mag = (
+        torch.cat(t, -1) if is_neox else torch.stack(t, -1).flatten(-2)
+        for t in (ref, mag)
+    )
+    fi = torch.finfo(out.dtype)
+    exp = torch.frexp(ref.abs().float())[1].clamp_min(math.frexp(fi.tiny)[1])
+    ulp = fi.eps * torch.exp2(exp.double() - 1)
+    err = ((out[..., :rot].double() - ref).abs() / (ulp + 2 * product_eps * mag)).max()
+    assert err <= 1.0, f"max error {err.item():.2f} (1 ulp + 2 * product_eps * |terms|)"
+    torch.testing.assert_close(out[..., rot:], x[..., rot:], rtol=0.0, atol=0.0)
+
+
+def assert_fp8_explained_by_one_bf16_ulp(
+    fused: torch.Tensor, pre_quant: torch.Tensor, scale: torch.Tensor
+) -> None:
+    """Each fp8 byte of `fused` is the quantization of a value within one ulp of
+    `pre_quant` (same `scale`), as a one-ulp difference upstream can produce."""
+    x = pre_quant.float()
+    ulp = torch.finfo(pre_quant.dtype).eps * torch.exp2(
+        torch.floor(torch.log2(x.abs().clamp_min(1e-30)))
+    )
+    fp8_min, fp8_max = get_fp8_min_max()
+
+    def quantize(v: torch.Tensor) -> torch.Tensor:
+        return (v / scale).clamp(fp8_min, fp8_max).to(fused.dtype)
+
+    lo, hi = quantize(x - ulp), quantize(x + ulp)
+    inside = fp8_ulp_distance(lo, fused) + fp8_ulp_distance(fused, hi)
+    assert (inside == fp8_ulp_distance(lo, hi)).all()
 
 
 # Marlin MoE test utils
