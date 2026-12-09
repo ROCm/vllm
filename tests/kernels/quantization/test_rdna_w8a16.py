@@ -16,6 +16,7 @@ if not current_platform.is_rocm():
 
 pytest.importorskip("triton")
 
+from vllm.distributed import cleanup_dist_env_and_memory  # noqa: E402
 from vllm.model_executor.kernels.linear import (  # noqa: E402
     MPLinearLayerConfig,
     choose_mp_linear_kernel,
@@ -30,6 +31,16 @@ from vllm.model_executor.layers.quantization.online.int8 import (  # noqa: E402
 from vllm.model_executor.utils import set_weight_attrs  # noqa: E402
 from vllm.platforms.rocm import on_gfx1x  # noqa: E402
 from vllm.scalar_type import scalar_types  # noqa: E402
+
+# Per-test global cleanup costs more than these tests; clean up once per file.
+pytestmark = pytest.mark.skip_global_cleanup
+
+
+@pytest.fixture(scope="module", autouse=True)
+def cleanup_after_all_tests():
+    yield
+    cleanup_dist_env_and_memory()
+
 
 MAX_SKINNY_BATCH_SIZE = w8a16.MAX_SKINNY_BATCH_SIZE
 LDS_CAPACITY_ELEMENTS = w8a16.LDS_CAPACITY_ELEMENTS

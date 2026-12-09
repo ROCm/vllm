@@ -19,7 +19,18 @@ if not current_platform.is_rocm():
 
 pytest.importorskip("triton")
 
+from vllm.distributed import cleanup_dist_env_and_memory  # noqa: E402
 from vllm.platforms.rocm import on_gfx1x  # noqa: E402
+
+# Per-test global cleanup costs more than these tests; clean up once per file.
+pytestmark = pytest.mark.skip_global_cleanup
+
+
+@pytest.fixture(scope="module", autouse=True)
+def cleanup_after_all_tests():
+    yield
+    cleanup_dist_env_and_memory()
+
 
 device = "cuda"
 

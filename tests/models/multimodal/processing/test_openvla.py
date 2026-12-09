@@ -9,6 +9,7 @@ from jinja2.sandbox import ImmutableSandboxedEnvironment
 from PIL import Image
 from transformers import LlamaConfig
 
+from vllm.distributed import cleanup_dist_env_and_memory
 from vllm.model_executor.models.openvla import (
     OpenVLAForActionPrediction,
     OpenVLAMultiModalProcessor,
@@ -28,7 +29,14 @@ from vllm.transformers_utils.processors.openvla import (
     to_rgb_image,
 )
 
-pytestmark = pytest.mark.cpu_test
+# Per-test global cleanup costs more than these tests; clean up once per file.
+pytestmark = [pytest.mark.cpu_test, pytest.mark.skip_global_cleanup]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def cleanup_after_all_tests():
+    yield
+    cleanup_dist_env_and_memory()
 
 
 class _FakeTokenizer:
