@@ -192,7 +192,7 @@ def test_activation_must_be_null_or_omitted(scheme):
     resolved = resolve(QuantSpec(weight=scheme.name, activation=None))
     assert resolved is not None and resolved[-1] is scheme.method
     assert resolved[3].activation is None
-    with pytest.raises(ValueError, match="activation override"):
+    with pytest.raises(NotImplementedError, match="weight-only"):
         resolve(QuantSpec(weight=scheme.name, activation=kFp8DynamicTokenSym))
 
 
@@ -253,7 +253,9 @@ def test_lm_head_only_weight_is_rejected_on_linear_layers(scheme, source):
 
 def test_unsupported_lm_head_key_is_rejected():
     config = OnlineQuantizationConfig(
-        QuantizationConfigArgs(targets={"lm_head": QuantSpec(weight="mxfp4")})
+        QuantizationConfigArgs(
+            targets={"lm_head": QuantSpec(weight="fp8_per_tensor_dynamic")}
+        )
     )
     with pytest.raises(ValueError, match="not supported"):
         config.resolve_quant_method_cls(ParallelLMHead, "lm_head")
