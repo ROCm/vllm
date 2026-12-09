@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Correctness of the RDNA3.5 gated delta net kernel (csrc/rocm/gdn_chunked.cu)."""
+"""Correctness of the RDNA3.5 gated delta net kernel.
 
-import contextlib
+The kernel under test is `csrc/rocm/rdna35_gdn_chunked.cu`.
+"""
+
 import math
 
 import pytest
@@ -13,7 +15,7 @@ from vllm.platforms import current_platform
 
 if not current_platform.is_rocm():
     pytest.skip(
-        reason="gdn_chunked is a ROCm kernel.",
+        reason="rdna35_gdn_chunked is a ROCm kernel.",
         allow_module_level=True,
     )
 
@@ -21,12 +23,17 @@ from vllm.platforms.rocm import on_gfx115x  # noqa: E402
 
 if not on_gfx115x():
     pytest.skip(
-        reason="gdn_chunked is RDNA3.5 only.",
+        reason="rdna35_gdn_chunked is RDNA3.5 only.",
         allow_module_level=True,
     )
 
-import vllm.envs as envs  # noqa: E402
-import vllm.third_party.flash_linear_attention.ops.chunk_rocm as chunk_rocm  # noqa: E402
+from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (  # noqa: E402
+    ChunkGatedDeltaRule,
+)
+from vllm.model_executor.layers.mamba.ops.hip_gdn_chunk import (  # noqa: E402
+    chunk_gdn_hip_fwd,
+    is_hip_gdn_supported,
+)
 from vllm.third_party.flash_linear_attention.ops import (  # noqa: E402
     chunk_gated_delta_rule,
 )
@@ -41,33 +48,17 @@ def test_op_is_registered():
     every test below would still pass.
     """
     assert hasattr(torch.ops, "_rocm_C")
-    assert hasattr(torch.ops._rocm_C, "gdn_chunked")
+    assert hasattr(torch.ops._rocm_C, "rdna35_gdn_chunked")
 
 
-@contextlib.contextmanager
-def _accelerated_paths_disabled():
-    """Force ``chunk_gated_delta_rule`` onto the Triton kernels."""
-    saved_hip = envs.VLLM_GDN_HIP
-    envs.VLLM_GDN_HIP = False
-    chunk_rocm._available.cache_clear()
-    # If this ever stops taking effect the reference below becomes the kernel
-    # under test, and every comparison passes by construction.
-    assert not chunk_rocm._available()
-    saved_fused = None
-    try:
-        import vllm.third_party.flash_linear_attention.ops.chunk_fused as chunk_fused
+def _hip_prefill(**kwargs):
+    """The HIP backend's prefill entry point, as the model layer calls it.
 
-        saved_fused = chunk_fused._ENABLED
-        chunk_fused._ENABLED = False
-    except ImportError:
-        chunk_fused = None
-    try:
-        yield
-    finally:
-        envs.VLLM_GDN_HIP = saved_hip
-        chunk_rocm._available.cache_clear()
-        if chunk_fused is not None:
-            chunk_fused._ENABLED = saved_fused
+    ``forward_hip`` falls back to Triton on an unsupported call, which would
+    make every comparison against Triton pass by construction.
+    """
+    assert is_hip_gdn_supported(kwargs["q"], kwargs["v"], kwargs["cu_seqlens"])
+    return ChunkGatedDeltaRule.forward_hip(None, **kwargs)
 
 
 def _make_inputs(
@@ -126,24 +117,25 @@ def _rel_rms(got: torch.Tensor, ref: torch.Tensor) -> float:
     return ((got32 - ref32).pow(2).mean().sqrt() / denom).item()
 
 
-def _run_both(q, k, v, g, beta, initial_state, cu_seqlens):
+def _run_both(q, k, v, g, beta, initial_state, cu_seqlens, output_final_state=True):
     common = dict(
         q=q,
         k=k,
         v=v,
         g=g,
         beta=beta,
-        output_final_state=True,
+        output_final_state=output_final_state,
         cu_seqlens=cu_seqlens,
         use_qk_l2norm_in_kernel=False,
     )
-    with _accelerated_paths_disabled():
-        ref = chunk_gated_delta_rule(initial_state=initial_state.clone(), **common)
-    got = chunk_gated_delta_rule(initial_state=initial_state.clone(), **common)
+    state = None if initial_state is None else initial_state.clone()
+    ref = chunk_gated_delta_rule(initial_state=state, **common)
+    state = None if initial_state is None else initial_state.clone()
+    got = _hip_prefill(initial_state=state, **common)
     return got, ref
 
 
-@pytest.mark.parametrize("gqa_ratio", [1, 2, 4])
+@pytest.mark.parametrize("gqa_ratio", [1, 2, 3, 4])
 @pytest.mark.parametrize(
     "seq_lens",
     [
@@ -164,6 +156,168 @@ def test_matches_triton_chain(gqa_ratio, seq_lens):
     # Both paths are bf16 end to end, so they agree only to bf16 precision.
     assert _rel_rms(o, ref_o) < 2e-2
     assert _rel_rms(state, ref_state) < 2e-2
+
+
+@torch.inference_mode()
+def test_none_initial_state_matches_zeros():
+    """``initial_state=None`` must behave like an explicit zero state."""
+    q, k, v, g, beta, initial_state, cu_seqlens = _make_inputs(
+        [300, 64], num_k_heads=8, gqa_ratio=2
+    )
+    (o_none, state_none), _ = _run_both(q, k, v, g, beta, None, cu_seqlens)
+    (o_zero, state_zero), _ = _run_both(
+        q, k, v, g, beta, torch.zeros_like(initial_state), cu_seqlens
+    )
+    torch.testing.assert_close(o_none, o_zero)
+    torch.testing.assert_close(state_none, state_zero)
+
+
+@torch.inference_mode()
+def test_output_final_state_false_returns_none():
+    """Suppressing the final state must not change the output."""
+    q, k, v, g, beta, initial_state, cu_seqlens = _make_inputs(
+        [300, 64], num_k_heads=8, gqa_ratio=2
+    )
+    (o_with, _), _ = _run_both(q, k, v, g, beta, initial_state, cu_seqlens)
+    (o_without, state_without), _ = _run_both(
+        q, k, v, g, beta, initial_state, cu_seqlens, output_final_state=False
+    )
+    assert state_without is None
+    torch.testing.assert_close(o_with, o_without)
+
+
+@pytest.mark.parametrize("split", [32, 33])
+@torch.inference_mode()
+def test_continuation_split_matches_monolithic(split):
+    """Continuations preserve outputs across aligned and unaligned splits."""
+    total = 97
+    q, k, v, g, beta, initial_state, cu_seqlens = _make_inputs(
+        [total], num_k_heads=8, gqa_ratio=2
+    )
+    common = dict(use_qk_l2norm_in_kernel=False, output_final_state=True)
+
+    o_mono, state_mono = _hip_prefill(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        initial_state=initial_state.clone(),
+        cu_seqlens=cu_seqlens,
+        **common,
+    )
+
+    state_before = initial_state.clone()
+    prefix_cu = torch.tensor([0, split], device="cuda", dtype=torch.int32)
+    o1, state1 = _hip_prefill(
+        q=q[:, :split],
+        k=k[:, :split],
+        v=v[:, :split],
+        g=g[:, :split],
+        beta=beta[:, :split],
+        initial_state=initial_state,
+        cu_seqlens=prefix_cu,
+        **common,
+    )
+    assert torch.equal(initial_state, state_before), "initial state must not mutate"
+
+    suffix_cu = torch.tensor([0, total - split], device="cuda", dtype=torch.int32)
+    o2, state2 = _hip_prefill(
+        q=q[:, split:],
+        k=k[:, split:],
+        v=v[:, split:],
+        g=g[:, split:],
+        beta=beta[:, split:],
+        initial_state=state1,
+        cu_seqlens=suffix_cu,
+        **common,
+    )
+
+    o_split = torch.cat([o1, o2], dim=1)
+    assert _rel_rms(o_split, o_mono) < 1e-3
+    assert _rel_rms(state2, state_mono) < 1e-3
+
+
+@pytest.mark.parametrize(
+    "gate,beta_value", [(0.0, 1.0), (-0.0003, 0.9997), (-4.0, 0.0)]
+)
+@torch.inference_mode()
+def test_adversarial_gate_beta_matches_fp64_reference(gate, beta_value):
+    """Correlated keys and gate extremes agree with a token-wise reference."""
+    torch.manual_seed(0)
+    total, num_k_heads, gqa_ratio = 65, 2, 3
+    num_v_heads = num_k_heads * gqa_ratio
+    cu_seqlens = torch.tensor([0, total], device="cuda", dtype=torch.int32)
+    dtype = torch.bfloat16
+
+    base = F.normalize(
+        torch.randn(1, 1, num_k_heads, HEAD_DIM, device="cuda"), p=2, dim=-1
+    )
+    noise = 0.02 * torch.randn(1, total, num_k_heads, HEAD_DIM, device="cuda")
+    k = F.normalize((base + noise).to(dtype), p=2, dim=-1)
+    q = F.normalize(
+        torch.randn(1, total, num_k_heads, HEAD_DIM, device="cuda", dtype=dtype),
+        p=2,
+        dim=-1,
+    )
+    v = torch.randn(1, total, num_v_heads, HEAD_DIM, device="cuda", dtype=dtype)
+    beta = torch.full((1, total, num_v_heads), beta_value, device="cuda")
+    g = torch.full((1, total, num_v_heads), gate, device="cuda")
+    initial_state = (
+        torch.randn(1, num_v_heads, HEAD_DIM, HEAD_DIM, device="cuda") * 0.05
+    )
+    scale = HEAD_DIM**-0.5
+
+    o, final_state = chunk_gdn_hip_fwd(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        scale=scale,
+        initial_state=initial_state,
+        cu_seqlens=cu_seqlens,
+    )
+    assert torch.isfinite(o).all()
+    assert torch.isfinite(final_state).all()
+
+    ref_o, ref_state = _reference_delta_rule_fp64(
+        q, k, v, g, beta, initial_state, cu_seqlens, scale
+    )
+    torch.testing.assert_close(o.double(), ref_o, rtol=1e-2, atol=1e-5)
+    torch.testing.assert_close(final_state.double(), ref_state, rtol=1e-3, atol=1e-5)
+
+
+def _reference_delta_rule_fp64(q, k, v, g, beta, initial_state, cu_seqlens, scale):
+    """Independent per-token fp64 recurrence; deliberately not the kernel path."""
+    num_seqs = len(cu_seqlens) - 1
+    num_v_heads, head_dim = v.shape[-2], v.shape[-1]
+    num_k_heads = q.shape[-2]
+    gqa = num_v_heads // num_k_heads
+    q64, k64, v64, g64, beta64 = (t.double() for t in (q, k, v, g, beta))
+    o = torch.zeros_like(v, dtype=torch.float64)
+    final_state = torch.zeros(
+        num_seqs, num_v_heads, head_dim, head_dim, dtype=torch.float64, device=v.device
+    )
+    for s in range(num_seqs):
+        start, end = int(cu_seqlens[s]), int(cu_seqlens[s + 1])
+        for hv in range(num_v_heads):
+            h = (
+                initial_state[s, hv].double()
+                if initial_state is not None
+                else v.new_zeros(head_dim, head_dim, dtype=torch.float64)
+            )
+            hk = hv // gqa
+            for t in range(start, end):
+                qt = q64[0, t, hk] * scale
+                kt = k64[0, t, hk]
+                vt = v64[0, t, hv]
+                h = h * g64[0, t, hv].exp()
+                v_tilde = (vt - h @ kt) * beta64[0, t, hv]
+                h = h + torch.outer(v_tilde, kt)
+                o[0, t, hv] = h @ qt
+            final_state[s, hv] = h
+    return o, final_state
 
 
 @pytest.mark.parametrize("gqa_ratio", [1, 3])
@@ -204,8 +358,6 @@ def test_initial_state_dtypes(state_dtype):
 @torch.inference_mode()
 def test_core_attn_out_aliasing():
     """``out`` is a view into a caller-owned buffer; it must not overrun it."""
-    from vllm.third_party.flash_linear_attention.ops.chunk_rocm import chunk_gdn_hip_fwd
-
     q, k, v, g, beta, initial_state, cu_seqlens = _make_inputs(
         [300], num_k_heads=8, gqa_ratio=2
     )
@@ -248,7 +400,7 @@ def test_opcheck():
     out = torch.empty_like(v).squeeze(0)
     final_state = q.new_empty(1, v.shape[-2], HEAD_DIM, HEAD_DIM, dtype=torch.float32)
     torch.library.opcheck(
-        torch.ops._rocm_C.gdn_chunked,
+        torch.ops._rocm_C.rdna35_gdn_chunked,
         (
             q.squeeze(0),
             k.squeeze(0),
@@ -267,10 +419,6 @@ def test_opcheck():
 @torch.inference_mode()
 def test_declines_unsupported():
     """The gate must decline every case the kernel asserts on."""
-    from vllm.third_party.flash_linear_attention.ops.chunk_rocm import (
-        is_hip_gdn_supported,
-    )
-
     q, _, v, _, _, _, cu_seqlens = _make_inputs([64], num_k_heads=8, gqa_ratio=2)
 
     assert is_hip_gdn_supported(q, v, cu_seqlens)

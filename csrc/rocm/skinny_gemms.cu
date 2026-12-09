@@ -430,6 +430,7 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
   using scalar8 =
       __attribute__((__vector_size__((A_CHUNK / 2) * sizeof(float)))) float;
   using half4 = __attribute__((__vector_size__(4 * sizeof(__bf16)))) __bf16;
+  using floatx4 = __attribute__((__vector_size__(4 * sizeof(float)))) float;
   union bigType {
     scalar_t h[A_CHUNK];
     float f[A_CHUNK / 2];
@@ -503,7 +504,7 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
     // are being worked on by each wave.
     //----------------------------------------------------
     float sum[N][YTILE] = {};
-    scalar8 sum4[N][YTILE] = {};
+    floatx4 sum4[N][YTILE] = {};
 
     for (uint32_t k1 = 0; k1 < K; k1 += THRDS * A_CHUNK * UNRL) {
       bigType bigA[N][UNRL] = {};
@@ -687,6 +688,7 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
   using scalar8 =
       __attribute__((__vector_size__((A_CHUNK / 2) * sizeof(float)))) float;
   using half4 = __attribute__((__vector_size__(4 * sizeof(__bf16)))) __bf16;
+  using floatx4 = __attribute__((__vector_size__(4 * sizeof(float)))) float;
   union bigType {
     scalar_t h[A_CHUNK];
     float f[A_CHUNK / 2];
@@ -733,7 +735,7 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
 
   while (m < M) {
     float sum[N][YTILE] = {};
-    scalar8 sum4[N][YTILE] = {};
+    floatx4 sum4[N][YTILE] = {};
 
     for (uint32_t k1 = 0; k1 < K; k1 += THRDS * A_CHUNK * UNRL) {
       bigType bigA[N][UNRL] = {};
@@ -920,6 +922,7 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
   using scalar8 =
       __attribute__((__vector_size__((A_CHUNK / 2) * sizeof(float)))) float;
   using half4 = __attribute__((__vector_size__(4 * sizeof(__bf16)))) __bf16;
+  using floatx4 = __attribute__((__vector_size__(4 * sizeof(float)))) float;
   union bigType {
     scalar_t h[A_CHUNK];
     float f[A_CHUNK / 2];
@@ -1030,7 +1033,7 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
     // are being worked on by each wave.
     //----------------------------------------------------
     float sum[N][YTILE] = {};
-    scalar8 sum4[N][YTILE] = {};
+    floatx4 sum4[N][YTILE] = {};
 
     //----------------------------------------------------
     // Fetch weight matrix B in interleaved K-split!
