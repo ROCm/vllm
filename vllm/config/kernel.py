@@ -359,6 +359,12 @@ class KernelConfig:
     and shared-expert gate_up) runs as one merged aiter Gluon GEMM with the SiTU
     epilogue for batches of up to 16 tokens, as gfx950 does with hipBLASLt."""
 
+    rocm_latent_moe_routed_first: bool = False
+    """If True, the Kimi-K3 ROCm latent MoE captures its routed experts before the
+    aux-stream shared experts (same fork point and kernels), so HIP graph replay
+    keeps the routed chain on the launch queue and the cross-queue fork/join hops
+    land on the shorter shared branch instead of the critical path."""
+
     rocm_fused_dsa_prologue: bool = False
     """If True, on gfx1250 the Kimi-K3 MXFP4 DSA indexer runs its key LayerNorm,
     key quant + cache write, query quant and head weights as one Triton launch
