@@ -7,7 +7,7 @@ ARG TORCHVISION_VERSION=0.28.0+rocm10.3.0a20261203
 ARG TORCHAUDIO_VERSION=2.11.0.3+rocm10.3.0a20261203
 ARG TRITON_VERSION=3.9.0+git0a6e13e6.rocm10.3.0a20261203
 ARG TRITON_REPO="https://github.com/ROCm/triton.git"
-ARG TRITON_STRICT_COMMIT="65ee8992f31b2cfdd57914a1080364c068ac9d06"
+ARG TRITON_COMMIT="0a6e13e6e31f18fa75a17ac72dee0dd1bcb507b8"
 ARG HSA_DISABLE_GFX12_STRICT=""
 ARG FA_BRANCH="4a948e9c"
 ARG FA_REPO="https://github.com/Dao-AILab/flash-attention.git"
@@ -239,20 +239,21 @@ RUN mkdir -p /app/install \
 ###
 ### Triton Build
 ###
-# Triton release_for_aiter (TRITON_STRICT_COMMIT); a detached checkout plus the suffix gives
-# 3.9.0+git<hash8>.rocm<sdk>, which replaces the triton the nightly torch pins. The patch narrows Triton's
+# The patch narrows Triton's
 # gfx1250-strict WMMA gate to the instructions the A0 lacks (16x16x128 fp8/bf8, scaled f4): stock
 # Triton also gates f16/bf16 16x16x32, fp8/bf8 16x16x64 and iu8 16x16x64, so AITER's gfx1250 Gluon
 # kernels fail to compile and plain tl.dot falls back to the K=4 f32 WMMA.
 FROM base AS build_triton
 ARG TRITON_REPO
-ARG TRITON_STRICT_COMMIT
+ARG TRITON_COMMIT
 ARG ROCM_SDK_VERSION
 COPY docker/triton_gfx1250_strict_wmma.patch /tmp/triton_wmma.patch
 RUN --mount=type=cache,target=/root/.cache/pip \
-    mkdir -p /app/install \
+    --mount=type=cache,target=/root/.triton \
+    printf 'retry = 5\nretry-all-errors\nretry-delay = 10\n' > /root/.curlrc \
+    && mkdir -p /app/install \
     && git clone --filter=blob:none ${TRITON_REPO} triton \
-    && cd triton && git checkout -q ${TRITON_STRICT_COMMIT} \
+    && cd triton && git checkout -q ${TRITON_COMMIT} \
     && git apply --verbose /tmp/triton_wmma.patch \
     && ! grep -n 'kWmmaRestrictedInstsFeature' third_party/amd/lib/TritonAMDGPUTransforms/WmmaGroup.cpp \
          | grep -qE '16x16x32|16x16x64|iu8' \
