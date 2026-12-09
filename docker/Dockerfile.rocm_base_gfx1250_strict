@@ -5,15 +5,13 @@ ARG PYTHON_VERSION=3.14
 ARG TORCH_VERSION=2.13.0+rocm10.3.0a20261203
 ARG TORCHVISION_VERSION=0.28.0+rocm10.3.0a20261203
 ARG TORCHAUDIO_VERSION=2.11.0.3+rocm10.3.0a20261203
-ARG TRITON_BRANCH="0a6e13e6" # release/internal/3.9.x as of 10/22/2026
 ARG TRITON_VERSION=3.9.0+git0a6e13e6.rocm10.3.0a20261203
 ARG TRITON_REPO="https://github.com/ROCm/triton.git"
 ARG TRITON_STRICT_COMMIT="65ee8992f31b2cfdd57914a1080364c068ac9d06"
-ARG TRITON_FROM_SOURCE=0
 ARG HSA_DISABLE_GFX12_STRICT=""
 ARG FA_BRANCH="4a948e9c"
 ARG FA_REPO="https://github.com/Dao-AILab/flash-attention.git"
-ARG AITER_BRANCH="v0.1.29.post1"
+ARG AITER_BRANCH="rasmith/gfx1250-strict"
 ARG AITER_PREBUILD_KERNELS=1
 ARG AITER_REPO="https://github.com/ROCm/aiter.git"
 ARG MORI_BRANCH="v1.2.5"
@@ -239,10 +237,10 @@ RUN mkdir -p /app/install \
 
 
 ###
-### gfx1250-strict builds (each builds nothing unless PYTORCH_ROCM_ARCH has a -strict arch)
+### Triton Build
 ###
 # Triton release_for_aiter (TRITON_STRICT_COMMIT); a detached checkout plus the suffix gives
-# 3.9.0+git<hash8>.rocm<sdk> (the nightly torch has no triton pin). The patch narrows Triton's
+# 3.9.0+git<hash8>.rocm<sdk>, which replaces the triton the nightly torch pins. The patch narrows Triton's
 # gfx1250-strict WMMA gate to the instructions the A0 lacks (16x16x128 fp8/bf8, scaled f4): stock
 # Triton also gates f16/bf16 16x16x32, fp8/bf8 16x16x64 and iu8 16x16x64, so AITER's gfx1250 Gluon
 # kernels fail to compile and plain tl.dot falls back to the K=4 f32 WMMA.
@@ -250,14 +248,9 @@ FROM base AS build_triton
 ARG TRITON_REPO
 ARG TRITON_STRICT_COMMIT
 ARG ROCM_SDK_VERSION
-ARG TRITON_FROM_SOURCE
 COPY docker/triton_gfx1250_strict_wmma.patch /tmp/triton_wmma.patch
 RUN --mount=type=cache,target=/root/.cache/pip \
     mkdir -p /app/install \
-    && if [ "${TRITON_FROM_SOURCE}" != "1" ]; then \
-        echo "TRITON_FROM_SOURCE != 1; keeping the nightly's triton"; exit 0; fi \
-    && if ! echo "${PYTORCH_ROCM_ARCH}" | tr ';' '\n' | grep -q -- '-strict$'; then \
-        echo "No -strict arch in PYTORCH_ROCM_ARCH; keeping the release triton"; exit 0; fi \
     && git clone --filter=blob:none ${TRITON_REPO} triton \
     && cd triton && git checkout -q ${TRITON_STRICT_COMMIT} \
     && git apply --verbose /tmp/triton_wmma.patch \
@@ -324,17 +317,15 @@ RUN --mount=type=bind,from=build_aiter,src=/app/install/,target=/install \
     cp /install/*.whl /app/debs
 RUN --mount=type=bind,from=build_amdsmi,src=/app/install/,target=/install \
     cp /install/*.whl /app/debs
-# gfx1250-strict: the source-built triton, when there is one, replaces TheRock's below.
+# The source-built triton replaces the one TheRock's torch pins.
 RUN --mount=type=bind,from=build_triton,src=/app/install/,target=/triton \
-    for w in /triton/*.whl; do [ -f "$w" ] && cp "$w" /app/debs; done; true
-# The wheel index also serves TheRock's torch and the triton it pins.
+    cp /triton/*.whl /app/debs
+# The wheel index also serves TheRock's torch.
 ARG TORCH_VERSION
-ARG TRITON_VERSION
 ARG ROCM_RELEASE_WHEELS_MULTIARCH_URL
 RUN --mount=type=cache,target=/root/.cache/pip \
     pkgs=""; \
     ls /app/debs/torch-*.whl >/dev/null 2>&1 || pkgs="$pkgs torch==${TORCH_VERSION}"; \
-    ls /app/debs/triton-*.whl >/dev/null 2>&1 || pkgs="$pkgs triton==${TRITON_VERSION}"; \
     if [ -n "$pkgs" ]; then pip download --no-deps --dest /app/debs \
         --index-url ${ROCM_RELEASE_WHEELS_MULTIARCH_URL} $pkgs; fi \
     && ls -l /app/debs
@@ -343,7 +334,6 @@ FROM scratch AS wheels
 COPY --from=wheels-build /app/debs /
 
 FROM base AS final
-ARG TRITON_VERSION
 LABEL ai.vllm.rocm.variant=rocm103
 
 # torch 2.13 implicitly attaches rocprofiler-sdk; its queue interposition hangs at HSA
@@ -360,17 +350,13 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends libgrpc++1 libprotobuf23 \
     && rm -rf /var/lib/apt/lists/*
 
-# gfx1250-strict: replace the nightly's triton with build_triton's, when it built one. Same version
-# string, so --force-reinstall; --no-deps keeps everything else as installed. torch and torchvision
+# Replace the nightly's triton (the one torch pins) with build_triton's, whatever the two version
+# strings; --no-deps keeps everything else as installed. torch and torchvision
 # are not rebuilt on 10.3: their gfx1250 device packages already carry the gfx1250-strict kpacks.
 RUN --mount=type=bind,from=build_triton,src=/app/install,target=/s/triton \
     --mount=type=cache,target=/root/.cache/pip \
-    set -eux; \
-    for w in /s/triton/*.whl; do \
-        if [ -f "$w" ]; then pip install --no-deps --force-reinstall "$w"; fi; \
-    done; \
-    if ls /s/triton/*.whl >/dev/null 2>&1; then \
-        pip show triton | awk '/^Version:/ {print $2}' > /etc/gfx1250-strict-triton-version; fi
+    pip install --no-deps --force-reinstall /s/triton/*.whl \
+    && pip show triton | awk '/^Version:/ {print $2}' > /etc/triton-source-version
 
 RUN --mount=type=bind,from=build_fa,src=/app/install,target=/i/fa \
     --mount=type=bind,from=build_aiter,src=/app/install,target=/i/aiter \
@@ -379,7 +365,7 @@ RUN --mount=type=bind,from=build_fa,src=/app/install,target=/i/fa \
     --mount=type=cache,target=/root/.cache/pip \
     pip install /i/*/*.whl \
     && ! pip check 2>&1 | grep -iE '^(torch|triton) ' \
-    && test "$(pip show triton | awk '/^Version:/ {print $2}')" = "$(cat /etc/gfx1250-strict-triton-version 2>/dev/null || echo ${TRITON_VERSION})" \
+    && test "$(pip show triton | awk '/^Version:/ {print $2}')" = "$(cat /etc/triton-source-version)" \
     # Create a constraints file to protect the versions we need, especially
     # triton, requirements will try to reinstall repeatedly.
     && pip list --format=freeze \
@@ -413,7 +399,6 @@ ARG AITER_BRANCH
 ARG AITER_REPO
 ARG MORI_BRANCH
 ARG MORI_REPO
-ARG TRITON_VERSION
 RUN echo "BASE_IMAGE: ${BASE_IMAGE}" > /app/versions.txt \
     && echo "PYTHON_VERSION: ${PYTHON_VERSION}" >> /app/versions.txt \
     && echo "ROCM_SDK_VERSION: ${ROCM_SDK_VERSION}" >> /app/versions.txt \
