@@ -187,6 +187,7 @@ class ModelConfig:
     - "deepseek_v41" will use the DeepSeek V4.1 prompt encoder.
     - "kimi_k3" will always use the "hf" tokenizer but render chat prompts
       with Kimi K3's Python XTML encoding instead of a Jinja template.
+    - "qwen4" uses the checkpoint's native Qwen4 segment-based chat encoder.
     - "glm5_next" uses the "hf" tokenizer and renderer on the Python frontend;
       the Rust frontend renders GLM-5.3 and GLM-5.3-Flash prompts natively,
       and selects this under "auto" for the `glm5_next` model type
@@ -773,6 +774,8 @@ class ModelConfig:
                 self.tokenizer_mode = "kimi_audio"
             elif arch == "KimiK3ForConditionalGeneration":
                 self.tokenizer_mode = "kimi_k3"
+            elif arch == "Qwen4MoeForConditionalGeneration":
+                self.tokenizer_mode = "qwen4"
             elif arch == "DeepseekV32ForCausalLM":
                 self.tokenizer_mode = "deepseek_v32"
             elif arch in (
