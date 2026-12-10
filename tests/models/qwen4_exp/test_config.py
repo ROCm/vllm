@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import json
 from importlib import import_module
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -9,11 +10,12 @@ import pytest
 import torch
 from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
 
-from vllm.config import CacheConfig, ParallelConfig
+from vllm.config import CacheConfig, ModelConfig, ParallelConfig
 from vllm.config.speculative import SpeculativeConfig
 from vllm.model_executor.layers.quantization.compressed_tensors.utils import (
     should_ignore_layer,
 )
+from vllm.model_executor.model_loader.utils import get_model_architecture
 from vllm.model_executor.models.config import (
     Qwen4ExpForConditionalGenerationConfig,
 )
@@ -53,6 +55,31 @@ def _text_config(**kwargs) -> Qwen4ExpTextConfig:
     }
     values.update(kwargs)
     return Qwen4ExpTextConfig(**values)
+
+
+def test_qwen4_moe_checkpoint_config_loads(tmp_path) -> None:
+    """A `qwen4_moe` config.json with nested text/vision configs loads through
+    ModelConfig and resolves to the Qwen4 MoE architecture, tokenizer mode and
+    model implementation."""
+    text_config = _text_config(ple_layer_ids=[]).to_dict()
+    config = {
+        "model_type": "qwen4_moe",
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "text_config": {**text_config, "model_type": "qwen4_moe_text"},
+        "vision_config": {"model_type": "qwen4_moe_vision"},
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+
+    model_config = ModelConfig(str(tmp_path), skip_tokenizer_init=True)
+
+    assert model_config.hf_config.model_type == "qwen4_exp"
+    assert model_config.hf_text_config.num_hidden_layers == 2
+    assert model_config.architecture == "Qwen4MoeForConditionalGeneration"
+    assert model_config.tokenizer_mode == "qwen4"
+    model_cls, arch = get_model_architecture(model_config)
+    assert arch == "Qwen4MoeForConditionalGeneration"
+    qwen4_exp = import_module("vllm.models.qwen4_exp")
+    assert model_cls is qwen4_exp.Qwen4ExpForConditionalGeneration
 
 
 def test_moe_sp_rejects_pipeline_parallel() -> None:
@@ -211,6 +238,56 @@ def test_qwen4_exp_mtp_remaps_quark_layer_names(backend: str) -> None:
         "mtp.layers.48.mlp.experts", RoutedExperts
     )
     assert method_cls is UnquantizedFusedMoEMethod
+
+
+@spawn_new_process_for_each_test
+def test_qwen4_exp_mtp_remaps_compressed_tensors_ignore_names() -> None:
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
+        CompressedTensorsConfig,
+    )
+
+    mtp_module = import_module("vllm.models.qwen4_exp.amd.mtp")
+
+    # compressed-tensors keeps its exclusions in `ignore`, which the
+    # `ignored_layers` remap does not see.
+    mtp_regex = r"re:^mtp\.(?!.*\.experts\.).*"
+    checkpoint_config = {
+        "quant_method": "compressed-tensors",
+        "format": "pack-quantized",
+        "config_groups": {
+            "group_0": {
+                "targets": ["Linear"],
+                "weights": {
+                    "num_bits": 4,
+                    "type": "int",
+                    "symmetric": True,
+                    "group_size": 128,
+                    "strategy": "group",
+                    "dynamic": False,
+                },
+                "format": "pack-quantized",
+            }
+        },
+        "ignore": ["lm_head", "mtp.layers.0.mlp.shared_expert.gate_proj", mtp_regex],
+    }
+    vllm_config = SimpleNamespace(
+        speculative_config=SimpleNamespace(draft_model_config=object())
+    )
+    with (
+        patch.object(
+            mtp_module,
+            "get_draft_quant_config",
+            return_value=CompressedTensorsConfig.from_config(checkpoint_config),
+        ),
+        patch.object(mtp_module, "replace", return_value=SimpleNamespace()),
+    ):
+        draft_config = mtp_module._make_draft_vllm_config(vllm_config, 40, 1)
+
+    assert draft_config.quant_config.ignore == [
+        "lm_head",
+        "mtp.layers.40.mlp.shared_expert.gate_proj",
+        mtp_regex,
+    ]
 
 
 @pytest.mark.parametrize("wrapped_config", [False, True])

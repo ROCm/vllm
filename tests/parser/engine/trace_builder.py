@@ -46,6 +46,7 @@ from vllm.parser.engine.registered_adapters import (
     NemotronV3Parser,
     Plamo3Parser,
     Qwen3Parser,
+    Qwen4Parser,
     RippleParser,
     SeedOssParser,
     Step3p5Parser,
@@ -463,6 +464,12 @@ def _build_step3p5(scenario: Scenario, validate: bool = True) -> Sample:
         parser_cls=Step3p5Parser,
         strip_trailing_ws=True,
         validate=validate,
+    )
+
+
+def _build_qwen4(scenario: Scenario, validate: bool = True) -> Sample:
+    return _build_qwen3(
+        scenario, name="qwen4", parser_cls=Qwen4Parser, validate=validate
     )
 
 
@@ -1395,6 +1402,7 @@ _BUILDERS: dict[str, Any] = {
     "glm47_moe": _build_glm47_moe,
     "kimi_k2": _build_kimi_k2,
     "qwen3": _build_qwen3,
+    "qwen4": _build_qwen4,
     "mimo": _build_mimo,
     "step3p5": _build_step3p5,
     "inkling": _build_inkling,

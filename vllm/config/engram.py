@@ -17,6 +17,7 @@ _NGRAM_LAYER_FIELDS = {
     "DeepseekV41ForCausalLM": "engram_layer_ids",
     "Qwen4ExpForCausalLM": "ple_layer_ids",
     "Qwen4ExpForConditionalGeneration": "ple_layer_ids",
+    "Qwen4MoeForConditionalGeneration": "ple_layer_ids",
 }
 
 
