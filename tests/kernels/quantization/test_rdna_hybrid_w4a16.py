@@ -1097,7 +1097,7 @@ def test_hip_skinny_wvSplitK_int4_g_rejects_per_channel_with_zero_points():
 
     set_random_seed(0)
     K, N = 256, 256
-    a = (0.25 * torch.randn((8, K), device=device, dtype=torch.float16)).to(
+    a = (0.25 * torch.randn((1, K), device=device, dtype=torch.float16)).to(
         torch.float16
     )
     w_int4_nk = torch.randint(0, 16, (N, K), device=device, dtype=torch.int32)
