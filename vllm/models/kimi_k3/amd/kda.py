@@ -20,6 +20,9 @@ from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     RowParallelLinear,
 )
+from vllm.model_executor.layers.mamba.abstract import (
+    get_mamba_num_speculative_blocks,
+)
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
 
 # Generic KDA helpers, shared with Kimi-Linear. They are neither ROCm- nor
@@ -225,6 +228,13 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         # spec-only and mixed-batch verifies, align commit) reads one layout
         self.kda_replay_config = (
             {"BV": self.head_dim, "num_warps": 4} if self.use_kda_replay else None
+        )
+        # one spec block per group: the replay records sit packed in it
+        self.kda_replay_extra = (
+            {"packed_records": True}
+            if self.use_kda_replay
+            and get_mamba_num_speculative_blocks(vllm_config) < self.num_spec
+            else {}
         )
         decode_conv1d_weight = None
         if use_hip_decode or self.use_aiter_decode:
@@ -509,6 +519,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                 out=core_attn_out[:, :n_spec],
                 cache_state_updates=self.use_kda_replay,
                 config=self.kda_replay_config,
+                **self.kda_replay_extra,
             )
             return
 
@@ -649,6 +660,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                     cache_state_updates=True,
                     config=self.kda_replay_config,
                     out=spec_out,
+                    **self.kda_replay_extra,
                 )
             else:
                 core_attn_out_spec, _ = fused_recurrent_kda(

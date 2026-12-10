@@ -5237,6 +5237,7 @@ class rocm_aiter_ops:
         out: torch.Tensor,
         cache_state_updates: bool = False,
         config: dict | None = None,
+        packed_records: bool = False,
     ) -> None:
         from aiter.ops.triton.attention.kda import fused_recurrent_kda
 
@@ -5265,6 +5266,7 @@ class rocm_aiter_ops:
             out=out,
             cache_state_updates=cache_state_updates,
             config=config,
+            **({"packed_records": True} if packed_records else {}),
         )
 
     @staticmethod

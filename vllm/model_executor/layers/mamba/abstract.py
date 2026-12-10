@@ -125,6 +125,13 @@ def get_mamba_num_speculative_blocks(vllm_config: VllmConfig) -> int:
     cc = vllm_config.cache_config
     if cc.use_replayssm and not (cc.use_kda_recoverssm and current_platform.is_rocm()):
         return 0
+    # Opt-in: the records packed into one slot (AITER packed_records).
+    if (
+        cc.use_kda_recoverssm
+        and current_platform.is_rocm()
+        and (vllm_config.additional_config or {}).get("kda_packed_replay_records")
+    ):
+        return min(1, vllm_config.num_speculative_tokens)
     return vllm_config.num_speculative_tokens
 
 

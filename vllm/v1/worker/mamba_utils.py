@@ -665,6 +665,7 @@ def kda_replay_commit_align_kernel(
     NUM_SPEC: tl.constexpr,
     V: tl.constexpr,
     K: tl.constexpr,
+    PACKED: tl.constexpr = False,
 ):
     """Turn KDA ReplaySSM records into real states where align mode needs them.
 
@@ -677,6 +678,7 @@ def kda_replay_commit_align_kernel(
       final state in slot 0 and identity records in slots 1..na-1, so both the
       next verify's replay and the generic pre-copy (temporal bias 0) see
       that state.
+    PACKED: every record sits in slot 1, token j at (j - 1) * (2K + V).
     Grid: (num_reqs, num_states, HV); one program owns one head of one layer.
     """
     batch_idx = tl.program_id(0)
@@ -714,6 +716,8 @@ def kda_replay_commit_align_kernel(
     base = tl.load(state_base_addrs_ptr + state_idx).to(tl.pointer_type(tl.float32))
     block_stride = tl.load(state_block_strides_ptr + state_idx) // 4
     head = i_hv * V * K
+    rec_col: tl.constexpr = 1 if PACKED else NUM_SPEC
+    rec_size: tl.constexpr = 2 * K + V if PACKED else 0
     off_k = tl.arange(0, K)
     off_v = tl.arange(0, V)
     off_s = off_v[:, None] * K + off_k[None, :]
@@ -725,7 +729,12 @@ def kda_replay_commit_align_kernel(
         tl.store(dest + off_s, S)
     num_replay = tl.where(materialize, num_accepted - 1, j_b)
     for j in range(1, num_replay + 1):
-        rec = base + tl.load(bt + j).to(tl.int64) * block_stride + head
+        rec = (
+            base
+            + tl.load(bt + tl.minimum(j, rec_col)).to(tl.int64) * block_stride
+            + head
+            + (j - 1) * rec_size
+        )
         a = tl.load(rec + off_k)
         k = tl.load(rec + K + off_k)
         err = tl.load(rec + 2 * K + off_v)
@@ -738,7 +747,12 @@ def kda_replay_commit_align_kernel(
         tl.debug_barrier()
         tl.store(base + slot0 * block_stride + head + off_s, S)
         for j in range(1, num_accepted):
-            rec = base + tl.load(bt + j).to(tl.int64) * block_stride + head
+            rec = (
+                base
+                + tl.load(bt + tl.minimum(j, rec_col)).to(tl.int64) * block_stride
+                + head
+                + (j - 1) * rec_size
+            )
             tl.store(rec + off_k, tl.full([K], 1.0, tl.float32))
             tl.store(rec + K + off_k, tl.zeros([K], tl.float32))
             tl.store(rec + 2 * K + off_v, tl.zeros([V], tl.float32))
@@ -886,6 +900,8 @@ class MambaSpecDecodeGPUContext:
     # (HV, V, K) of the KDA recurrent states when their verify keeps ReplaySSM
     # records (ROCm Kimi-K3 --use-replayssm); None otherwise.
     kda_replay_shape: tuple[int, int, int] | None = None
+    # state blocks each request reserves for draft tokens (1 < K: packed records)
+    num_speculative_blocks: int = 0
 
     @classmethod
     def create(
@@ -967,6 +983,7 @@ class MambaSpecDecodeGPUContext:
             ),
             is_initialized=False,
             replayssm=None,
+            num_speculative_blocks=num_speculative_blocks,
         )
 
     def initialize_from_forward_context(
@@ -1312,6 +1329,7 @@ class MambaSpecDecodeGPUContext:
             NUM_SPEC=num_spec,
             V=v_dim,
             K=k_dim,
+            PACKED=0 < self.num_speculative_blocks < num_spec,
             num_warps=8,
         )
 
