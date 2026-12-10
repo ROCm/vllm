@@ -1550,6 +1550,23 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
   #
   # _rocm_C extension
   #
+  # The int4 skinny GEMM is instantiated one unit per N_in (a template over
+  # N_in, see skinny_gemms_int4.h), with the dense and MoE kernels in separate
+  # units so they compile in parallel: with the whole op in one unit the 9-arch
+  # build spends its entire length compiling that single file.
+  # skinny_gemms_int4_api.cu keeps the public entry point and dispatches on N_in,
+  # with extern template keeping the device code in the five units.
+  set(VLLM_SKINNY_INT4_SRC
+    "csrc/rocm/skinny_gemms_int4_api.cu"
+    "csrc/rocm/skinny_gemms_int4_n1.cu"
+    "csrc/rocm/skinny_gemms_int4_n2.cu"
+    "csrc/rocm/skinny_gemms_int4_n3.cu"
+    "csrc/rocm/skinny_gemms_int4_n4.cu"
+    "csrc/rocm/skinny_gemms_int4_n5.cu"
+    "csrc/rocm/skinny_gemms_int4_moe_n1.cu"
+    "csrc/rocm/skinny_gemms_int4_moe_n2.cu"
+    "csrc/rocm/skinny_gemms_int4_moe_n4.cu")
+
   # The paged attention instantiations are split over one generated translation
   # unit per (dtype, kv-cache dtype, head size, block size); compiling them in a
   # single file serialized ~10 min of device code generation onto one core. The
@@ -1641,7 +1658,7 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
   set(VLLM_ROCM_EXT_SRC
     "csrc/rocm/torch_bindings.cpp"
     "csrc/rocm/skinny_gemms.cu"
-    "csrc/rocm/skinny_gemms_int4.cu"
+    ${VLLM_SKINNY_INT4_SRC}
     "csrc/rocm/skinny_gemms_w8a8.cu"
     "csrc/rocm/skinny_gemms_w8a8/instantiate_n1.cu"
     "csrc/rocm/skinny_gemms_w8a8/instantiate_n2.cu"
@@ -1666,7 +1683,7 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
   # gfx1250 build and disable their op registrations (VLLM_SKIP_SKINNY_GEMMS);
   # vLLM falls back to default/Triton GEMM for those ops on gfx1250.
   list(REMOVE_ITEM VLLM_ROCM_EXT_SRC "csrc/rocm/skinny_gemms.cu")
-  list(REMOVE_ITEM VLLM_ROCM_EXT_SRC "csrc/rocm/skinny_gemms_int4.cu")
+  list(REMOVE_ITEM VLLM_ROCM_EXT_SRC ${VLLM_SKINNY_INT4_SRC})
   set(VLLM_SKINNY_ARCHES ${VLLM_GPU_ARCHES})
   list(FILTER VLLM_SKINNY_ARCHES EXCLUDE REGEX "gfx1250")
   if(VLLM_SKINNY_ARCHES)
@@ -1676,7 +1693,7 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
     # skinny_gemms_int8_api.cu keeps the public entry point and dispatches on N_in.
     set(VLLM_SKINNY_SRC
       "csrc/rocm/skinny_gemms.cu"
-      "csrc/rocm/skinny_gemms_int4.cu"
+      ${VLLM_SKINNY_INT4_SRC}
       "csrc/rocm/skinny_gemms_int8_api.cu"
       "csrc/rocm/skinny_gemms_int8_n1.cu"
       "csrc/rocm/skinny_gemms_int8_n2.cu"
@@ -1726,8 +1743,8 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
     list(APPEND VLLM_ROCM_EXT_FLAGS "-DVLLM_SKINNY_GEMM_SWEEP=1")
     message(STATUS "Building with VLLM_SKINNY_GEMM_SWEEP (all sweep ops) enabled")
     # Sweep wrappers split per-op so the TUs compile in parallel with the
-    # production wvSplitK_int4 TU (kernel templates live in the shared
-    # skinny_gemms_int4_kernels.cuh header).
+    # production wvSplitK_int4 units (kernel templates live in the shared
+    # skinny_gemms_int4.cuh header).
     list(APPEND VLLM_ROCM_EXT_SRC
       "csrc/rocm/skinny_gemms_int4_sweep_wvsplitk.cu"
       "csrc/rocm/skinny_gemms_int4_sweep_skinny_f16.cu"
