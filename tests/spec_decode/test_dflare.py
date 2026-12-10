@@ -5,7 +5,7 @@ import importlib.util
 import math
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import cast
 
 import pytest
 import torch
@@ -24,10 +24,13 @@ from vllm.transformers_utils.configs.dflare import (
     dflash_config_from_dflare,
 )
 from vllm.transformers_utils.configs.speculators.base import SpeculatorsConfig
+from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.v1.spec_decode.dflare import DFlareProposer, compact_dflare_context
 from vllm.v1.spec_decode.llm_base_proposer import SpecDecodeBaseProposer
 from vllm.v1.spec_decode.utils import PADDING_SLOT_ID
-from vllm.v1.worker.gpu.spec_decode import init_speculator
+from vllm.v1.worker.gpu.spec_decode.dflare.config import DFlareSpeculatorConfig
+from vllm.v1.worker.gpu.spec_decode.dflare.speculator import DFlareSpeculator
+from vllm.v1.worker.gpu.spec_decode.speculator_config import get_method_config_class
 
 
 def _speculators_config():
@@ -493,21 +496,15 @@ def test_dflare_weight_names_are_translated(monkeypatch):
     ]
 
 
-def test_dflare_v2_speculator_dispatch(monkeypatch):
-    sentinel = object()
+def test_dflare_v2_speculator_dispatch():
+    spec = cast(SpeculativeConfig, SimpleNamespace(method="dflare", custom_method=None))
+    config_cls = get_method_config_class(spec)
 
-    monkeypatch.setattr(
-        "vllm.v1.worker.gpu.spec_decode.dflare.speculator.DFlareSpeculator",
-        lambda config, device: sentinel,
-    )
-    config = cast(
-        VllmConfig,
-        SimpleNamespace(
-            speculative_config=SimpleNamespace(method="dflare"),
-        ),
-    )
-
-    assert init_speculator(config, torch.device("cpu"), cast(Any, None)) is sentinel
+    assert config_cls is DFlareSpeculatorConfig
+    # A DFlash subclass, so it must not inherit DFlash's speculator declaration.
+    assert DFlareForCausalLM.speculator_config_class is DFlareSpeculatorConfig
+    assert config_cls.speculator_class is not None
+    assert resolve_obj_by_qualname(config_cls.speculator_class) is DFlareSpeculator
 
 
 def test_context_cache_path_is_owned_by_gemma_dflare():
