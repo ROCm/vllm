@@ -61,6 +61,9 @@ class SharedExperts(torch.nn.Module):
         # Fork early, launch aux in `wait`: graph capture records routed branch first.
         self.launch_after_routed = False
         self._deferred_input: list[torch.Tensor | None] = [None, None]
+        # With launch_after_routed: fork after the routed experts, main joins in `join`.
+        self.join_late = False
+        self._join_input: list[torch.Tensor | None] = [None, None]
 
         # With fully-sharded LoRA the shared experts' LoRA layers issue TP
         # collectives themselves, so they must not run on the aux stream
@@ -174,11 +177,24 @@ class SharedExperts(torch.nn.Module):
         deferred_input = self._deferred_input[idx]
         if deferred_input is not None:
             self._deferred_input[idx] = None
+            if self.join_late:
+                self._input_ready_event[idx].record(current_stream())
             with torch.cuda.stream(self._stream):
                 self._input_ready_event[idx].wait(self._stream)
                 self._output[idx] = self._layer(deferred_input)
                 self._output_ready_event[idx].record(self._stream)
+            if self.join_late:
+                # Main may reuse the input's memory before the join: keep it alive.
+                self._join_input[idx] = deferred_input
+                return
         self._output_ready_event[idx].wait(current_stream())
+
+    def join(self) -> None:
+        """Block the main stream on a late-joined `wait`, if one is pending."""
+        idx = self._output_idx
+        if self._join_input[idx] is not None:
+            self._join_input[idx] = None
+            self._output_ready_event[idx].wait(current_stream())
 
     @property
     def _output_idx(self) -> int:

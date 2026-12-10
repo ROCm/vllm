@@ -94,6 +94,11 @@ class ROCmLatentMoERunner(MoERunner):
         if self._shared_experts is not None:
             self._shared_experts.launch_after_routed = (
                 kernel_config.rocm_latent_moe_routed_first
+                or kernel_config.rocm_latent_moe_late_shared
+            )
+            # Only the sharded tail calls join(); forward() clears it otherwise.
+            self._shared_experts.join_late = (
+                kernel_config.rocm_latent_moe_late_shared and self._tail_shardable
             )
 
     def _shard_up_proj_tail(
@@ -127,6 +132,8 @@ class ROCmLatentMoERunner(MoERunner):
             else weight.narrow(0, shard_start, shard_size)
         )
         hidden_shard = shared_output.narrow(-1, shard_start, shard_size)
+        if self._shared_experts is not None:
+            self._shared_experts.join()
 
         # hidden_shard += latent @ up_proj_shard.T, accumulated in the GEMM's
         # beta-add epilogue so folding in the shared partial costs no kernel.
@@ -152,6 +159,8 @@ class ROCmLatentMoERunner(MoERunner):
             return self._fused_forward(
                 hidden_states, router_logits, input_ids, shared_experts_input
             )
+        if self._shared_experts is not None:
+            self._shared_experts.join_late = False
         return super().forward(
             hidden_states, router_logits, input_ids, shared_experts_input
         )

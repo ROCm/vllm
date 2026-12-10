@@ -365,6 +365,13 @@ class KernelConfig:
     keeps the routed chain on the launch queue and the cross-queue fork/join hops
     land on the shorter shared branch instead of the critical path."""
 
+    rocm_latent_moe_late_shared: bool = False
+    """If True, the Kimi-K3 ROCm latent MoE forks its aux-stream shared experts after
+    the routed experts (implies rocm_latent_moe_routed_first) and joins them just
+    before the latent up-projection, their first consumer, so they overlap the latent
+    all-reduce and RMSNorm instead of the HBM-bound routed GEMMs. Same kernels and
+    inputs: outputs are bit-identical."""
+
     rocm_fused_dsa_prologue: bool = False
     """If True, on gfx1250 the Kimi-K3 MXFP4 DSA indexer runs its key LayerNorm,
     key quant + cache write, query quant and head weights as one Triton launch
