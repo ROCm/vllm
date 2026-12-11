@@ -7,7 +7,7 @@ Mirrors ``sweep_int4g_kernel.py`` / ``sweep_w8a8_kernel.py`` for the plain
 (unquantized) wvSplitK path used by every Linear that hasn't been replaced
 by an int4/int8/AWQ wrapper.
 
-The in-tree ``wvSplitK_sweep`` op (csrc/rocm/skinny_gemms.cu, built with
+The in-tree ``wvSplitK_sweep`` op (csrc/rocm/skinny_gemms_wvsplitk.cu, built with
 ``VLLM_SKINNY_GEMM_SWEEP_BF16=1``) takes every launch knob of the dispatcher:
 YTILE x UNRL x A_CHUNK x WvPrGrp, for N = 1..5. Combinations that spill on
 the current arch are worth excluding from any conclusion (their speed depends

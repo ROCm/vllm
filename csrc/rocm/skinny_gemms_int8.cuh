@@ -21,8 +21,9 @@
 #include "core/cuda_compat.h"
 #include "skinny_gemms_int8.h"
 
-// Upstream shares these helpers through skinny_gemms.cuh, which this branch's
-// skinny_gemms.cu does not have yet.
+// These helpers duplicate ones in skinny_gemms.cuh, which this header cannot
+// include as is: it lacks on_gfx1x() and defines LDS_SIZE (as a macro) and
+// UNREACHABLE_CODE differently.
 #if defined(__GFX11__) || defined(__GFX12__)
   #define __HIP__GFX1X__
 #endif
@@ -42,8 +43,19 @@ inline bool on_gfx1x() {
   return result;
 }
 
-// Defined in skinny_gemms.cu, which is linked into the same library.
-int mindiv(int N, int div1, int div2);
+// Copy of the inline definition in skinny_gemms.cuh, which this header does not
+// include.
+inline int mindiv(int N, int div1, int div2) {
+  int nPrRnd = div1 * div2;
+  int rnds[13];
+  for (int i = 0; i < 13; i++) {
+    rnds[i] = (N + nPrRnd - 1) / nPrRnd;
+    nPrRnd -= div1;
+  }
+  for (int i = 12; i >= 0; i--)
+    if (rnds[0] == rnds[i]) return (div2 - i);
+  return 0;
+}
 
 template <typename T>
 struct scalar {};
@@ -112,7 +124,7 @@ __device__ __forceinline__ T loadnt_16(const T* addr) {
   return *reinterpret_cast<const T*>(&bits);
 }
 
-// DPP-based wave32 reduction for GFX1X (matches skinny_gemms.cu).
+// DPP-based wave32 reduction for GFX1X (matches skinny_gemms.cuh).
 // row_shr within 16-lane rows, then cross-row __shfl_xor.
 // Result accumulates in lane (THRDS - 1).
 #if defined(__HIP__GFX1X__)
