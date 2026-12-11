@@ -5237,6 +5237,8 @@ class rocm_aiter_ops:
         out: torch.Tensor,
         cache_state_updates: bool = False,
         config: dict | None = None,
+        replay_records: torch.Tensor | None = None,
+        replay_record_rows: torch.Tensor | None = None,
     ) -> None:
         from aiter.ops.triton.attention.kda import fused_recurrent_kda
 
@@ -5265,6 +5267,14 @@ class rocm_aiter_ops:
             out=out,
             cache_state_updates=cache_state_updates,
             config=config,
+            **(
+                {
+                    "replay_records": replay_records,
+                    "replay_record_rows": replay_record_rows,
+                }
+                if replay_records is not None
+                else {}
+            ),
         )
 
     @staticmethod

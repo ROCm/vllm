@@ -665,6 +665,11 @@ def kda_replay_commit_align_kernel(
     NUM_SPEC: tl.constexpr,
     V: tl.constexpr,
     K: tl.constexpr,
+    record_addrs_ptr=None,  # EXTERNAL: per-state record buffer base (fp32)
+    stride_rec_row=0,
+    stride_rec_head=0,
+    stride_rec_tok=0,
+    EXTERNAL: tl.constexpr = False,
 ):
     """Turn KDA ReplaySSM records into real states where align mode needs them.
 
@@ -677,6 +682,8 @@ def kda_replay_commit_align_kernel(
       final state in slot 0 and identity records in slots 1..na-1, so both the
       next verify's replay and the generic pre-copy (temporal bias 0) see
       that state.
+    EXTERNAL: the records of request r sit in its layer's buffer at
+    [r, head, j - 1] instead of in slots 1..k.
     Grid: (num_reqs, num_states, HV); one program owns one head of one layer.
     """
     batch_idx = tl.program_id(0)
@@ -714,6 +721,12 @@ def kda_replay_commit_align_kernel(
     base = tl.load(state_base_addrs_ptr + state_idx).to(tl.pointer_type(tl.float32))
     block_stride = tl.load(state_block_strides_ptr + state_idx) // 4
     head = i_hv * V * K
+    if EXTERNAL:
+        rec_base = (
+            tl.load(record_addrs_ptr + state_idx).to(tl.pointer_type(tl.float32))
+            + req_idx.to(tl.int64) * stride_rec_row
+            + i_hv * stride_rec_head
+        )
     off_k = tl.arange(0, K)
     off_v = tl.arange(0, V)
     off_s = off_v[:, None] * K + off_k[None, :]
@@ -725,7 +738,10 @@ def kda_replay_commit_align_kernel(
         tl.store(dest + off_s, S)
     num_replay = tl.where(materialize, num_accepted - 1, j_b)
     for j in range(1, num_replay + 1):
-        rec = base + tl.load(bt + j).to(tl.int64) * block_stride + head
+        if EXTERNAL:
+            rec = rec_base + (j - 1) * stride_rec_tok
+        else:
+            rec = base + tl.load(bt + j).to(tl.int64) * block_stride + head
         a = tl.load(rec + off_k)
         k = tl.load(rec + K + off_k)
         err = tl.load(rec + 2 * K + off_v)
@@ -738,7 +754,10 @@ def kda_replay_commit_align_kernel(
         tl.debug_barrier()
         tl.store(base + slot0 * block_stride + head + off_s, S)
         for j in range(1, num_accepted):
-            rec = base + tl.load(bt + j).to(tl.int64) * block_stride + head
+            if EXTERNAL:
+                rec = rec_base + (j - 1) * stride_rec_tok
+            else:
+                rec = base + tl.load(bt + j).to(tl.int64) * block_stride + head
             tl.store(rec + off_k, tl.full([K], 1.0, tl.float32))
             tl.store(rec + K + off_k, tl.zeros([K], tl.float32))
             tl.store(rec + 2 * K + off_v, tl.zeros([V], tl.float32))
@@ -886,6 +905,10 @@ class MambaSpecDecodeGPUContext:
     # (HV, V, K) of the KDA recurrent states when their verify keeps ReplaySSM
     # records (ROCm Kimi-K3 --use-replayssm); None otherwise.
     kda_replay_shape: tuple[int, int, int] | None = None
+    # Per-state base of the KDA external replay records (0 for other states) and
+    # their (row, head, token) strides; None unless kda_external_replay_records.
+    kda_record_addrs: torch.Tensor | None = None
+    kda_record_strides: tuple[int, int, int] | None = None
 
     @classmethod
     def create(
@@ -1074,8 +1097,19 @@ class MambaSpecDecodeGPUContext:
                         f"Expected at least {len(state_copy_funcs)} Mamba state "
                         f"tensors, got {len(kv_caches)}"
                     )
+                records = getattr(attention, "kda_replay_records", None)
                 for state_type_idx, copy_func in enumerate(state_copy_funcs):
                     state = kv_caches[state_type_idx]
+                    if records is not None and copy_func is get_temporal_copy_spec:
+                        if self.kda_record_addrs is None:
+                            self.kda_record_addrs = torch.zeros_like(
+                                self.state_base_addrs
+                            )
+                            self.kda_record_strides = records.stride()[:3]
+                        assert self.kda_record_strides == records.stride()[:3]
+                        self.kda_record_addrs[idx] = _reinterpret_u64_as_i64(
+                            records.data_ptr()
+                        )
                     # Base address
                     self.state_base_addrs[idx] = _reinterpret_u64_as_i64(
                         state.data_ptr()
@@ -1312,6 +1346,18 @@ class MambaSpecDecodeGPUContext:
             NUM_SPEC=num_spec,
             V=v_dim,
             K=k_dim,
+            **(
+                {
+                    "record_addrs_ptr": self.kda_record_addrs,
+                    "stride_rec_row": self.kda_record_strides[0],
+                    "stride_rec_head": self.kda_record_strides[1],
+                    "stride_rec_tok": self.kda_record_strides[2],
+                    "EXTERNAL": True,
+                }
+                if self.kda_record_addrs is not None
+                and self.kda_record_strides is not None
+                else {}
+            ),
             num_warps=8,
         )
 

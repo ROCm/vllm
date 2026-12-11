@@ -20,6 +20,9 @@ from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     RowParallelLinear,
 )
+from vllm.model_executor.layers.mamba.abstract import (
+    get_mamba_num_speculative_blocks,
+)
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
 
 # Generic KDA helpers, shared with Kimi-Linear. They are neither ROCm- nor
@@ -226,6 +229,19 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         self.kda_replay_config = (
             {"BV": self.head_dim, "num_warps": 4} if self.use_kda_replay else None
         )
+        # Opt-in: (a, k, err) replay records keyed by request state index, outside
+        # the KV cache (get_mamba_num_speculative_blocks gives no draft blocks)
+        kda_replay_records = None
+        if self.use_kda_replay and get_mamba_num_speculative_blocks(vllm_config) == 0:
+            kda_replay_records = torch.zeros(
+                vllm_config.scheduler_config.max_num_seqs,
+                self.local_num_heads,
+                self.num_spec,
+                3 * self.head_dim,
+                dtype=torch.float32,
+                device=self.conv1d.weight.device,
+            )
+        self.register_buffer("kda_replay_records", kda_replay_records, persistent=False)
         decode_conv1d_weight = None
         if use_hip_decode or self.use_aiter_decode:
             decode_conv1d_weight = torch.empty(
@@ -509,6 +525,8 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                 out=core_attn_out[:, :n_spec],
                 cache_state_updates=self.use_kda_replay,
                 config=self.kda_replay_config,
+                replay_records=self.kda_replay_records,
+                replay_record_rows=m.spec_record_rows,
             )
             return
 
@@ -649,6 +667,14 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                     cache_state_updates=True,
                     config=self.kda_replay_config,
                     out=spec_out,
+                    **(
+                        {
+                            "replay_records": self.kda_replay_records,
+                            "replay_record_rows": m.spec_record_rows,
+                        }
+                        if self.kda_replay_records is not None
+                        else {}
+                    ),
                 )
             else:
                 core_attn_out_spec, _ = fused_recurrent_kda(
