@@ -432,6 +432,20 @@ class Scheduler(SchedulerInterface):
         # prefill batch fully drained the waiting queue. Prefill throttling
         # is disabled in this case.
         self.prefill_capacity_bound = False
+        # Decode-only steps still owed since the last prefill-carrying step.
+        self.prefill_decode_interval = self.scheduler_config.prefill_decode_interval
+        self.prefill_decode_min_interval = (
+            self.scheduler_config.prefill_decode_min_interval
+        )
+        if (
+            self.prefill_decode_interval or self.prefill_decode_min_interval
+        ) and self.parallel_config.data_parallel_size > 1:
+            raise ValueError(
+                "prefill_decode_interval and prefill_decode_min_interval are "
+                "per-engine and do not support data_parallel_size > 1."
+            )
+        self.decode_steps_owed = 0
+        self.min_decode_steps_owed = 0
         # Whether the last release stopped for lack of KV blocks, or preempted.
         self.prefill_kv_stopped = False
         # Shared by the scheduling policies that size decisions from the
@@ -789,6 +803,8 @@ class Scheduler(SchedulerInterface):
         drafts_needed = not self.can_skip_drafts
         # Whether the running batch contains any prefill requests.
         prefill_scheduled = False
+        # Whether a waiting request was admitted with prompt left to compute.
+        prefill_admitted = False
         # Whether any scheduled request has a synchronous connector KV load.
         has_sync_kv_loads = False
 
@@ -805,6 +821,31 @@ class Scheduler(SchedulerInterface):
             if hold is not None
             else throttle_prefills and not self.prefill_capacity_bound
         ) and any(not r.is_prefill_chunk for r in self.running)
+
+        # Owed decode steps hold all prefill; an overdue prompt suspends only N.
+        prefill_candidates = []
+        if self.prefill_decode_interval or self.prefill_decode_min_interval:
+            prefill_candidates = [
+                *self.waiting,
+                *self.kv_holding_waiting,
+                *self.async_kv_waiting,
+                *(r for r in self.running if r.is_prefill_chunk),
+            ]
+        held_by_decode_interval = (
+            not defer_prefills
+            and (
+                self.min_decode_steps_owed > 0
+                or (
+                    self.decode_steps_owed > 0
+                    and all(
+                        r.prefill_deferred_steps < self.prefill_decode_interval
+                        for r in prefill_candidates
+                    )
+                )
+            )
+            and any(not r.is_prefill_chunk for r in self.running)
+        )
+        defer_prefills = defer_prefills or held_by_decode_interval
 
         # `long_prefill_token_threshold` exists to stop a long prefill from
         # starving other requests of the token budget. When it is the only
@@ -1685,6 +1726,8 @@ class Scheduler(SchedulerInterface):
                     scheduled_spec_decode_tokens[request_id] = [
                         -1
                     ] * self.num_spec_tokens
+                # Same predicate as the waiting-loop deferral gate.
+                prefill_admitted |= num_computed_tokens < request.num_tokens - 1
                 # Track requests still prefilling after this chunk. A promoted load
                 # also stays tracked until _update_after_schedule drops it.
                 if (
@@ -1739,6 +1782,18 @@ class Scheduler(SchedulerInterface):
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
         assert total_num_scheduled_tokens <= self.max_num_scheduled_tokens
+
+        # Prefill re-arms both intervals; a decode step pays one, charges held prompts.
+        if prefill_scheduled or prefill_admitted:
+            self.decode_steps_owed = self.prefill_decode_interval
+            self.min_decode_steps_owed = self.prefill_decode_min_interval
+        elif total_num_scheduled_tokens > 0:
+            self.decode_steps_owed = max(self.decode_steps_owed - 1, 0)
+            self.min_decode_steps_owed = max(self.min_decode_steps_owed - 1, 0)
+            if held_by_decode_interval:
+                for request in prefill_candidates:
+                    if request.request_id not in num_scheduled_tokens:
+                        request.prefill_deferred_steps += 1
 
         assert token_budget >= 0
         assert input_budget >= 0

@@ -249,6 +249,21 @@ class SchedulerConfig:
     already-admitted prompt, so a long prompt can take up to N times as many
     steps to finish prefilling."""
 
+    prefill_decode_interval: int = Field(default=0, ge=0)
+    """Decode-only steps owed to the running decodes after every step that
+    carries prefill (TokenSpeed's `--prefill-decode-interval`). Unlike
+    `prefill_schedule_interval` it stays on while requests wait; instead no
+    prompt is held back more than this many steps in total, and a prompt held
+    that long suspends it. A step with nothing to decode always runs prefill.
+    0 (the default) is off."""
+
+    prefill_decode_min_interval: int = Field(default=0, ge=0)
+    """Decode-only steps owed after every step that carries prefill, which
+    nothing suspends (TokenSpeed's `--prefill-decode-min-interval`): while a
+    decode can run, at most one step in N + 1 carries prefill, however many
+    requests wait. Bounds the decode stall at the cost of prefill throughput
+    and TTFT. 0 (the default) is off."""
+
     enable_prefill_hold: bool = False
     """Hold prefills across data-parallel MoE ranks and release them together.
 
@@ -388,6 +403,8 @@ class SchedulerConfig:
             "scheduler_reserve_full_isl",
             "watermark",
             "prefill_schedule_interval",
+            "prefill_decode_interval",
+            "prefill_decode_min_interval",
             "enable_prefill_hold",
             "prefill_hold_ttft_weight",
             "prefill_hold_max_wait",
@@ -427,6 +444,14 @@ class SchedulerConfig:
             raise ValueError(
                 "enable_prefill_hold cannot be combined with "
                 "prefill_schedule_interval > 1."
+            )
+
+        if (self.prefill_decode_interval or self.prefill_decode_min_interval) and (
+            self.prefill_schedule_interval > 1 or self.enable_prefill_hold
+        ):
+            raise ValueError(
+                "prefill_decode_interval and prefill_decode_min_interval cannot be "
+                "combined with prefill_schedule_interval > 1 or enable_prefill_hold."
             )
 
         self.verify_max_model_len(max_model_len)
