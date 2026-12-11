@@ -27,7 +27,6 @@ def test_free_slot_admission(pp_admission, num_tokens, should_schedule, waits):
     core._pp_admission = pp_admission
     core.is_mm_encoder_only = False
     core.is_pooling_model = False
-    core.num_executed_steps = 0
     core._should_throttle_prefills.return_value = False
     core.deferred_step = None
     core._wait_for_new_request = partial(EngineCore._wait_for_new_request, core)

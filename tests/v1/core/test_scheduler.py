@@ -1896,6 +1896,176 @@ def test_throttle_capacity_bound_guard_admits():
     assert "b" in output.num_scheduled_tokens
 
 
+def _decode_one(scheduler, output, req_ids: list[str]) -> None:
+    """Feed back one sampled token per request, so they keep decoding."""
+    scheduler.update_from_output(
+        output,
+        ModelRunnerOutput(
+            req_ids=req_ids,
+            sampled_token_ids=[[0] for _ in req_ids],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+
+
+def _start_decoding(scheduler, req_id: str = "run0"):
+    """Prefill one request and take it into the decode state."""
+    (request,) = create_requests(
+        num_requests=1, num_tokens=8, max_tokens=100, req_ids=[req_id]
+    )
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+    assert req_id in output.num_scheduled_tokens
+    _decode_one(scheduler, output, [req_id])
+    assert len(scheduler.running) == 1
+    return output
+
+
+@pytest.mark.parametrize("interval", [2, 4])
+def test_local_prefill_interval_holds_prefill_between_bursts(interval: int):
+    """A single engine holds a waiting prefill for the rest of the interval
+    since the last prefill-carrying step, then admits it."""
+    scheduler = create_scheduler(prefill_schedule_interval=interval)
+    _start_decoding(scheduler)
+    assert scheduler.last_prefill_step == scheduler.num_executed_steps
+
+    (new_req,) = create_requests(num_requests=1, num_tokens=8, req_ids=["new0"])
+    scheduler.add_request(new_req)
+    for _ in range(interval - 1):
+        output = scheduler.schedule()
+        assert "new0" not in output.num_scheduled_tokens
+        assert "run0" in output.num_scheduled_tokens
+        assert new_req.status == RequestStatus.WAITING
+        _decode_one(scheduler, output, ["run0"])
+
+    output = scheduler.schedule()
+    assert "new0" in output.num_scheduled_tokens
+    assert scheduler.last_prefill_step == scheduler.num_executed_steps
+
+
+def test_prefill_cadence_counts_executed_steps_not_schedule_calls():
+    """Empty schedule() calls (async scheduling re-entry) do not shorten the
+    hold: it spans `interval` executed steps."""
+    interval = 4
+    scheduler = create_scheduler(prefill_schedule_interval=interval)
+    _start_decoding(scheduler)
+    prefill_at = scheduler.num_executed_steps
+
+    (new_req,) = create_requests(num_requests=1, num_tokens=8, req_ids=["new0"])
+    scheduler.add_request(new_req)
+    empty_calls = 0
+    admitted_at = None
+    for _ in range(50):
+        output = scheduler.schedule()
+        if "new0" in output.num_scheduled_tokens:
+            admitted_at = scheduler.num_executed_steps
+            break
+        for _ in range(2):
+            extra = scheduler.schedule()
+            if "new0" in extra.num_scheduled_tokens:
+                admitted_at = scheduler.num_executed_steps
+                break
+            empty_calls += 1
+        if admitted_at is not None:
+            break
+        _decode_one(scheduler, output, ["run0"])
+
+    assert empty_calls > 0
+    assert admitted_at - prefill_at == interval
+    assert scheduler.current_step > scheduler.num_executed_steps
+
+
+def test_local_prefill_interval_defaults_to_no_gating():
+    scheduler = create_scheduler()
+    assert scheduler.local_prefill_interval == 1
+    _start_decoding(scheduler)
+    (new_req,) = create_requests(num_requests=1, num_tokens=8, req_ids=["new0"])
+    scheduler.add_request(new_req)
+    assert "new0" in scheduler.schedule().num_scheduled_tokens
+
+
+def test_local_prefill_interval_left_to_engine_under_dp():
+    """Under DP the engine core drives the cadence; the scheduler must not."""
+    scheduler = create_scheduler(prefill_schedule_interval=4, data_parallel_size=2)
+    assert scheduler.local_prefill_interval == 1
+    _start_decoding(scheduler)
+    (new_req,) = create_requests(num_requests=1, num_tokens=8, req_ids=["new0"])
+    scheduler.add_request(new_req)
+    assert "new0" in scheduler.schedule().num_scheduled_tokens
+
+
+def test_local_prefill_interval_never_idles_the_model():
+    """With nothing to decode, the interval does not hold prefill back."""
+    scheduler = create_scheduler(prefill_schedule_interval=8)
+    _start_decoding(scheduler)
+    scheduler.finish_requests("run0", RequestStatus.FINISHED_ABORTED)
+    assert not scheduler.running
+    (new_req,) = create_requests(num_requests=1, num_tokens=8, req_ids=["new0"])
+    scheduler.add_request(new_req)
+    assert "new0" in scheduler.schedule().num_scheduled_tokens
+
+
+def _prefill_step_pattern(waiting: str, num_steps: int, **sched_kwargs) -> str:
+    """Two decodes, then a 256-token prompt chunked at a 64-token budget, plus
+    (`waiting`) a request that cannot be admitted for lack of a running slot
+    ("max_num_seqs") or of KV blocks ("kv"). Returns one letter per step after
+    the decodes started: P carries prefill, d is decode-only."""
+    scheduler = create_scheduler(
+        max_num_seqs=3 if waiting == "max_num_seqs" else 16,
+        max_num_batched_tokens=64,
+        num_blocks=40 if waiting == "kv" else 10000,
+        block_size=16,
+        **sched_kwargs,
+    )
+    for req in create_requests(
+        num_requests=2, num_tokens=8, max_tokens=1000, req_ids=["dec0", "dec1"]
+    ):
+        scheduler.add_request(req)
+    _decode_one(scheduler, scheduler.schedule(), ["dec0", "dec1"])
+    (chunked,) = create_requests(
+        num_requests=1, num_tokens=256, max_tokens=1000, req_ids=["chk0"]
+    )
+    scheduler.add_request(chunked)
+    if waiting != "none":
+        (blocked,) = create_requests(
+            num_requests=1, num_tokens=512, max_tokens=1000, req_ids=["w0"]
+        )
+        scheduler.add_request(blocked)
+    pattern = ""
+    for _ in range(num_steps):
+        output = scheduler.schedule()
+        req_ids = list(output.num_scheduled_tokens)
+        pattern += "P" if max(output.num_scheduled_tokens.values()) > 1 else "d"
+        reqs = [scheduler.requests[r] for r in req_ids]
+        scheduler.update_from_output(
+            output,
+            ModelRunnerOutput(
+                req_ids=req_ids,
+                sampled_token_ids=[
+                    [0] if r.num_computed_tokens >= r.num_tokens else [] for r in reqs
+                ],
+            ),
+        )
+    if waiting != "none":
+        assert scheduler.requests["w0"].status == RequestStatus.WAITING
+    return pattern
+
+
+@pytest.mark.parametrize(
+    "waiting, expected",
+    [
+        ("none", "dddPdddPdddPdddPdddPdddd"),
+        # A release that leaves a request waiting turns the cadence off.
+        ("max_num_seqs", "dddPPPPPdddddddddddddddd"),
+        ("kv", "dddPPPPPdddddddddddddddd"),
+    ],
+)
+def test_local_prefill_interval_step_pattern(waiting: str, expected: str):
+    assert _prefill_step_pattern(waiting, 24, prefill_schedule_interval=4) == expected
+
+
 def test_same_step_duplicate_encoder_input_stays_cached():
     scheduler = create_scheduler(
         model="llava-hf/llava-1.5-7b-hf",
