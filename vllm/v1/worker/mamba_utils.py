@@ -1097,7 +1097,13 @@ class MambaSpecDecodeGPUContext:
                         f"Expected at least {len(state_copy_funcs)} Mamba state "
                         f"tensors, got {len(kv_caches)}"
                     )
-                records = getattr(attention, "kda_replay_records", None)
+                # only a KDA replay layer owns external records (not any duck-typed layer)
+                records = (
+                    getattr(attention, "kda_replay_records", None)
+                    if isinstance(attention, MambaBase)
+                    and getattr(attention, "use_kda_replay", False)
+                    else None
+                )
                 for state_type_idx, copy_func in enumerate(state_copy_funcs):
                     state = kv_caches[state_type_idx]
                     if records is not None and copy_func is get_temporal_copy_spec:

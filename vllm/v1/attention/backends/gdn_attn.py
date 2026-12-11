@@ -659,10 +659,12 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             else:
                 num_accepted_tokens = num_accepted_tokens[spec_sequence_masks_cpu]
             if self.kda_external_records:
-                # capture and dummy runs carry no request rows: row 0 (in range)
+                # capture carries no request rows: row 0 (in range)
                 req_idx = self.kda_request_indices
-                if req_idx is None or req_idx.shape[0] < m.num_reqs:
+                if req_idx is None:
                     req_idx = self.spec_record_rows.new_zeros(m.num_reqs)
+                # a short table would alias requests onto row 0: fail instead
+                assert req_idx.shape[0] >= m.num_reqs, (req_idx.shape, m.num_reqs)
                 if num_prefills == 0 and num_decodes == 0:
                     spec_record_rows = req_idx[:num_spec_decodes]
                 else:
