@@ -1896,6 +1896,114 @@ def test_throttle_capacity_bound_guard_admits():
     assert "b" in output.num_scheduled_tokens
 
 
+def _decode_one(scheduler, output, req_ids: list[str]) -> None:
+    """Feed back one sampled token per request, so they keep decoding."""
+    scheduler.update_from_output(
+        output,
+        ModelRunnerOutput(
+            req_ids=req_ids,
+            sampled_token_ids=[[0] for _ in req_ids],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+
+
+def _prefill_step_pattern(waiting: str, num_steps: int, **sched_kwargs) -> str:
+    """Two decodes, then a 256-token prompt chunked at a 64-token budget, plus
+    (`waiting`) a request that cannot be admitted for lack of a running slot
+    ("max_num_seqs") or of KV blocks ("kv"). Returns one letter per step after
+    the decodes started: P carries prefill, d is decode-only."""
+    scheduler = create_scheduler(
+        max_num_seqs=3 if waiting == "max_num_seqs" else 16,
+        max_num_batched_tokens=64,
+        num_blocks=40 if waiting == "kv" else 10000,
+        block_size=16,
+        **sched_kwargs,
+    )
+    for req in create_requests(
+        num_requests=2, num_tokens=8, max_tokens=1000, req_ids=["dec0", "dec1"]
+    ):
+        scheduler.add_request(req)
+    _decode_one(scheduler, scheduler.schedule(), ["dec0", "dec1"])
+    (chunked,) = create_requests(
+        num_requests=1, num_tokens=256, max_tokens=1000, req_ids=["chk0"]
+    )
+    scheduler.add_request(chunked)
+    if waiting != "none":
+        (blocked,) = create_requests(
+            num_requests=1, num_tokens=512, max_tokens=1000, req_ids=["w0"]
+        )
+        scheduler.add_request(blocked)
+    pattern = ""
+    for _ in range(num_steps):
+        output = scheduler.schedule()
+        req_ids = list(output.num_scheduled_tokens)
+        pattern += "P" if max(output.num_scheduled_tokens.values()) > 1 else "d"
+        reqs = [scheduler.requests[r] for r in req_ids]
+        scheduler.update_from_output(
+            output,
+            ModelRunnerOutput(
+                req_ids=req_ids,
+                sampled_token_ids=[
+                    [0] if r.num_computed_tokens >= r.num_tokens else [] for r in reqs
+                ],
+            ),
+        )
+    if waiting != "none":
+        assert scheduler.requests["w0"].status == RequestStatus.WAITING
+    return pattern
+
+
+@pytest.mark.parametrize("waiting", ["none", "max_num_seqs", "kv"])
+def test_prefill_decode_intervals_off_by_default(waiting: str):
+    """Default off: chunks run back to back, as before."""
+    assert _prefill_step_pattern(waiting, 12) == "PPPPPddddddd"
+
+
+@pytest.mark.parametrize("waiting", ["none", "max_num_seqs", "kv"])
+def test_prefill_decode_min_interval_step_pattern(waiting: str):
+    """M decode-only steps follow every prefill step, however many wait."""
+    pattern = _prefill_step_pattern(waiting, 24, prefill_decode_min_interval=3)
+    assert pattern == "dddPdddPdddPdddPdddPdddd"
+
+
+@pytest.mark.parametrize("waiting", ["none", "max_num_seqs", "kv"])
+def test_prefill_decode_interval_step_pattern(waiting: str):
+    """N decode steps follow a prefill step until a prompt was held N steps in
+    total; its remaining chunks then run back to back."""
+    pattern = _prefill_step_pattern(waiting, 24, prefill_decode_interval=4)
+    assert pattern == "ddddPPPPPddddddddddddddd"
+
+
+@pytest.mark.parametrize("waiting", ["none", "max_num_seqs", "kv"])
+def test_prefill_decode_min_interval_holds_while_interval_suspended(waiting: str):
+    """With an overdue prompt suspending N, M still spaces the chunks."""
+    pattern = _prefill_step_pattern(
+        waiting, 24, prefill_decode_interval=4, prefill_decode_min_interval=2
+    )
+    assert pattern == "ddddPddPddPddPddPddddddd"
+
+
+def test_prefill_decode_interval_never_idles_the_model():
+    """With nothing to decode, owed decode steps do not hold prefill back."""
+    scheduler = create_scheduler(prefill_decode_min_interval=8)
+    (first,) = create_requests(num_requests=1, num_tokens=8, req_ids=["run0"])
+    scheduler.add_request(first)
+    _decode_one(scheduler, scheduler.schedule(), ["run0"])
+    assert scheduler.min_decode_steps_owed == 8
+    scheduler.finish_requests("run0", RequestStatus.FINISHED_ABORTED)
+    (new_req,) = create_requests(num_requests=1, num_tokens=8, req_ids=["new0"])
+    scheduler.add_request(new_req)
+    assert "new0" in scheduler.schedule().num_scheduled_tokens
+
+
+def test_prefill_decode_interval_rejects_prefill_schedule_interval():
+    with pytest.raises(ValueError):
+        create_scheduler(prefill_decode_min_interval=4, prefill_schedule_interval=4)
+
+
 def test_same_step_duplicate_encoder_input_stays_cached():
     scheduler = create_scheduler(
         model="llava-hf/llava-1.5-7b-hf",

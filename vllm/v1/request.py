@@ -231,6 +231,8 @@ class Request:
 
         # The number of times this request has been preempted by the scheduler.
         self.num_preemptions = 0
+        # Steps `prefill_decode_interval` held this prompt back; never reset.
+        self.prefill_deferred_steps = 0
 
         self.prefill_stats: PrefillStats | None = PrefillStats()
 
