@@ -67,7 +67,7 @@ SPEC='{"method":"dspark","model":"Inferact/Muse-Spark-Open-DSpark","num_speculat
 
 The measured runs added `"rejection_sample_method":"synthetic","synthetic_acceptance_length":4.05` to `SPEC` (InferenceX CI method, see Results). Drop them to serve with real acceptance.
 
-**TEP8 (8 GPUs): monokernel at 1-2 requests, regular path at 3-8.** `CAP` / `SI` per point: c1 `1` / `1`; c4 and c7 `1` / `40`; c17 `2` / `40`; c28 and c32 `8` / `20`.
+**TEP8 (8 GPUs): monokernel at 1-2 requests, regular path at 3-8.** `CAP` / `SI` per point: c1 `1` / `1`; c4 `1` / `40`; c7 `1` / `50`; c17 `2` / `40`; c28 and c32 `8` / `20`.
 
 ```bash
 VLLM_ROCM_MUSE_SP_MIN_TOKENS=3584 VLLM_USE_FASTOKENS=1 \
@@ -79,7 +79,7 @@ vllm serve $M "${COMMON[@]}" --tensor-parallel-size 8 --speculative-config "$SPE
 
 At cap 8, steps with 3-8 requests run the regular FP8 path; #9624's rows serve their `o_proj` at 5-8 requests (M 40-64).
 
-**TEP4 (4 GPUs, two servers per node on GPUs 0-3 and 4-7).** `CAP` / `PSI` per point: c24 `48` / `192`; c28 `56` / `192`; c36 `72` / `96`; c48 `96` / `128`; c58 `116` / `128` (see Known limitations).
+**TEP4 (4 GPUs, two servers per node on GPUs 0-3 and 4-7).** `CAP` / `PSI` per point: c24 `48` / `192`; c28 `56` / `192`; c36 `72` / `96`; c48 `96` / `128`; c58 `96` / `128` (see Known limitations).
 
 ```bash
 vllm serve $M "${COMMON[@]}" --tensor-parallel-size 4 --speculative-config "$SPEC" \
@@ -93,9 +93,9 @@ vllm serve $M "${COMMON[@]}" --tensor-parallel-size 4 --speculative-config "$SPE
 How these were measured:
 
 - This branch's code, built as above, on 8x MI355X nodes, 2026-12-11. Every server checked at startup that it ran this tree, the AITER changes and the tuned rows, and after the run that each PR's code path had engaged.
-- AgentX harness 1.0.12, dataset `semianalysis_cc_traces_weka_062126`, 3600 s per point after 10 warmup requests per lane, a fresh server per point, one run per point (11 runs).
+- AgentX harness 1.0.12, dataset `semianalysis_cc_traces_weka_062126`, 3600 s per point after 10 warmup requests per lane, a fresh server per point, one run per point (11 points, plus two more caps at c58).
 - DSpark with 7 draft tokens and synthetic acceptance length 4.05, as in the InferenceX CI.
-- Reference: SGLang's MI355X InferenceX run 47976344016 (2026-12-09), at the same 11 points as its recipe. Our stream interval matches SGLang's at every point except c7 (ours 40, SGLang's 50; a larger interval lowers `itl`, so this favours SGLang). TokenSpeed: its 2026-11-25 InferenceX points where the concurrency matches.
+- Reference: SGLang's MI355X InferenceX run 47976344016 (2026-12-09), at the same 11 points as its recipe. Our stream interval matches SGLang's at every point. TokenSpeed: its 2026-11-25 InferenceX points where the concurrency matches.
 - Product = (throughput ratio) x (ITL_ref / ITL_ours), ITL = aiperf's `inter_token_latency` (InferenceX `itl`). Above 1 means faster. The headline is at p90, as on the InferenceX dashboard; p50 in parentheses.
 - Noise: throughput moves by about 1-3% and p90 ITL by a few percent between runs of the same point. Direct-compaction stalls (Linux memory compaction, counted per node during each run) were 0-40 for most runs and 168 at TEP8 c32, whose p90 may carry some of that.
 
@@ -103,8 +103,7 @@ How these were measured:
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | TEP8 c1 | 1 | 3,922 | 1.41 / 1.50 | 0.20 / 0.31 | 3,845, 1.46, 1.01 | **0.99** (1.01) | 1.15 (1.15) |
 | TEP8 c4 | 1 | 5,101 | 1.27 / 1.42 | 0.21 / 2.35 | 4,801, 1.40, 2.54 | **1.05** (1.06) | 1.45 (1.24) |
-| TEP8 c7 | 1 | 6,673 | 1.28 / 1.42 | 0.30 / 4.87 | 6,507, 1.38, 4.84 | **1.00** (0.99) | - |
-| TEP8 c7, SI 50 | 1 | _TBD_ | _TBD_ | _TBD_ | 6,507, 1.38, 4.84 | _TBD_ | - |
+| TEP8 c7 | 1 | 6,749 | 1.25 / 1.41 | 0.32 / 5.13 | 6,507, 1.38, 4.84 | **1.02** (1.02) | - |
 | TEP8 c17 | 2 | 15,367 | 1.61 / 1.93 | 1.43 / 8.92 | 14,571, 1.99, 10.39 | **1.09** (1.10) | - |
 | TEP8 c28 | 8 | 25,830 | 2.79 / 3.81 | 0.56 / 2.70 | 22,601, 4.58, 5.08 | **1.37** (1.48) | 1.35 (1.55) |
 | TEP8 c32 | 8 | 30,058 | 3.01 / 3.88 | 0.65 / 5.37 | 25,160, 4.78, 7.03 | **1.47** (1.48) | - |
@@ -112,9 +111,9 @@ How these were measured:
 | TEP4 c28 | 56 | 45,871 | 4.26 / 5.51 | 2.36 / 4.37 | 41,861, 7.75, 3.39 | **1.54** (1.49) | 1.61 (1.66) |
 | TEP4 c36 | 72 | 57,127 | 4.94 / 6.44 | 1.72 / 3.11 | 49,399, 10.18, 3.04 | **1.83** (1.74) | 1.91 (1.93) |
 | TEP4 c48 | 96 | 64,701 | 6.29 / 9.38 | 2.80 / 5.39 | 56,553, 15.43, 2.82 | **1.88** (2.17) | - |
-| TEP4 c58 | 116 | 52,977 | 9.78 / 38.73 | 4.20 / 14.42 | 57,816, 17.88, 6.10 | **0.42** (1.47) | - |
-| TEP4 c58 | 80 | _TBD_ | _TBD_ | _TBD_ | 57,816, 17.88, 6.10 | _TBD_ | - |
-| TEP4 c58 | 96 | _TBD_ | _TBD_ | _TBD_ | 57,816, 17.88, 6.10 | _TBD_ | - |
+| TEP4 c58 | 96 | 54,710 | 10.06 / 37.12 | 4.44 / 14.70 | 57,816, 17.88, 6.10 | **0.46** (1.48) | - |
+
+At TEP4 c58, cap 80 (SGLang's) measured 50,052 tok/s/GPU at ITL 9.84 / 56.20 ms, TTFT p90 19.40 s (**0.28** (1.38)), and cap 116 measured 52,977 at 9.78 / 38.73 ms, TTFT p90 14.42 s (**0.42** (1.47)).
 
 TokenSpeed's TP8 points are TP8 without EP.
 
@@ -144,7 +143,7 @@ There is no stack-level accuracy run on this build. Each PR carries its own gate
 
 - gfx950 (MI355X) only, TEP4 and TEP8 (`--enable-expert-parallel`). The monokernel needs `--block-size 16`.
 - TEP4 TTFT p90 is higher than SGLang's at c24, c28 and c48 (3.92 / 4.37 / 5.39 s vs 3.01 / 3.39 / 2.82 s; c36 3.11 vs 3.04 s). SGLang's TP4 recipe adds a host-DRAM prefix-cache tier (HiCache); this branch keeps the prefix cache in GPU memory only.
-- TEP4 c58 with cap 116 (twice the concurrency, as at lower points) loses at p90 (ITL p90 38.7 ms, TTFT p90 14.4 s) while leading at p50. SGLang caps at 80 there; the cap-80 and cap-96 rows above are being measured.
+- TEP4 c58 is past this recipe's knee: it loses at p90 at every cap tried (80 / 96 / 116: ITL p90 56.2 / 37.1 / 38.7 ms, TTFT p90 19.4 / 14.7 / 14.4 s, against SGLang's 17.9 ms and 6.1 s) while leading at p50 (1.38-1.48). The cap alone does not fix the tail; SGLang's cap of 80 makes it worse, as more requests wait for admission.
 - The AITER changes above are not merged. Without #9500, #73638 falls back to the current stage 1; without #9211 / #9624 and the extra rows, the affected GEMMs and MoE calls use AITER's default dispatch. The PRs' own numbers state which AITER they ran on.
 - Only the BF16 DSpark draft (as shipped) was measured here. The opt-in FP8 draft (`"quantization":"fp8_per_channel"` in the speculative config) works with #73136's fix but was not measured on this build.
 
