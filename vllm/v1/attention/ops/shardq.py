@@ -29,7 +29,11 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backend import max_decode_query_len
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
-from vllm.v1.attention.ops.cp_common import DirectCPWorkspace, direct_cp_enabled
+from vllm.v1.attention.ops.cp_common import (
+    DirectCPWorkspace,
+    direct_cp_enabled,
+    symm_mem_available,
+)
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 logger = init_logger(__name__)
@@ -235,15 +239,21 @@ def _shard_q_kernel(
     dst_stride,
     dst_col,
     width,
+    rank,
+    world,
     BLOCK: tl.constexpr,
 ):
     """Push the q of token `token_ids[rank_offsets[peer] + i]` to token
-    `i` of rank `peer`, at column `dst_col`."""
-    i = tl.program_id(0).to(tl.int64)
-    peer = tl.program_id(1)
+    `i` of rank `peer`, at column `dst_col`.
+
+    The peer is the fastest grid dimension and each rank starts at its own
+    peer, so the programs resident at once spread over every link instead of
+    all pushing to one peer."""
+    peer = (tl.program_id(0) + rank) % world
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    i = tl.program_id(2).to(tl.int64)
     start = tl.load(rank_offsets + peer)
     valid = start + i < tl.load(rank_offsets + peer + 1)
-    col = tl.program_id(2) * BLOCK + tl.arange(0, BLOCK)
     mask = valid & (col < width)
     src_token = tl.load(token_ids + start + i, mask=valid, other=0)
     dst = tl.load(peer_ptrs + peer).to(tl.pointer_type(q.dtype.element_ty))
@@ -326,7 +336,12 @@ def allocate_shardq_buffers(
     )
     global _workspace
     group = get_tp_group()
-    if _workspace is not None or not direct_cp_enabled(group, torch.bfloat16, None):
+    # Torch symmetric memory works on ROCm without multicast, which these
+    # pushes do not need; direct_cp_enabled only auto-enables CUDA.
+    use_direct = (symm_mem_available or None) if current_platform.is_rocm() else None
+    if _workspace is not None or not direct_cp_enabled(
+        group, torch.bfloat16, use_direct
+    ):
         return
     max_num_tokens = vllm_config.scheduler_config.max_num_batched_tokens
     max_local_tokens = shardq_rank_tokens(vllm_config, max_num_tokens)
@@ -344,6 +359,7 @@ def allocate_shardq_buffers(
         ),
         out=((max_num_tokens, num_heads, output_head_dim), output_dtype),
     )
+    logger.info_once("ShardQ exchanges use symmetric-memory pushes.")
 
 
 def _all_to_all(
@@ -391,7 +407,7 @@ def shard_q(
     width = heads * dim
     # Peers may still read the previous exchange from their buffers.
     _workspace.handle.barrier(channel=ubatch)
-    grid = (max(metadata.num_tokens_per_rank), world, triton.cdiv(width, _PUSH_BLOCK))
+    grid = (world, triton.cdiv(width, _PUSH_BLOCK), max(metadata.num_tokens_per_rank))
     _shard_q_kernel[grid](
         q,
         q.stride(0),
@@ -401,6 +417,8 @@ def shard_q(
         world * width,
         group.rank_in_group * width,
         width,
+        group.rank_in_group,
+        world,
         BLOCK=_PUSH_BLOCK,
     )
     _workspace.handle.barrier(channel=ubatch)

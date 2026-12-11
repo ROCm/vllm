@@ -760,3 +760,95 @@ def test_builder_selects_mqa_after_shardq_split(hisparse):
         args=(world, get_open_port(), hisparse),
         nprocs=world,
     )
+
+
+def _exchange_symm_mem_matches_nccl(rank, world, port):
+    from vllm.distributed.parallel_state import get_tp_group
+    from vllm.v1.attention.ops.shardq import ShardQWorkspace
+
+    torch.accelerator.set_device_index(rank)
+    device = torch.device("cuda", rank)
+    config = VllmConfig()
+    with set_current_vllm_config(config):
+        init_distributed_environment(
+            world_size=world,
+            rank=rank,
+            local_rank=rank,
+            distributed_init_method=f"tcp://127.0.0.1:{port}",
+        )
+        ensure_model_parallel_initialized(world, 1)
+        heads, q_dim, out_dim = 2, 64, 48
+        for lens in ([4096], [65, 300, 7000], [1000, 64, 64, 129]):
+            token_ids, counts = zigzag_split(np.array(lens), world)
+            metadata = ShardQMetadata(
+                num_decode_tokens=0,
+                num_tokens_per_rank=counts.tolist(),
+                token_ids=torch.from_numpy(token_ids).to(device),
+                rank_offsets=torch.from_numpy(np.r_[0, np.cumsum(counts)]).to(device),
+            )
+            num_tokens = int(sum(lens))
+            num_local = int(counts[rank])
+            gen = torch.Generator(device).manual_seed(rank)
+            q = torch.randn(
+                num_tokens,
+                heads,
+                q_dim,
+                device=device,
+                dtype=torch.bfloat16,
+                generator=gen,
+            )
+            out = torch.randn(
+                num_local,
+                world * heads,
+                out_dim,
+                device=device,
+                dtype=torch.bfloat16,
+                generator=gen,
+            )
+            results = []
+            for symm_mem in (False, True):
+                shardq._workspace = None
+                if symm_mem:
+                    shardq._workspace = ShardQWorkspace(
+                        get_tp_group().device_group,
+                        device,
+                        1,
+                        q=((int(counts.max()), world * heads, q_dim), torch.bfloat16),
+                        out=((num_tokens, heads, out_dim), torch.bfloat16),
+                    )
+                _, q_local = shard_q(q, metadata)
+                restored = unshard_out(out, metadata, None)
+                torch.accelerator.synchronize()
+                results.append((q_local.clone(), restored.clone()))
+            shardq._workspace = None
+            # Every rank must reach the same verdict, or the others would wait
+            # in the next collective for the one that raised.
+            same = torch.tensor(
+                [torch.equal(results[1][i], results[0][i]) for i in range(2)],
+                dtype=torch.int32,
+                device=device,
+            )
+            torch.distributed.all_reduce(
+                same, torch.distributed.ReduceOp.MIN, get_tp_group().device_group
+            )
+            assert same.tolist() == [1, 1], (
+                f"{lens}: q, out equal on all ranks: {same.tolist()}"
+            )
+        destroy_model_parallel()
+        destroy_distributed_environment()
+
+
+@pytest.mark.parametrize("world", [2, 4])
+def test_exchange_symmetric_memory_matches_nccl(world):
+    """The symmetric-memory pushes move exactly the bytes the NCCL fallback does."""
+    if not current_platform.is_cuda_alike() or torch.accelerator.device_count() < world:
+        pytest.skip(f"requires {world} CUDA or ROCm GPUs")
+    from vllm.v1.attention.ops.cp_common import symm_mem_available
+
+    if not symm_mem_available:
+        pytest.skip("requires torch symmetric memory")
+    mp.spawn(
+        _exchange_symm_mem_matches_nccl,
+        args=(world, get_open_port()),
+        nprocs=world,
+    )
