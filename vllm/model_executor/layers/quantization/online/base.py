@@ -52,6 +52,9 @@ from vllm.model_executor.layers.quantization.online.int8 import (
 from vllm.model_executor.layers.quantization.online.lm_head import (
     OnlineLMHeadMethodBase,
 )
+from vllm.model_executor.layers.quantization.online.lut_b import (
+    LutBOnlineMoEMethod,
+)
 from vllm.model_executor.layers.quantization.online.moe_base import OnlineMoEMethodBase
 from vllm.model_executor.layers.quantization.online.mxfp4 import (
     Mxfp4OnlineLinearMethod,
@@ -80,6 +83,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kInt4Static32,
     kInt8Static32Sym,
     kInt8StaticChannelSym,
+    kLutBStatic,
     kMxfp4Static,
     kMxfp8Static,
     kNvfp4Static,
@@ -120,6 +124,7 @@ _ONLINE_MOE_METHODS: dict[QuantKey, type] = {
     kMxfp4Static: Mxfp4OnlineMoEMethod,
     kInt8StaticChannelSym: Int8OnlineMoEMethod,
     kNvfp4Static: Nvfp4OnlineMoEMethod,
+    kLutBStatic: LutBOnlineMoEMethod,
 }
 
 # Quantizers for full-precision fused shared-expert weights, keyed by the routed

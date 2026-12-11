@@ -1380,7 +1380,8 @@ def test_triton_prefill_gemm_rows_past_int32_offsets(K, N):
 
     set_random_seed(0)
     dtype = torch.bfloat16
-    x = (0.25 * torch.randn((M, K), device=device, dtype=torch.float32)).to(dtype)
+    # Generating in bf16 uses less RAM than float32 temporaries; TODO: upstream this.
+    x = torch.randn((M, K), device=device, dtype=dtype).mul_(0.25)
     w_int4 = torch.randint(0, 16, (N, K), device=device, dtype=torch.int32)
     b_q = pack_int4_exllama_shuffle(w_int4)
     scales = (0.05 * torch.rand((N, K // G), device=device)).to(dtype)
