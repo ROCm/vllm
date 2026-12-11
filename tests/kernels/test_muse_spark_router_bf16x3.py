@@ -19,20 +19,9 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.mark.parametrize(
     "num_tokens",
-    [
-        1,
-        33,
-        300,
-        # The 513-1024 row that ROCm splits off.
-        pytest.param(
-            700,
-            marks=pytest.mark.skipif(
-                not current_platform.is_rocm(), reason="ROCm-only table row"
-            ),
-        ),
-        1100,
-        5000,
-    ],
+    # Each side of every table boundary on gfx950, plus the sizes in between.
+    [1, 16, 17, 64, 65, 128, 129, 256, 257, 300, 512, 513, 700, 1024, 1025, 2048, 2049]
+    + [4096, 4097, 6144, 6145, 8000],
 )
 def test_router_bf16x3_gemm_is_fp32_exact(num_tokens):
     """Three bf16 planes carry the fp32 router weight exactly, at every size."""

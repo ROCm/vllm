@@ -9,35 +9,35 @@ import functools
 
 import torch
 
-from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
-# (max tokens, BLOCK_M, BLOCK_N, BLOCK_K, splits, num_warps) for the Muse router
-# shape (N=256, K=8192), tuned on MI350X (CDNA4, gfx950).
+# (max tokens, BLOCK_M, BLOCK_N, BLOCK_K, splits, num_warps, num_stages) for the Muse
+# router shape (N=256, K=8192). CDNA4 (gfx950) is tuned on MI355X over tile, split-K,
+# warps and pipeline stages on Triton 3.8 and 3.9; one table serves both.
 _CONFIGS_CDNA4 = (
-    (16, 16, 32, 128, 32, 2),
-    (64, 64, 32, 128, 32, 2),
-    (128, 64, 32, 128, 16, 2),
-    (256, 64, 64, 128, 16, 4),
-    # 128/64/128 exceeds the 160 KiB of LDS on Triton 3.9, so ROCm splits it.
-    *(
-        ((512, 128, 64, 64, 16, 8), (1024, 128, 128, 64, 16, 8))
-        if current_platform.is_rocm()
-        else ((1024, 128, 64, 128, 16, 8),)
-    ),
-    (4096, 128, 128, 64, 8, 8),
-    (None, 128, 128, 64, 4, 8),
+    (16, 16, 16, 64, 16, 2, 3),
+    (64, 32, 16, 64, 16, 2, 3),
+    (128, 64, 32, 64, 16, 4, 3),
+    (256, 64, 64, 64, 16, 8, 3),
+    (512, 128, 64, 64, 16, 8, 3),
+    (1024, 128, 64, 64, 8, 8, 3),
+    (2048, 128, 64, 64, 4, 8, 3),
+    (4096, 256, 128, 32, 8, 8, 3),
+    (6144, 128, 128, 32, 8, 4, 2),
+    (None, 256, 128, 32, 8, 8, 3),
 )
 # Tuned on MI300X (CDNA3, gfx942). Its 64 KiB of LDS rejects some of the CDNA4 tiles.
 _CONFIGS_CDNA3 = (
-    (16, 32, 32, 64, 32, 4),
-    (128, 64, 64, 128, 32, 4),
-    (256, 64, 64, 128, 16, 4),
-    (512, 64, 64, 128, 8, 4),
-    (1024, 128, 128, 64, 16, 8),
-    (2048, 128, 128, 64, 8, 8),
-    (None, 128, 128, 64, 4, 8),
+    (16, 32, 32, 64, 32, 4, 2),
+    (128, 64, 64, 128, 32, 4, 2),
+    (256, 64, 64, 128, 16, 4, 2),
+    (512, 64, 64, 128, 8, 4, 2),
+    (1024, 128, 128, 64, 16, 8, 2),
+    (2048, 128, 128, 64, 8, 8, 2),
+    (None, 128, 128, 64, 4, 8, 2),
 )
+# matrix_instr_nonkdim per architecture (0 lets Triton choose).
+_MFMA_NONKDIM = {3: 0, 4: 16}
 
 
 _CONFIGS = {3: _CONFIGS_CDNA3, 4: _CONFIGS_CDNA4}
@@ -51,7 +51,14 @@ def _device_configs() -> tuple[tuple, ...]:
     return _CONFIGS[get_cdna_version()]
 
 
-def _config(num_tokens: int) -> tuple[int, int, int, int, int]:
+@functools.cache
+def _nonkdim() -> int:
+    from vllm.platforms.rocm import get_cdna_version
+
+    return _MFMA_NONKDIM[get_cdna_version()]
+
+
+def _config(num_tokens: int) -> tuple[int, int, int, int, int, int]:
     for max_tokens, *cfg in _device_configs():
         if max_tokens is None or num_tokens <= max_tokens:
             return tuple(cfg)  # type: ignore[return-value]
@@ -61,7 +68,7 @@ def _config(num_tokens: int) -> tuple[int, int, int, int, int]:
 def supports_router_bf16x3(num_experts: int, hidden_size: int) -> bool:
     return all(
         num_experts % bn == 0 and hidden_size % (splits * bk) == 0
-        for _, _, bn, bk, splits, _ in _device_configs()
+        for _, _, bn, bk, splits, _, _ in _device_configs()
     )
 
 
@@ -136,7 +143,7 @@ def router_bf16x3_gemm(
     assert planes.shape == (3, n, k)
     if m == 0:
         return torch.empty((m, n), dtype=torch.float32, device=x.device)
-    block_m, block_n, block_k, splits, num_warps = _config(m)
+    block_m, block_n, block_k, splits, num_warps, num_stages = _config(m)
     part = torch.empty((splits, m, n), dtype=torch.float32, device=x.device)
     _router_bf16x3_kernel[(n // block_n, splits, triton.cdiv(m, block_m))](
         x,
@@ -150,6 +157,8 @@ def router_bf16x3_gemm(
         BLOCK_N=block_n,
         BLOCK_K=block_k,
         num_warps=num_warps,
+        num_stages=num_stages,
+        matrix_instr_nonkdim=_nonkdim(),
     )
     if not reduce_splits:
         return part
