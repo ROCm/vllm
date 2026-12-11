@@ -14,7 +14,7 @@ ARG AITER_REPO="https://github.com/ROCm/aiter.git"
 ARG MORI_BRANCH="v1.2.4"
 ARG MORI_REPO="https://github.com/ROCm/mori.git"
 ARG ROCM_SYSTEMS_REPO="https://github.com/ROCm/rocm-systems.git"
-ARG ROCM_RUNTIME_COMMIT="e695de63c4e10754a8c11a88257929cb4bc85747" # users/mattwong/develop-1205-vllm-patch: rocm-systems develop plus DEBUG_CLR_FORCE_*DEV_SIGNALS and the ROCr InterceptQueue fixes
+ARG ROCM_RUNTIME_COMMIT="1fb79a2be4672b81edc13e81b9f912e30160e270" # users/mattwong/develop-1211-vllm-patch: rocm-systems develop plus DEBUG_CLR_FORCE_*DEV_SIGNALS and the InterceptQueue retry wake-up fix
 
 # TheRock configuration
 ARG SITE_PACKAGES=/usr/local/lib/python${PYTHON_VERSION}/dist-packages
