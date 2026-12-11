@@ -227,7 +227,7 @@ __device__ __forceinline__ void load_act_chunk_into_lds(
 // the deep-K case, where it is staged there a chunk at a time.
 // A_CHUNK: number of K-elements processed per thread per step.
 // Weights are packed as 2 int4 values per byte: [M, K/2] bytes.
-// GROUP_SIZE: 0 = per-channel scale [M], >0 = per-group scale [M,
+// GROUP_SIZE: 0 = per-channel scale [M, 1], >0 = per-group scale [M,
 // K/GROUP_SIZE].
 //   Requires GROUP_SIZE % A_CHUNK == 0 when GROUP_SIZE > 0.
 // B_row_stride_bytes is the per-row byte stride of the packed weights.
@@ -595,7 +595,7 @@ __device__ __forceinline__ void wvSplitK_int4_compute_sml_(
       for (int n = 0; n < N; n++) {
         for (int i = 0; i < YTILE; i++) {
           if constexpr (GROUP_SIZE == 0) {
-            sum[n][i] *= __s2float(scale[m + i]);
+            sum[n][i] *= __s2float(scale[(m + i) * group_stride]);
           }
           if (BIAS) sum[n][i] += __s2float(BIAS[(m + i) % Bx + (n % By) * M]);
           C[m + i + n * M] = __float2s<scalar_t>(sum[n][i]);
@@ -886,7 +886,7 @@ __device__ __forceinline__ void wvSplitK_int4_compute_(
         for (int i = 0; i < YTILE; i++) {
           if (commitColumn[i]) {
             if constexpr (GROUP_SIZE == 0) {
-              sum[n][i] *= __s2float(scale[m + i]);
+              sum[n][i] *= __s2float(scale[(m + i) * group_stride]);
             }
             if (BIAS) sum[n][i] += __s2float(BIAS[(m + i) % Bx + (n % By) * M]);
             C[m + i + n * M] = __float2s<scalar_t>(sum[n][i]);
@@ -954,7 +954,8 @@ static int mindiv_int4(int N, int div1, int div2) {
 //   8 uint4 per word along dim 0)
 //   If provided, kernel dequants as (nibble - zp_raw) * scale (asymmetric).
 //   If absent, kernel dequants as (nibble - 8) * scale (symmetric uint4b8).
-// group_size: 32, 64, or 128
+// group_size: 32, 64, 128, or -1 for per-channel scales [M, 1] (the kernels'
+//   GROUP_SIZE = 0), symmetric only
 
 template <int N>
 torch::Tensor wvSplitK_int4_g_impl(VLLM_SKINNY_INT4_SIG) {
@@ -988,11 +989,16 @@ torch::Tensor wvSplitK_int4_g_impl(VLLM_SKINNY_INT4_SIG) {
       "Activation must be float16 or bfloat16");
   TORCH_CHECK(in_scale.dtype() == in_b.dtype(),
               "Scale dtype must match activation dtype");
-  TORCH_CHECK(group_size == 32 || group_size == 64 || group_size == 128,
-              "group_size must be 32, 64, or 128, got ", group_size);
-  TORCH_CHECK(K_in % group_size == 0,
+  const bool per_channel = group_size == -1;
+  TORCH_CHECK(
+      per_channel || group_size == 32 || group_size == 64 || group_size == 128,
+      "group_size must be -1, 32, 64, or 128, got ", group_size);
+  TORCH_CHECK(per_channel || K_in % group_size == 0,
               "K must be divisible by group_size=", group_size);
-  int64_t num_groups = K_in / group_size;
+  // The GROUP_SIZE = 0 kernels have no zero-point arm.
+  TORCH_CHECK(!(per_channel && in_zero_points.has_value()),
+              "Per-channel (group_size=-1) weights must be symmetric");
+  int64_t num_groups = per_channel ? 1 : K_in / group_size;
   TORCH_CHECK(in_scale.dim() == 2,
               "Scale must be 2D [M, K/group_size], got shape ",
               in_scale.sizes());
@@ -1084,24 +1090,29 @@ torch::Tensor wvSplitK_int4_g_impl(VLLM_SKINNY_INT4_SIG) {
 #define WVSPLITK_INT4G(_YTILE, _UNRL, _N, _GS, _HAS_ZP) \
   WVSPLITK_INT4G_LAUNCH(32, _YTILE, _UNRL, _N, _GS, _HAS_ZP)
 
+// Expands _LAUNCH(..., GROUP_SIZE, _HAS_ZP) for the runtime group_size, one of
+// those checked above. Only the symmetric kernels exist per channel.
+#define WVSPLIT_INT4G_FOR_GS(_HAS_ZP, _LAUNCH, ...) \
+  if (group_size == -1) {                           \
+    if constexpr (!(_HAS_ZP)) {                     \
+      _LAUNCH(__VA_ARGS__, 0, _HAS_ZP)              \
+    }                                               \
+  } else if (group_size == 32) {                    \
+    _LAUNCH(__VA_ARGS__, 32, _HAS_ZP)               \
+  } else if (group_size == 64) {                    \
+    _LAUNCH(__VA_ARGS__, 64, _HAS_ZP)               \
+  } else {                                          \
+    _LAUNCH(__VA_ARGS__, 128, _HAS_ZP)              \
+  }
+
 #define WVSPLIT_INT4G_GS(_YTILE, _UNRL, _N, _HAS_ZP) \
-  if (group_size == 32)                              \
-    WVSPLITK_INT4G(_YTILE, _UNRL, _N, 32, _HAS_ZP)   \
-  else if (group_size == 64)                         \
-    WVSPLITK_INT4G(_YTILE, _UNRL, _N, 64, _HAS_ZP)   \
-  else                                               \
-    WVSPLITK_INT4G(_YTILE, _UNRL, _N, 128, _HAS_ZP)
+  WVSPLIT_INT4G_FOR_GS(_HAS_ZP, WVSPLITK_INT4G, _YTILE, _UNRL, _N)
 
 #define WVSPLITK_INT4G_W_AC(_YTILE, _UNRL, _W, _AC, _N, _GS, _HAS_ZP) \
   WVSPLITK_INT4G_LAUNCH_W_AC(32, _YTILE, _W, _AC, _UNRL, _N, _GS, _HAS_ZP)
 
 #define WVSPLIT_INT4G_GS_W_AC(_YTILE, _UNRL, _W, _AC, _N, _HAS_ZP) \
-  if (group_size == 32)                                            \
-    WVSPLITK_INT4G_W_AC(_YTILE, _UNRL, _W, _AC, _N, 32, _HAS_ZP)   \
-  else if (group_size == 64)                                       \
-    WVSPLITK_INT4G_W_AC(_YTILE, _UNRL, _W, _AC, _N, 64, _HAS_ZP)   \
-  else                                                             \
-    WVSPLITK_INT4G_W_AC(_YTILE, _UNRL, _W, _AC, _N, 128, _HAS_ZP)
+  WVSPLIT_INT4G_FOR_GS(_HAS_ZP, WVSPLITK_INT4G_W_AC, _YTILE, _UNRL, _W, _AC, _N)
 
 // Launch for shapes whose activation does not fit LDS in one go, falling back
 // to the medium kernel when M rules the chunked path out. Its own macro so the
@@ -1133,12 +1144,7 @@ torch::Tensor wvSplitK_int4_g_impl(VLLM_SKINNY_INT4_SIG) {
   WVSPLITK_INT4G_LAUNCH_CHUNKED(32, _YTILE, _UNRL, _N, _GS, _HAS_ZP)
 
 #define WVSPLIT_INT4G_GS_CHUNKED(_YTILE, _UNRL, _N, _HAS_ZP) \
-  if (group_size == 32)                                      \
-    WVSPLITK_INT4G_CHUNKED(_YTILE, _UNRL, _N, 32, _HAS_ZP)   \
-  else if (group_size == 64)                                 \
-    WVSPLITK_INT4G_CHUNKED(_YTILE, _UNRL, _N, 64, _HAS_ZP)   \
-  else                                                       \
-    WVSPLITK_INT4G_CHUNKED(_YTILE, _UNRL, _N, 128, _HAS_ZP)
+  WVSPLIT_INT4G_FOR_GS(_HAS_ZP, WVSPLITK_INT4G_CHUNKED, _YTILE, _UNRL, _N)
 
 // Per-target tuples; a case they do not cover falls back to the generic
 // tiles below.  Each returns from the caller once it launches.
@@ -1323,6 +1329,7 @@ torch::Tensor wvSplitK_int4_g_impl(VLLM_SKINNY_INT4_SIG) {
 #undef WVSPLIT_INT4G_GS_W_AC
 #undef WVSPLITK_INT4G_LAUNCH
 #undef WVSPLITK_INT4G
+#undef WVSPLIT_INT4G_FOR_GS
 #undef WVSPLIT_INT4G_GS
 #undef WVSPLITK_INT4G_LAUNCH_CHUNKED
 #undef WVSPLITK_INT4G_CHUNKED

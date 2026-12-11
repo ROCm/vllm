@@ -71,8 +71,9 @@ def _dequant_reference(
     zp_nkg: [N, K//G] int32 raw zero points in [0, 15], or None for
             symmetric (uint4b8, dequant subtracts 8)
     """
-    G = group_size
-    assert w_int4_nk.shape[1] % G == 0
+    K = w_int4_nk.shape[1]
+    G = K if group_size == -1 else group_size
+    assert K % G == 0
     s_full = scales_nkg.repeat_interleave(G, dim=1).to(torch.float32)
     z_full = 8.0 if zp_nkg is None else zp_nkg.repeat_interleave(G, dim=1).float()
     return (w_int4_nk.to(torch.float32) - z_full) * s_full
@@ -128,11 +129,14 @@ def test_rdna_hybrid_w4a16_apply_matches_reference(
     """
     if not torch.cuda.is_available():
         pytest.skip("CUDA/HIP device not available")
+    if has_zp and group_size == -1:
+        pytest.skip("per-channel weights are symmetric only")
 
     set_random_seed(0)
 
     K, N = 1024, 256
-    assert K % group_size == 0 and K % 8 == 0 and N % 8 == 0
+    G = K if group_size == -1 else group_size
+    assert K % G == 0 and K % 8 == 0 and N % 8 == 0
 
     # Activations.
     x_mk = (0.25 * torch.randn((M, K), device=device, dtype=torch.float32)).to(dtype)
@@ -144,24 +148,20 @@ def test_rdna_hybrid_w4a16_apply_matches_reference(
 
     # Scales [N, K//G] in act dtype.
     scales_nkg = (
-        0.05 * torch.rand((N, K // group_size), device=device, dtype=torch.float32)
+        0.05 * torch.rand((N, K // G), device=device, dtype=torch.float32)
     ).to(dtype)
 
     # Optional raw zero points, [N, K//G] int32 for the reference and packed
     # along N for the op.
     if has_zp:
-        zp_nkg = torch.randint(
-            0, 16, (N, K // group_size), device=device, dtype=torch.int32
-        )
+        zp_nkg = torch.randint(0, 16, (N, K // G), device=device, dtype=torch.int32)
         w_zp = _pack_zp_rows_for_kernel(zp_nkg)
     else:
         zp_nkg = None
         w_zp = None
 
     w_dequant = (
-        dequantize_w4a16(
-            w_int4_nk, scales_nkg, zp_nkg, group_size, 0 if has_zp else 8, dtype
-        )
+        dequantize_w4a16(w_int4_nk, scales_nkg, zp_nkg, G, 0 if has_zp else 8, dtype)
         if use_dequant
         else None
     )
@@ -510,7 +510,7 @@ def test_rdna_hybrid_w4a16_process_weights_symmetric_repack(
     set_random_seed(0)
 
     K, N = 256, 136  # N exercises the shuffle kernel's partial block.
-    G = group_size
+    G = K if group_size == -1 else group_size
     assert K % G == 0
 
     # Reference unpacked weights, then pack into CT checkpoint layout [N, K//8].
@@ -534,7 +534,7 @@ def test_rdna_hybrid_w4a16_process_weights_symmetric_repack(
         partition_weight_shape=(K, N),
         weight_type=scalar_types.uint4b8,
         act_type=torch.float16,
-        group_size=G,
+        group_size=group_size,
         zero_points=False,
     )
     kernel = RDNAHybridW4A16LinearKernel(
@@ -563,7 +563,8 @@ def test_rdna_hybrid_w4a16_process_weights_symmetric_repack(
 
 
 @pytest.mark.skipif(not on_gfx1x(), reason="Hybrid path is gfx11/gfx12 only")
-@pytest.mark.parametrize("group_size", SUPPORTED_GROUP_SIZES)
+# Per-channel (-1) weights are symmetric only.
+@pytest.mark.parametrize("group_size", [g for g in SUPPORTED_GROUP_SIZES if g > 0])
 @pytest.mark.parametrize("layout", ["ct", "gptq"])
 def test_rdna_hybrid_w4a16_process_weights_asymmetric_repack(
     group_size, layout, dist_init
@@ -625,6 +626,50 @@ def test_rdna_hybrid_w4a16_process_weights_asymmetric_repack(
     torch.testing.assert_close(w_q_i32, expected_packed)
     expected_scales = scales_ckpt_nkg if layout == "ct" else scales_ckpt_nkg.t()
     torch.testing.assert_close(layer.weight_scale, expected_scales)
+
+
+@pytest.mark.skipif(not on_gfx1x(), reason="Hybrid path is gfx11/gfx12 only")
+@pytest.mark.parametrize("M", [1, 64], ids=["M=1_decode", "M=64_prefill"])
+def test_rdna_hybrid_w4a16_per_channel_gptq_layer(M, dist_init):
+    """A per-channel GPTQ layer, whose scales load as [1, N], gives the
+    reference result on both the HIP and the Triton path."""
+    from vllm.model_executor.kernels.linear.mixed_precision.MPLinearKernel import (
+        MPLinearLayerConfig,
+    )
+    from vllm.scalar_type import scalar_types
+
+    set_random_seed(0)
+    K, N = 1024, 256
+    w_int4_kn = torch.randint(0, 16, (K, N), device=device, dtype=torch.int32)
+    scales_1n = 0.05 * torch.rand((1, N), device=device, dtype=torch.float16)
+    layer = _build_dummy_layer(
+        _pack_int4_along_k_to_ckpt(w_int4_kn).t().contiguous(),
+        scales_1n,
+        None,
+        layout="gptq",
+    )
+    config = MPLinearLayerConfig(
+        full_weight_shape=(K, N),
+        partition_weight_shape=(K, N),
+        weight_type=scalar_types.uint4b8,
+        act_type=torch.float16,
+        group_size=-1,
+        zero_points=False,
+    )
+    kernel = RDNAHybridW4A16LinearKernel(
+        config,
+        w_q_param_name="weight_packed",
+        w_s_param_name="weight_scale",
+        w_zp_param_name=None,
+    )
+    kernel.process_weights_after_loading(layer)
+
+    x = (0.25 * torch.randn((M, K), device=device)).to(torch.float16)
+    out = kernel.apply_weights(layer, x)
+    ref = _rdna_hybrid_w4a16_reference(
+        x, w_int4_kn.t(), scales_1n.t(), None, -1, bias=None
+    )
+    torch.testing.assert_close(out, ref, rtol=2e-2, atol=2e-2)
 
 
 @pytest.mark.skipif(not on_gfx1151(), reason="The carrier is gfx1151 only")
@@ -712,11 +757,12 @@ def _build_prefill_dequant_case(K: int, N: int, G: int, has_zp: bool):
     )
     from vllm.scalar_type import scalar_types
 
+    num_groups = 1 if G == -1 else K // G
     w_int4_kn = torch.randint(0, 16, (K, N), device=device, dtype=torch.int32)
-    scales_nkg = 0.05 * torch.rand((N, K // G), device=device, dtype=torch.float16)
+    scales_nkg = 0.05 * torch.rand((N, num_groups), device=device, dtype=torch.float16)
     if has_zp:
         zeros_int4_gn = torch.randint(
-            0, 16, (K // G, N), device=device, dtype=torch.int32
+            0, 16, (num_groups, N), device=device, dtype=torch.int32
         )
         zeros_ckpt = _pack_int4_along_n_for_zp(zeros_int4_gn).t().contiguous()
         zp_nkg = zeros_int4_gn.t().contiguous()
@@ -770,14 +816,18 @@ def test_rdna_hybrid_w4a16_prefill_dequant_mode_normalized(value, expected):
 
 
 @pytest.mark.skipif(not on_gfx1x(), reason="Hybrid path is gfx11/gfx12 only")
+@pytest.mark.parametrize("G", [-1, 128])
 @pytest.mark.parametrize("has_zp", [False, True])
 @pytest.mark.parametrize("mode", ["disable", "enable"])
-def test_rdna_hybrid_w4a16_prefill_dequant_cached(mode, has_zp, dist_init):
+def test_rdna_hybrid_w4a16_prefill_dequant_cached(mode, has_zp, G, dist_init):
     """Enabling caches the dense copy; disabled caches nothing."""
     from vllm.config import set_current_vllm_config
 
+    if has_zp and G == -1:
+        pytest.skip("per-channel weights are symmetric only")
+
     set_random_seed(0)
-    K, N, G = 256, 128, 128
+    K, N = 256, 128
     layer, kernel, w_int4_nk, scales_nkg, zp_nkg = _build_prefill_dequant_case(
         K, N, G, has_zp
     )
@@ -803,7 +853,8 @@ def test_rdna_hybrid_w4a16_prefill_dequant_cached(mode, has_zp, dist_init):
 
 @pytest.mark.skipif(not on_gfx1x(), reason="Hybrid path is gfx11/gfx12 only")
 @pytest.mark.parametrize(
-    "group_size,expected_ok", [(32, True), (64, True), (128, True), (256, False)]
+    "group_size,expected_ok",
+    [(-1, True), (32, True), (64, True), (128, True), (256, False)],
 )
 def test_hybrid_can_implement_group_size(group_size, expected_ok):
     from vllm.model_executor.kernels.linear.mixed_precision.MPLinearKernel import (
@@ -844,9 +895,9 @@ def _hip_skinny_reference(
     """
     K = a_mk.shape[1]
     N = w_int4_nk.shape[0]
-    num_groups = K // group_size
+    G = K if group_size == -1 else group_size
 
-    w_g = w_int4_nk.to(torch.float32).view(N, num_groups, group_size)
+    w_g = w_int4_nk.to(torch.float32).view(N, K // G, G)
     zp = 8.0 if zp_nkg is None else zp_nkg.to(torch.float32).unsqueeze(-1)
     s = scales_nkg.to(torch.float32).unsqueeze(-1)
     w_dequant = ((w_g - zp) * s).view(N, K)
@@ -922,6 +973,20 @@ def _hip_skinny_reference(
         (8, 20992, 512, 32),
         (8, 2048, 502, 64),
         (7, 8192, 502, 64),
+        # Per channel (G = -1, symmetric only) on the same families of tuples:
+        # LDS-resident, deep K, the gfx115x A_CHUNK = 32 and gfx1151 per-target
+        # tuples, K-chunked, wide, and the medium kernel for N = 502.
+        (1, 256, 256, -1),
+        (3, 512, 256, -1),
+        (5, 4096, 256, -1),
+        (1, 4096, 256, -1),
+        (1, 8192, 256, -1),
+        (1, 1536, 2560, -1),
+        (2, 2048, 1024, -1),
+        (5, 21504, 512, -1),
+        (8, 20992, 512, -1),
+        (8, 2048, 502, -1),
+        (7, 8192, 502, -1),
     ],
 )
 def test_hip_skinny_wvSplitK_int4_g(dtype, M, K, N, G, has_zp):
@@ -935,6 +1000,8 @@ def test_hip_skinny_wvSplitK_int4_g(dtype, M, K, N, G, has_zp):
         pytest.skip("deep-K HIP path is gfx115x only")
     if has_zp and N % 8:
         pytest.skip("zero points pack 8 output rows per word")
+    if has_zp and G == -1:
+        pytest.skip("per-channel weights are symmetric only")
 
     set_random_seed(0)
 
@@ -944,14 +1011,13 @@ def test_hip_skinny_wvSplitK_int4_g(dtype, M, K, N, G, has_zp):
     b_packed_i32 = pack_int4_exllama_shuffle(w_int4_nk)
     b_packed_i8 = b_packed_i32.view(torch.int8)
 
-    scales = (0.05 * torch.rand((N, K // G), device=device, dtype=torch.float32)).to(
-        dtype
-    )
+    num_groups = 1 if G == -1 else K // G
+    scales = (0.05 * torch.rand((N, num_groups), device=device)).to(dtype)
 
     zp_nkg = None
     zp_packed = None
     if has_zp:
-        zp_nkg = torch.randint(0, 16, (N, K // G), device=device, dtype=torch.int32)
+        zp_nkg = torch.randint(0, 16, (N, num_groups), device=device, dtype=torch.int32)
         zp_packed = _pack_zp_rows_for_kernel(zp_nkg)
 
     cu_count = num_compute_units()
@@ -964,7 +1030,7 @@ def test_hip_skinny_wvSplitK_int4_g(dtype, M, K, N, G, has_zp):
 
 @pytest.mark.skipif(not on_gfx1x(), reason="Hybrid path is gfx11/gfx12 only")
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("G", [32, 128])
+@pytest.mark.parametrize("G", [-1, 32, 128])
 @pytest.mark.parametrize("has_zp", [False, True])
 @pytest.mark.parametrize("M", [2, 64], ids=["M=2_decode", "M=64_prefill"])
 def test_hip_skinny_padded_group_stride(dtype, G, has_zp, M):
@@ -976,9 +1042,12 @@ def test_hip_skinny_padded_group_stride(dtype, G, has_zp, M):
     """
     from vllm.utils.platform_utils import num_compute_units
 
+    if has_zp and G == -1:
+        pytest.skip("per-channel weights are symmetric only")
+
     set_random_seed(0)
     K, N = 2048, 256
-    num_groups = K // G
+    num_groups = 1 if G == -1 else K // G
     pad = 7
 
     a = (0.25 * torch.randn((M, K), device=device, dtype=torch.float32)).to(dtype)
@@ -1111,6 +1180,30 @@ def test_wvsplitk_int4_g_rejects_undersized_weight_view():
 
     with pytest.raises(RuntimeError, match=r"must contain M\*K/2 bytes"):
         ops.wvSplitK_int4_g(undersized, a, scales, num_compute_units(), G, None, None)
+
+
+@pytest.mark.skipif(not on_gfx1x(), reason="Hybrid path is gfx11/gfx12 only")
+@pytest.mark.skipif(
+    not hasattr(torch.ops, "_rocm_C")
+    or not hasattr(torch.ops._rocm_C, "wvSplitK_int4_g"),
+    reason="wvSplitK_int4_g not built",
+)
+def test_wvsplitk_int4_g_rejects_per_channel_zero_points():
+    """The per-channel kernels have no zero-point arm, so zero points raise
+    instead of being ignored."""
+    import vllm._custom_ops as ops
+    from vllm.utils.platform_utils import num_compute_units
+
+    K, N, M = 256, 64, 1
+    a = torch.randn((M, K), device=device, dtype=torch.float16)
+    w = torch.randint(0, 255, (N, K // 2), device=device, dtype=torch.uint8).view(
+        torch.int8
+    )
+    scales = torch.rand((N, 1), device=device, dtype=torch.float16)
+    zp = torch.zeros((N // 8, 1), device=device, dtype=torch.int32)
+
+    with pytest.raises(RuntimeError, match="must be symmetric"):
+        ops.wvSplitK_int4_g(w, a, scales, num_compute_units(), -1, zp, None)
 
 
 # ---------------------------------------------------------------------------

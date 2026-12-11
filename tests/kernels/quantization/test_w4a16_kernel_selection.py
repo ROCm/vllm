@@ -31,9 +31,12 @@ def _expected_rocm_kernel(weight_type, group_size: int) -> str:
     AiterHipbW4A16LinearKernel comes first only with VLLM_ROCM_USE_AITER=1,
     which these tests leave off.
     """
-    if on_gfx1100() and weight_type == scalar_types.uint4b8:
+    symmetric = weight_type == scalar_types.uint4b8
+    if on_gfx1100() and symmetric and group_size > 0:
         return "RDNA3W4A16LinearKernel"
-    if on_gfx1x() and group_size in _HYBRID_GROUP_SIZES:
+    if on_gfx1x() and (
+        group_size in _HYBRID_GROUP_SIZES or (group_size == -1 and symmetric)
+    ):
         return "RDNAHybridW4A16LinearKernel"
     return "TritonW4A16LinearKernel"
 
@@ -70,3 +73,21 @@ def test_choose_mp_linear_kernel_uint4_asymmetric():
 
     kernel_type = choose_mp_linear_kernel(config)
     assert kernel_type.__name__ == _expected_rocm_kernel(scalar_types.uint4, 64)
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm only")
+@pytest.mark.parametrize("weight_type", [scalar_types.uint4b8, scalar_types.uint4])
+def test_choose_mp_linear_kernel_per_channel(weight_type):
+    # Per-channel GPTQ (group_size=-1), e.g. MiniCPM-o-2_6-int4.
+    K, N = 3584, 512
+    config = MPLinearLayerConfig(
+        full_weight_shape=(K, N),
+        partition_weight_shape=(K, N),
+        weight_type=weight_type,
+        act_type=torch.float16,
+        group_size=-1,
+        zero_points=weight_type == scalar_types.uint4,
+    )
+
+    kernel_type = choose_mp_linear_kernel(config)
+    assert kernel_type.__name__ == _expected_rocm_kernel(weight_type, -1)
