@@ -51,6 +51,7 @@ from .interfaces import (
     is_attention_free,
     is_hybrid,
     requires_raw_input_tokens,
+    supports_expert_replicas,
     supports_hc_sp,
     supports_kv_cache_grouping,
     supports_lora,
@@ -1031,6 +1032,7 @@ class _ModelInfo:
     supports_lora: bool
     supports_hc_sp: bool
     supports_multi_kv_head_dcp: bool
+    supports_expert_replicas: bool
     has_inner_state: bool
     is_attention_free: bool
     is_hybrid: bool
@@ -1043,8 +1045,6 @@ class _ModelInfo:
     supports_mm_device_do_normalize: bool
     # Fully-qualified name of `SpeculativeDraftModel.speculator_config_class`.
     speculator_config_class: str | None
-    # Whether a draft model may reuse the target's input embedding under PP.
-    may_use_target_embed: bool
 
     @staticmethod
     def from_model_cls(model: type[nn.Module]) -> "_ModelInfo":
@@ -1070,6 +1070,7 @@ class _ModelInfo:
             supports_multi_kv_head_dcp=getattr(
                 model, "supports_multi_kv_head_dcp", False
             ),
+            supports_expert_replicas=supports_expert_replicas(model),
             has_inner_state=has_inner_state(model),
             is_attention_free=is_attention_free(model),
             is_hybrid=is_hybrid(model),
@@ -1091,7 +1092,6 @@ class _ModelInfo:
                 if (config_cls := getattr(model, "speculator_config_class", None))
                 else None
             ),
-            may_use_target_embed=hasattr(model, "has_own_embed_tokens"),
         )
 
 
@@ -1682,6 +1682,14 @@ class _ModelRegistry:
         """Check support for HC SP without changing MoE parallelism."""
         model_info, _ = self.inspect_model_cls(architectures, model_config)
         return model_info.supports_hc_sp
+
+    def is_expert_replicas_supported_model(
+        self,
+        architectures: str | list[str],
+        model_config: ModelConfig,
+    ) -> bool:
+        model_info, _ = self.inspect_model_cls(architectures, model_config)
+        return model_info.supports_expert_replicas
 
 
 def _resolve_module_name(mod_relname: str) -> str:
