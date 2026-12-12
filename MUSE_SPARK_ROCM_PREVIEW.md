@@ -1,4 +1,4 @@
-# Muse Spark Open on ROCm (MI355X): optimization preview, 2026-12-11
+# Muse Spark Open on ROCm (MI355X): optimization preview, 2026-12-11 (updated 2026-12-12)
 
 This branch is a preview of the Muse Spark Open optimizations for ROCm (MI355X, gfx950) that are under review in vLLM and AITER. It is the 13 open vLLM PRs below merged on `main` at [`61fffbc9c8`](https://github.com/vllm-project/vllm/commit/61fffbc9c8) (2026-12-11) in landing order, with the merge conflicts resolved by hand. It replaces the [11-17 preview](https://github.com/ROCm/vllm/tree/mawong/muse-spark-rocm-preview-1117).
 
@@ -17,10 +17,12 @@ It is not for production. The branch is rebuilt as the PRs change. Please send f
 | 7 | [#71787](https://github.com/vllm-project/vllm/pull/71787) | Vocab-sharded verification for greedy and top-k batches, target and DSpark draft side | `0fe5aec87d` |
 | 8 | [#71788](https://github.com/vllm-project/vllm/pull/71788) | Monokernel: FP8 dense weights and FP8 (e4m3) KV cache for the decoder and the DSpark drafter | `1b461bacd5` |
 | 9 | [#71789](https://github.com/vllm-project/vllm/pull/71789) | Fused all-reduces, a fused qkv GEMM epilogue and skinny decode GEMMs for TEP decode | `9c0889e11d` |
-| 10 | [#73200](https://github.com/vllm-project/vllm/pull/73200) | Monokernel K3: EP ring1, a faster 8 / 16-row schedule, wave-split full attention | `5e0390054d` |
-| 11 | [#73204](https://github.com/vllm-project/vllm/pull/73204) | Monokernel: request-count dispatch, layers 1 / 61 on the regular FP8 path, EP ring1 on the ring1 placement's copies | `08c2b0a14c` |
+| 10 | [#73200](https://github.com/vllm-project/vllm/pull/73200) | Monokernel K3: EP ring1, a faster 8 / 16-row schedule, wave-split full attention | `2d72a6ea4a` |
+| 11 | [#73204](https://github.com/vllm-project/vllm/pull/73204) | Monokernel: request-count dispatch, layers 1 / 61 on the regular FP8 path, EP ring1 on the ring1 placement's copies | `695a6dec46` |
 | 12 | [#73136](https://github.com/vllm-project/vllm/pull/73136) | DSpark draft on the target's fused layer path, and a fused draft head | `f4bcc25034` |
 | 13 | [#73143](https://github.com/vllm-project/vllm/pull/73143) | Ulysses prefill exchanges on the copy engines | `1c427dc89a` |
+
+Since the 12-11 build, #73200 has one more commit: the monokernel's 8-row `final_pick` poll no longer keeps its per-lane masks live across the spin, which keeps SGPR pressure under the limit (bitwise unchanged). #73204 is rebased onto it.
 
 AITER changes the measured stack used (all open; each applies cleanly on AITER `v0.1.31.post1`):
 
@@ -79,21 +81,33 @@ vllm serve $M "${COMMON[@]}" --tensor-parallel-size 8 --speculative-config "$SPE
 
 At cap 8, steps with 3-8 requests run the regular FP8 path; #9624's rows serve their `o_proj` at 5-8 requests (M 40-64).
 
-**TEP4 (4 GPUs, two servers per node on GPUs 0-3 and 4-7).** `CAP` / `PSI` per point: c24 `48` / `192`; c28 `56` / `192`; c36 `72` / `96`; c48 `96` / `128`; c58 `96` / `128` (see Known limitations).
+**TEP4 (4 GPUs, two servers per node on GPUs 0-3 and 4-7).** `CAP` / `PSI` per point: c24 `48` / `192`; c28 `56` / `192`; c36 `72` / `96`; c48 `96` / `128`; c58 `96` / `128`. c48 and c58 also add vLLM's native CPU KV offload (`OFFLOAD`).
 
 ```bash
+OFFLOAD=()                                  # c24, c28, c36
+# c48, c58: 800 GiB host KV tier per server
+# OFFLOAD=(--kv-offloading-size 800); export PYTORCH_ALLOC_CONF=pinned_max_round_threshold_mb:1024
 vllm serve $M "${COMMON[@]}" --tensor-parallel-size 4 --speculative-config "$SPEC" \
-  --max-num-seqs $CAP --prefill-schedule-interval $PSI --stream-interval 20 \
+  --max-num-seqs $CAP --prefill-schedule-interval $PSI --stream-interval 20 "${OFFLOAD[@]}" \
   --additional-config '{"ulysses_prefill":"full"}' \
-  --expert-replica-config '{"num_replicas":4,"load_profile":"$PWD/muse_spark_preview/expert_load_profile.npy"}'
+  --expert-replica-config "{\"num_replicas\":4,\"load_profile\":\"$PWD/muse_spark_preview/expert_load_profile.npy\"}"
 ```
+
+CPU KV offload at TEP4 c48 and c58:
+
+- `--kv-offloading-size` is in GiB per server, over its 4 ranks. With the default native backend, vLLM adds the `OffloadingConnector`; the GPU KV pool stays the same size.
+- `PYTORCH_ALLOC_CONF=pinned_max_round_threshold_mb:1024`: PyTorch's pinned host allocator rounds each allocation up to the next power of two unless it is larger than this threshold, which is unlimited by default. The offload tier is one large pinned tensor per KV cache tensor on each rank, so without the setting it can pin up to ~2x its configured size. Only pinned allocations above 1 GiB change.
+- Host memory: 800 GiB per TEP4 server is about 58% of one NUMA node on the measured nodes (2 NUMA nodes of ~1.35 TiB each); two servers per node pin 1.6 TiB of the node's ~2.7 TiB. Scale the size down on hosts with less memory.
+- Off at c36 and below: at c36 the GPU pool already holds the working set (the CPU tier added 0.2 points of prefix hit rate), and offload measured slightly negative (0.96 / 0.97 product vs no offload in two same-node rounds, each within single-run noise). c24 and c28 were not tested with offload.
+- TEP8: the monokernel refuses KV connectors, so the TEP8 recipe has no offload.
 
 ## Results
 
 How these were measured:
 
-- This branch's code, built as above, on 8x MI355X nodes, 2026-12-11. Every server checked at startup that it ran this tree, the AITER changes and the tuned rows, and after the run that each PR's code path had engaged.
-- AgentX harness 1.0.12, dataset `semianalysis_cc_traces_weka_062126`, 3600 s per point after 10 warmup requests per lane, a fresh server per point, one run per point (11 points, plus two more caps at c58).
+- This stack's code, built as above, on 8x MI355X nodes, 2026-12-11 (TEP4 c48 and c58: 2026-12-12). The measured build had #73200 without its `final_pick` poll commit; the rest of the code is the same. Every server checked at startup that it ran this tree, the AITER changes and the tuned rows, and after the run that each PR's code path had engaged.
+- AgentX harness 1.0.12, dataset `semianalysis_cc_traces_weka_062126`, 3600 s per point after 10 warmup requests per lane, a fresh server per point, one run per point except TEP4 c48 and c58.
+- TEP4 c48 and c58: two rounds per point on one node. Each round ran an offload server and a no-offload server at the same time on the two halves, swapping halves between rounds. The table shows the offload round with the lower p90 product vs SGLang: c48 round 2, c58 round 1. Each round had one offload tier on the node; with both halves offloading, an earlier c58 run measured 70,208 tok/s/GPU (**1.89** (2.35)).
 - DSpark with 7 draft tokens and synthetic acceptance length 4.05, as in the InferenceX CI.
 - Reference: SGLang's MI355X InferenceX run 47976344016 (2026-12-09), at the same 11 points as its recipe. Our stream interval matches SGLang's at every point. TokenSpeed: its 2026-11-25 InferenceX points where the concurrency matches.
 - Product = (throughput ratio) x (ITL_ref / ITL_ours), ITL = aiperf's `inter_token_latency` (InferenceX `itl`). Above 1 means faster. The headline is at p90, as on the InferenceX dashboard; p50 in parentheses.
@@ -110,10 +124,10 @@ How these were measured:
 | TEP4 c24 | 48 | 41,258 | 3.97 / 4.99 | 2.14 / 3.92 | 38,633, 7.10, 3.01 | **1.52** (1.47) | - |
 | TEP4 c28 | 56 | 45,871 | 4.26 / 5.51 | 2.36 / 4.37 | 41,861, 7.75, 3.39 | **1.54** (1.49) | 1.61 (1.66) |
 | TEP4 c36 | 72 | 57,127 | 4.94 / 6.44 | 1.72 / 3.11 | 49,399, 10.18, 3.04 | **1.83** (1.74) | 1.91 (1.93) |
-| TEP4 c48 | 96 | 64,701 | 6.29 / 9.38 | 2.80 / 5.39 | 56,553, 15.43, 2.82 | **1.88** (2.17) | - |
-| TEP4 c58 | 96 | 54,710 | 10.06 / 37.12 | 4.44 / 14.70 | 57,816, 17.88, 6.10 | **0.46** (1.48) | - |
+| TEP4 c48 | 96, offload | 67,606 | 6.19 / 8.51 | 2.73 / 4.86 | 56,553, 15.43, 2.82 | **2.17** (2.30) | - |
+| TEP4 c58 | 96, offload | 75,948 | 8.28 / 11.41 | 3.49 / 6.26 | 57,816, 17.88, 6.10 | **2.06** (2.49) | - |
 
-At TEP4 c58, cap 80 (SGLang's) measured 50,052 tok/s/GPU at ITL 9.84 / 56.20 ms, TTFT p90 19.40 s (**0.28** (1.38)), and cap 116 measured 52,977 at 9.78 / 38.73 ms, TTFT p90 14.42 s (**0.42** (1.47)).
+The other offload rounds measured c48 67,528 tok/s/GPU at ITL 6.21 / 8.44 ms (**2.18** (2.29)) and c58 76,290 at 8.18 / 11.09 ms (**2.13** (2.54)). The no-offload servers of rounds 1 / 2 measured c48 63,982 / 64,549 tok/s/GPU at ITL p90 9.79 / 9.80 ms (**1.78** / **1.80**) and c58 50,933 / 52,350 at 45.38 / 39.75 ms, TTFT p90 17.03 / 19.16 s (**0.35** / **0.41**). Offload raised the realized prefix hit rate from 93.7% to 95.3% at c48 and from 87.3-87.6% to 95.0% at c58.
 
 TokenSpeed's TP8 points are TP8 without EP.
 
@@ -142,8 +156,8 @@ There is no stack-level accuracy run on this build. Each PR carries its own gate
 ## Known limitations
 
 - gfx950 (MI355X) only, TEP4 and TEP8 (`--enable-expert-parallel`). The monokernel needs `--block-size 16`.
-- TEP4 TTFT p90 is higher than SGLang's at c24, c28 and c48 (3.92 / 4.37 / 5.39 s vs 3.01 / 3.39 / 2.82 s; c36 3.11 vs 3.04 s). SGLang's TP4 recipe adds a host-DRAM prefix-cache tier (HiCache); this branch keeps the prefix cache in GPU memory only.
-- TEP4 c58 is past this recipe's knee: it loses at p90 at every cap tried (80 / 96 / 116: ITL p90 56.2 / 37.1 / 38.7 ms, TTFT p90 19.4 / 14.7 / 14.4 s, against SGLang's 17.9 ms and 6.1 s) while leading at p50 (1.38-1.48). The cap alone does not fix the tail; SGLang's cap of 80 makes it worse, as more requests wait for admission.
+- TEP4 TTFT p90 is higher than SGLang's at c24, c28 and c48 (3.92 / 4.37 / 4.86 s vs 3.01 / 3.39 / 2.82 s) and close at c36 and c58 (3.11 vs 3.04 s, 6.26 vs 6.10 s). SGLang's TP4 recipe adds a host-DRAM prefix-cache tier (HiCache) at every point; this recipe adds vLLM's CPU KV offload at c48 and c58 only.
+- CPU KV offload pins 800 GiB of host memory per TEP4 server (see the launch notes).
 - The AITER changes above are not merged. Without #9500, #73638 falls back to the current stage 1; without #9211 / #9624 and the extra rows, the affected GEMMs and MoE calls use AITER's default dispatch. The PRs' own numbers state which AITER they ran on.
 - Only the BF16 DSpark draft (as shipped) was measured here. The opt-in FP8 draft (`"quantization":"fp8_per_channel"` in the speculative config) works with #73136's fix but was not measured on this build.
 
