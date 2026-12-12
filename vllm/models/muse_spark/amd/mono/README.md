@@ -22,12 +22,17 @@ cover run vLLM's stock path.
   verify batches of 1-16 requests x 8 tokens, FULL CUDA graph or eager.
   8 / 16 rows run K3 (S = 8 / 16); 24-128 rows run HA + HM + HB with the rows
   padded up to S = 32 / 64 / 96 / 128 (`nrows` = the real rows).
+  `--additional-config '{"monokernel_requests": [1, 2]}'` limits the kernels
+  to steps of those request counts (and their builds); the others run stock.
   `--additional-config '{"monokernel_ep_ring1": true}'`: at load every rank
   receives a copy of rank r + 1's routed experts (w13, w2 and their scales,
   about 48 GiB a rank, so the KV cache shrinks by as much). Each K3 launch then
   computes one placement from the step's routing, identical on every rank:
   rank r runs the highest-indexed used experts of rank r + 1 that minimize the
-  largest per-rank expert count. A weight refresh re-sends the copies.
+  largest per-rank expert count. A weight refresh re-sends the copies. With
+  `--expert-replica-config '{"placement": "ring1"}'` the regular path already
+  holds those copies: the kernels view them (no extra memory) and the option
+  defaults to on.
 
 ## Launches (layer i, 1 <= i <= 60)
 

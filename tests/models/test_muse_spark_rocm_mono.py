@@ -36,9 +36,11 @@ from vllm.model_executor.layers.attention.attention import get_attention_context
 from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
 from vllm.models.muse_spark.amd import fp8_dense
 from vllm.models.muse_spark.amd.model import norm_residual_then_norm
-from vllm.models.muse_spark.amd.mono import ring1_option
+from vllm.models.muse_spark.amd.mono import requests_option, ring1_option
 from vllm.models.muse_spark.amd.mono.decoder import (
     FIRST_LAYER,
+    K3_ROWS,
+    K5_ROWS,
     LAST_LAYER,
     HealthWords,
     MonoDims,
@@ -52,6 +54,8 @@ from vllm.models.muse_spark.amd.mono.decoder import (
     fused_attention_layers,
     kv_cache_refusal,
     layer_refusals,
+    mono_rows,
+    ring1_shared,
 )
 from vllm.platforms import current_platform
 from vllm.transformers_utils.configs.muse_spark import MuseSparkTextConfig
@@ -61,6 +65,9 @@ pytestmark = pytest.mark.skip_global_cleanup
 
 NUM_LAYERS = 62
 ROWS_PER_REQUEST = 8
+# The request count the largest build serves, and every build size.
+MAX_MONO_REQUESTS = K5_ROWS[-1] // ROWS_PER_REQUEST
+ALL_BUILDS = sorted({*K3_ROWS, *K5_ROWS})
 
 # The text config of Muse-Spark-Open-816B-A42B (the shape the kernels build).
 CHECKPOINT_TEXT: dict[str, Any] = {
@@ -285,17 +292,145 @@ def test_buckets_pad_rows_up_to_the_next_build() -> None:
         8, 16, 32, 32, 64, 64, 96, 96, 128, 128,
     ]  # fmt: skip
     assert [bucket_of(r) for r in (0, 4, 12, 136)] == [None] * 4
-    assert built_buckets(1) == [8]
-    assert built_buckets(3) == [8, 16, 32]
-    assert built_buckets(16) == built_buckets(128) == [8, 16, 32, 64, 96, 128]
+    assert built_buckets(mono_rows(1, None)) == [8]
+    assert built_buckets(mono_rows(3, None)) == [8, 16, 32]
+    assert built_buckets(mono_rows(128, None)) == ALL_BUILDS
+    assert mono_rows(128, None) == mono_rows(MAX_MONO_REQUESTS, None)
+
+
+@pytest.mark.parametrize(
+    ("extra", "max_num_seqs", "rows", "buckets"),
+    [
+        (
+            {},
+            MAX_MONO_REQUESTS,
+            [ROWS_PER_REQUEST * n for n in range(1, MAX_MONO_REQUESTS + 1)],
+            ALL_BUILDS,
+        ),
+        ({"monokernel_requests": [1, 2]}, 16, [8, 16], [8, 16]),
+        ({"monokernel_requests": [3]}, 16, [24], [32]),
+        ({"monokernel_requests": [2, 5, 16]}, 4, [16], [16]),
+        ({"monokernel_requests": [4]}, 2, [], []),
+    ],
+)
+def test_requests_option_selects_the_steps_and_builds(
+    extra, max_num_seqs, rows, buckets
+) -> None:
+    config = SimpleNamespace(additional_config=extra)
+    assert mono_rows(max_num_seqs, requests_option(config)) == rows
+    assert built_buckets(rows) == buckets
+
+
+def _ring1_config(extra, placement="hot"):
+    replicas = SimpleNamespace(placement=placement)
+    return SimpleNamespace(
+        additional_config=extra,
+        parallel_config=SimpleNamespace(expert_replica_config=replicas),
+    )
 
 
 @pytest.mark.parametrize("value", [1, "true", None])
 def test_ring1_option_takes_a_bool(value) -> None:
-    config = SimpleNamespace(additional_config={"monokernel_ep_ring1": value})
     with pytest.raises(ValueError, match="monokernel_ep_ring1"):
-        ring1_option(config)
-    assert ring1_option(SimpleNamespace(additional_config={})) is False
+        ring1_option(_ring1_config({"monokernel_ep_ring1": value}))
+
+
+@pytest.mark.parametrize(
+    ("extra", "placement", "want"),
+    [
+        ({}, "hot", False),
+        ({}, "ring1", True),
+        ({"monokernel_ep_ring1": True}, "hot", True),
+        ({"monokernel_ep_ring1": True}, "ring1", True),
+        ({"monokernel_ep_ring1": False}, "hot", False),
+        ({"monokernel_ep_ring1": False}, "ring1", False),
+    ],
+)
+def test_ring1_option_follows_the_ring1_placement_unless_set(
+    extra, placement, want
+) -> None:
+    assert ring1_option(_ring1_config(extra, placement)) is want
+
+
+@dataclasses.dataclass
+class _ExpertWeights:
+    w13: torch.Tensor
+    w2: torch.Tensor
+    w13s: torch.Tensor
+    w2s: torch.Tensor
+    ring1: tuple[torch.Tensor, ...] | None = None
+
+
+def _ring1_layers(shapes, ring1=True, own_first=True, dtypes=(torch.uint8,) * 4):
+    """Fake kernel layers whose expert tensors are uint8 views of the first (or,
+    own_first False, second) halves of `[local + local]` storages of `dtypes`
+    holding a known copy."""
+    weights, layers, copies = {}, {}, {}
+    for i in (FIRST_LAYER, LAST_LAYER):
+        storages, own, copy = [], [], []
+        for n, (shape, dtype) in enumerate(zip(shapes, dtypes, strict=True)):
+            raw = torch.arange(2 * shape[0] * shape[1], dtype=torch.uint8).view(
+                2 * shape[0], shape[1]
+            ) + (i + n)
+            st = raw.view(dtype)
+            half = st[: shape[0]] if own_first else st[shape[0] :]
+            storages.append(st)
+            own.append(half.view(torch.uint8))
+            copy.append(raw[shape[0] :].clone())
+        w13, w2, w13s, w2s = own
+        weights[i] = _ExpertWeights(w13, w2, w13s, w2s)
+        rep = SimpleNamespace(ring1=ring1, storages=tuple(storages))
+        layers[i] = SimpleNamespace(feed_forward=SimpleNamespace(expert_replicas=rep))
+        copies[i] = copy
+    return layers, weights, copies
+
+
+# The expert parameters' storage dtypes: MXFP4 weights and E8M0 scales, either
+# typed or as raw bytes.
+_EXPERT_STORAGE_DTYPES = [
+    pytest.param((torch.uint8,) * 4, id="uint8"),
+    pytest.param(
+        (torch.float4_e2m1fn_x2,) * 2 + (torch.float8_e8m0fnu,) * 2, id="fp4_e8m0"
+    ),
+]
+
+
+@pytest.mark.parametrize("dtypes", _EXPERT_STORAGE_DTYPES)
+def test_ring1_shared_views_the_ring1_placement_copies(dtypes) -> None:
+    """The kernels' ring1 copies are the second halves of the placement's
+    storages, viewed (no copy) in the own tensors' shapes and order, whatever
+    the storages' dtype."""
+    shapes = [(4, 6), (4, 3), (4, 2), (4, 1)]  # w13, w2, w13 scales, w2 scales
+    layers, weights, copies = _ring1_layers(shapes, dtypes=dtypes)
+    out = ring1_shared(layers, weights)
+    assert out is not None and out.keys() == weights.keys()
+    for i, lw in out.items():
+        assert lw.ring1 is not None
+        w13, w13s, w2, w2s = lw.ring1
+        st = layers[i].feed_forward.expert_replicas.storages
+        for got, want, storage in zip((w13, w2, w13s, w2s), copies[i], st, strict=True):
+            assert torch.equal(got, want)
+            assert got.untyped_storage().data_ptr() == storage.data_ptr()
+
+
+@pytest.mark.parametrize("case", ["hot", "not_first_half"])
+def test_ring1_shared_refuses_other_storages(case) -> None:
+    """Without the ring1 placement, or where the kernels' tensors are not the
+    storages' first halves, the kernels receive their own copies."""
+    shapes = [(4, 6), (4, 3), (4, 2), (4, 1)]
+    layers, weights, _ = _ring1_layers(
+        shapes, ring1=case != "hot", own_first=case != "not_first_half"
+    )
+    assert ring1_shared(layers, weights) is None
+
+
+@pytest.mark.parametrize(
+    "value", [[], [0], [MAX_MONO_REQUESTS + 1], [True], [1.0], "1,2", 2]
+)
+def test_requests_option_rejects_bad_values(value) -> None:
+    config = SimpleNamespace(additional_config={"monokernel_requests": value})
+    with pytest.raises(ValueError, match="monokernel_requests"):
+        requests_option(config)
 
 
 def test_kv_cache_guard_accepts_only_dense_lbhnc_of_the_configured_dtype() -> None:
@@ -905,10 +1040,11 @@ def _run_mono(
     tiny: TinyModel,
     step: Step,
     bnd: int,
-    buckets: list[int],
+    rows: list[int],
     mode=CUDAGraphMode.NONE,
     ring1_group=None,
     inspect_mono=None,
+    ring1_exchange=True,
 ):
     """The step with the monokernel attached, on the stock launches;
     `inspect_mono(mono, launches)` runs before it is detached."""
@@ -922,11 +1058,12 @@ def _run_mono(
         group=get_tp_group().cpu_group,
         device=torch.device("cuda", 0),
         dims=tiny.dims,
-        buckets=buckets,
+        rows=rows,
         fused_attention=fused_attention_layers(
             tiny.layers, 4096, _AttnFrag.VLLM_MAX_KEYS
         ),
         ring1_group=ring1_group,
+        ring1_exchange=ring1_exchange,
     )
     try:
         out = step.run(tiny, mode)
@@ -973,7 +1110,7 @@ def test_mono_step_matches_the_stock_loop(
     tiny_model.lm.set_aux_hidden_state_layers(aux_layers)
     step = Step(tiny_model, [ROWS_PER_REQUEST] * num_reqs, seed=num_reqs)
     stock = step.run(tiny_model)
-    launches, mono = _run_mono(tiny_model, step, bnd, [8, 16, 32, 64])
+    launches, mono = _run_mono(tiny_model, step, bnd, mono_rows(8, None))
 
     kernels = {name for name, _ in launches.calls}
     assert kernels == ({"k3"} if num_reqs <= 2 else {"ha", "hm", "hb"})
@@ -992,8 +1129,8 @@ def test_fp8_dense_mono_step_matches_the_stock_loop(tiny_model, num_reqs) -> Non
     tiny_model.lm.set_aux_hidden_state_layers((14, 30, 46, 58, 62))
     step = Step(tiny_model, [ROWS_PER_REQUEST] * num_reqs, seed=num_reqs)
     stock = step.run(tiny_model)
-    buckets = built_buckets(16, fp8=True)
-    launches, mono = _run_mono(tiny_model, step, 3, buckets)
+    rows = mono_rows(16, None, fp8=True)
+    launches, mono = _run_mono(tiny_model, step, 3, rows)
 
     kernels = {name for name, _ in launches.calls}
     assert kernels == (
@@ -1018,8 +1155,22 @@ def test_other_steps_run_stock(tiny_model, query_lens, mode) -> None:
     tiny_model.lm.set_aux_hidden_state_layers((14, 30, 46, 58, 62))
     step = Step(tiny_model, query_lens, seed=len(query_lens))
     stock = step.run(tiny_model, mode)
-    launches, mono = _run_mono(tiny_model, step, 0, [8, 16, 32, 64, 96, 128], mode)
+    launches, mono = _run_mono(tiny_model, step, 0, mono_rows(16, None), mode)
     assert launches.calls == []
+    _assert_same_step(stock, mono)
+
+
+@requires_gfx950
+@pytest.mark.parametrize("requests", [[1, 2], [1, 4]])
+@pytest.mark.parametrize("num_reqs", [1, 2, 3, 4])
+def test_monokernel_requests_pick_the_steps(tiny_model, requests, num_reqs) -> None:
+    """Steps of the listed request counts run the launches, the others stock
+    (3 requests under [1, 4]: stock, though the 32-row build serves 4)."""
+    tiny_model.lm.set_aux_hidden_state_layers((14, 30, 46, 58, 62))
+    step = Step(tiny_model, [ROWS_PER_REQUEST] * num_reqs, seed=num_reqs)
+    stock = step.run(tiny_model)
+    launches, mono = _run_mono(tiny_model, step, 0, mono_rows(16, requests))
+    assert bool(launches.calls) == (num_reqs in requests)
     _assert_same_step(stock, mono)
 
 
@@ -1171,6 +1322,37 @@ def test_register_top8_matches_the_reference_top8(case) -> None:
     torch.testing.assert_close(weights, want_weights)
 
 
+def test_ep_ring1_off_where_the_placement_copies_cannot_be_viewed(
+    tiny_model,
+) -> None:
+    """Ring1 turned on by the ring1 expert placement alone: where the regular
+    path's copies cannot be viewed (here it has none), the kernels run without
+    ring1 rather than receive a second set of experts."""
+    from vllm.distributed import get_tp_group
+
+    tiny_model.lm.set_aux_hidden_state_layers((14, 30, 46, 58, 62))
+    step = Step(tiny_model, [ROWS_PER_REQUEST], seed=11)
+    stock = step.run(tiny_model)
+
+    def check(mono, launches) -> None:
+        assert mono.ring1_group is None
+        assert all(lw.ring1 is None for lw in mono.weights.values())
+        # No K3 build places experts on copies it does not have.
+        k3 = [b for b in mono.buckets.values() if hasattr(b, "ring1")]
+        assert k3 and not any(b.ring1 for b in k3)
+
+    _, mono = _run_mono(
+        tiny_model,
+        step,
+        0,
+        mono_rows(2, None),
+        ring1_group=get_tp_group(),
+        ring1_exchange=False,
+        inspect_mono=check,
+    )
+    _assert_same_step(stock, mono)
+
+
 def test_ep_ring1_k3_reads_the_received_expert_copies(tiny_model) -> None:
     """Ring1: K3's replica arguments point at the copies of rank r + 1's
     experts received over the TP group (here rank 0's own)."""
@@ -1196,7 +1378,7 @@ def test_ep_ring1_k3_reads_the_received_expert_copies(tiny_model) -> None:
         tiny_model,
         step,
         0,
-        [8, 16],
+        mono_rows(2, None),
         ring1_group=get_tp_group(),
         inspect_mono=check,
     )
