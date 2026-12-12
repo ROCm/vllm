@@ -56,7 +56,7 @@ Common environment and arguments of every measured point:
 
 ```bash
 export VLLM_ROCM_USE_AITER=1 VLLM_ROCM_MUSE_MOE_REDUCE_DTYPE=bf16 VLLM_USE_BREAKABLE_CUDAGRAPH=1 VLLM_KV_CACHE_LAYOUT=LBHNC \
-  HSA_NO_SCRATCH_RECLAIM=1 VLLM_USE_RUST_FRONTEND=0 VLLM_HTTP_TIMEOUT_KEEP_ALIVE=900
+  HSA_NO_SCRATCH_RECLAIM=1 VLLM_USE_RUST_FRONTEND=0 VLLM_USE_FASTOKENS=1 VLLM_HTTP_TIMEOUT_KEEP_ALIVE=900
 M=amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4
 COMMON=(--reasoning-parser muse --enable-auto-tool-choice --tool-call-parser muse --dtype bfloat16
   --distributed-executor-backend mp --language-model-only --compilation-config '{"cudagraph_mode":"FULL_AND_PIECEWISE"}'
@@ -67,12 +67,14 @@ COMMON=(--reasoning-parser muse --enable-auto-tool-choice --tool-call-parser mus
 SPEC='{"method":"dspark","model":"Inferact/Muse-Spark-Open-DSpark","num_speculative_tokens":7,"draft_sample_method":"probabilistic","enable_adaptive_verification":false,"attention_backend":"ROCM_AITER_FA","vocab_sharded_verification":true}'
 ```
 
+Frontend: the Python frontend with the `fastokens` tokenizer (`VLLM_USE_FASTOKENS=1`, with the `fastokens` package from the build step) for both topologies. The TEP8 points were measured with it; the TEP4 points were measured without it and the recipe now enables it there too, as no TEP4-specific cost was found. The `is_reasoning_end` prompt-tail fix is not in this stack; it is pending upstream as [vllm#73724](https://github.com/vllm-project/vllm/pull/73724) (open draft).
+
 The measured runs added `"rejection_sample_method":"synthetic","synthetic_acceptance_length":4.05` to `SPEC` (InferenceX CI method, see Results). Drop them to serve with real acceptance.
 
 **TEP8 (8 GPUs): monokernel at 1-2 requests, regular path at 3-8.** `CAP` / `SI` per point: c1 `1` / `1`; c4 `1` / `40`; c7 `1` / `50`; c17 `2` / `40`; c28 and c32 `8` / `20`.
 
 ```bash
-VLLM_ROCM_MUSE_SP_MIN_TOKENS=3584 VLLM_USE_FASTOKENS=1 \
+VLLM_ROCM_MUSE_SP_MIN_TOKENS=3584 \
 vllm serve $M "${COMMON[@]}" --tensor-parallel-size 8 --speculative-config "$SPEC" \
   --monokernel --block-size 16 --max-num-seqs $CAP --prefill-schedule-interval 48 --stream-interval $SI \
   --additional-config '{"ulysses_prefill":"full","monokernel_requests":[1,2],"monokernel_ep_ring1":true}' \
