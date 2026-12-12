@@ -14,6 +14,7 @@ stock layer loop: hidden states, aux hidden states and KV caches.
 import dataclasses
 import inspect
 import json
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -35,6 +36,7 @@ from vllm.model_executor.layers.attention.attention import get_attention_context
 from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
 from vllm.models.muse_spark.amd import fp8_dense
 from vllm.models.muse_spark.amd.model import norm_residual_then_norm
+from vllm.models.muse_spark.amd.mono import ring1_option
 from vllm.models.muse_spark.amd.mono.decoder import (
     FIRST_LAYER,
     LAST_LAYER,
@@ -286,6 +288,14 @@ def test_buckets_pad_rows_up_to_the_next_build() -> None:
     assert built_buckets(1) == [8]
     assert built_buckets(3) == [8, 16, 32]
     assert built_buckets(16) == built_buckets(128) == [8, 16, 32, 64, 96, 128]
+
+
+@pytest.mark.parametrize("value", [1, "true", None])
+def test_ring1_option_takes_a_bool(value) -> None:
+    config = SimpleNamespace(additional_config={"monokernel_ep_ring1": value})
+    with pytest.raises(ValueError, match="monokernel_ep_ring1"):
+        ring1_option(config)
+    assert ring1_option(SimpleNamespace(additional_config={})) is False
 
 
 def test_kv_cache_guard_accepts_only_dense_lbhnc_of_the_configured_dtype() -> None:
@@ -718,6 +728,7 @@ class _Key:
     attn: str = ""
     bnd: int = 0
     kv_fp8: bool = False
+    ring1: int = 0
 
 
 class _Kernel:
@@ -736,9 +747,11 @@ class _Kernel:
     def scratch_layout(self, S, W=1, bnd=0):
         return {}, 4096
 
-    def build_vllm(self, S, W, next_rope=True, attn="", fp8=False, kv_fp8=False):
+    def build_vllm(
+        self, S, W, next_rope=True, attn="", fp8=False, kv_fp8=False, ring1=0
+    ):
         bnd = self.owner.bnd if self.name == "k5" else 0
-        return _Key(S, W, next_rope, attn, bnd, kv_fp8)
+        return _Key(S, W, next_rope, attn, bnd, kv_fp8, ring1)
 
     def build(self, key: _Key):
         o, w = self.owner, key.W
@@ -889,9 +902,16 @@ class Step:
 
 
 def _run_mono(
-    tiny: TinyModel, step: Step, bnd: int, buckets: list[int], mode=CUDAGraphMode.NONE
+    tiny: TinyModel,
+    step: Step,
+    bnd: int,
+    buckets: list[int],
+    mode=CUDAGraphMode.NONE,
+    ring1_group=None,
+    inspect_mono=None,
 ):
-    """The step with the monokernel attached, on the stock launches."""
+    """The step with the monokernel attached, on the stock launches;
+    `inspect_mono(mono, launches)` runs before it is detached."""
     from vllm.distributed import get_tp_group
 
     launches = StockLaunches(tiny.model, tiny.dims, bnd)
@@ -906,9 +926,13 @@ def _run_mono(
         fused_attention=fused_attention_layers(
             tiny.layers, 4096, _AttnFrag.VLLM_MAX_KEYS
         ),
+        ring1_group=ring1_group,
     )
     try:
-        return launches, step.run(tiny, mode)
+        out = step.run(tiny, mode)
+        if inspect_mono is not None:
+            inspect_mono(tiny.model.mono, launches)
+        return launches, out
     finally:
         tiny.model.mono.close()
         tiny.model.mono = None
@@ -1063,10 +1087,11 @@ def test_compiled_once_traces_the_launcher_once() -> None:
 
 
 @requires_gfx950
-@pytest.mark.parametrize("case", ["random", "ties", "nan"])
-def test_register_top8_matches_radix_top8(case) -> None:
-    """HA's register top-8 (`route_token_reg`) gives the ids, rank order and
-    weights of the radix top-8 it replaced (`route_token`, still K3's)."""
+@pytest.mark.parametrize("case", ["random", "ties", "nan", "saturated"])
+def test_register_top8_matches_the_reference_top8(case) -> None:
+    """The kernels' register top-8 (`route_token_reg`) picks the experts of
+    the eight highest sigmoid + bias scores in rank order (ties to the lower
+    expert id, NaN scores last) and renormalizes their sigmoid weights."""
     import flydsl.compiler as flyc
     import flydsl.expr as fx
     from aiter.ops.flydsl.kernels import buffer_ops as bo
@@ -1129,7 +1154,51 @@ def test_register_top8_matches_radix_top8(case) -> None:
         # NaN scores rank last; some tokens have fewer than 8 others
         logits[torch.rand(N, E, device="cuda", generator=g) < 0.3] = float("nan")
         logits[: N // 4, 3:] = float("nan")
+    elif case == "saturated":
+        # sigmoid saturates to exactly 0 / 1: many-way ties at the max
+        logits = 40.0 * logits
+        logits[:, ::37] = float("inf")
+        logits[:, 5::41] = float("-inf")
+        bias = torch.zeros_like(bias)
     ids, weights = build(k3.route_token_reg)(logits, bias)
-    want_ids, want_weights = build(k3.route_token)(logits, bias)
-    assert torch.equal(ids, want_ids)
+    sig = torch.sigmoid(logits)
+    key = (sig + bias).nan_to_num(nan=-3.0e38)
+    # a stable descending sort keeps equal scores in expert id order
+    want_ids = key.sort(dim=1, descending=True, stable=True).indices[:, :TOPK]
+    picked = sig.nan_to_num(nan=0.0).gather(1, want_ids)
+    want_weights = picked / (picked.sum(dim=1, keepdim=True) + k3.ROUTE_EPS)
+    assert torch.equal(ids, want_ids.to(torch.int32))
     torch.testing.assert_close(weights, want_weights)
+
+
+def test_ep_ring1_k3_reads_the_received_expert_copies(tiny_model) -> None:
+    """Ring1: K3's replica arguments point at the copies of rank r + 1's
+    experts received over the TP group (here rank 0's own)."""
+    from vllm.distributed import get_tp_group
+
+    tiny_model.lm.set_aux_hidden_state_layers((14, 30, 46, 58, 62))
+    step = Step(tiny_model, [ROWS_PER_REQUEST], seed=11)
+    stock = step.run(tiny_model)
+    k3_layers = []
+
+    def check(mono, launches) -> None:
+        for name, a in launches.calls:
+            assert name == "k3"
+            lw = mono.weights[a["layer"]]
+            got = [a[n] for n in ("w13r", "w13sr", "w2r", "w2sr")]
+            assert got == [t.data_ptr() for t in lw.ring1]
+            for own, copy in zip((lw.w13, lw.w13s, lw.w2, lw.w2s), lw.ring1):
+                assert copy.data_ptr() != own.data_ptr()
+                assert torch.equal(copy, own)
+            k3_layers.append(a["layer"])
+
+    _, mono = _run_mono(
+        tiny_model,
+        step,
+        0,
+        [8, 16],
+        ring1_group=get_tp_group(),
+        inspect_mono=check,
+    )
+    assert k3_layers == list(range(FIRST_LAYER, LAST_LAYER + 1))
+    _assert_same_step(stock, mono)
