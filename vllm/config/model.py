@@ -1711,6 +1711,12 @@ class ModelConfig:
                 raise ValueError("--enable-hc-sp is not supported for this model")
             if parallel_config.pipeline_parallel_size != 1:
                 raise ValueError("--enable-hc-sp requires PP=1")
+        if parallel_config.expert_replica_config.enabled and (
+            not self.registry.is_expert_replicas_supported_model(
+                self.architectures, self
+            )
+        ):
+            raise ValueError("expert_replica_config is not supported for this model")
 
         total_num_attention_heads = self.model_arch_config.total_num_attention_heads
         tensor_parallel_size = parallel_config.tensor_parallel_size
@@ -2360,12 +2366,6 @@ class ModelConfig:
         """For a speculative decoding draft model, the config class of the
         speculator it's for, if it declares one (see `SpeculativeDraftModel`)."""
         return self._model_info.speculator_config_class
-
-    @property
-    def may_use_target_embed(self) -> bool:
-        """For a speculative decoding draft model, whether it may reuse the
-        target's input embedding under pipeline parallelism."""
-        return self._model_info.may_use_target_embed
 
     @property
     def supports_replayssm(self) -> bool:
