@@ -81,8 +81,9 @@ void swap_blocks(torch::stable::Tensor& src, torch::stable::Tensor& dst,
 }
 
 namespace {
-// ROCm hipMemcpyBatchAsync faults for count > 8192 (MI350X/gfx950), so chunk
-// at that ceiling.
+// hipMemcpyBatchAsync faults above 8192 descriptors per call in HIP 7.15, and
+// through HIP 7.17 copies only `count mod 65536` descriptors per direction
+// above 65535, so ROCm chunks at 8192.
 #if defined(USE_ROCM)
 constexpr int64_t kRocmDefaultMaxBatchDescriptors = 8192;
 #endif
@@ -191,31 +192,11 @@ void swap_blocks_batch(const torch::stable::Tensor& src_ptrs,
     return;
   }
 #elif defined(USE_ROCM) && defined(HIP_VERSION) && HIP_VERSION >= 70100000
-  // ROCm 7.1+ exposes hipMemcpyBatchAsync. ROCm 7.2.1-7.2.3 early-return
-  // hipErrorNotSupported whenever numAttrs > 0 (see ROCm/clr @ rocm-7.2.1
-  // hipamd/src/hip_memory.cpp:2819-2822), so those releases must call with
-  // numAttrs=0. ROCm 7.13+ accepts numAttrs > 0.
-  // rocm-7.14+ has better performance.
+  // ROCm 7.1+ exposes hipMemcpyBatchAsync. No attributes are passed: HIP 7.1
+  // and 7.2 reject numAttrs > 0, and later releases do not act on
+  // srcAccessOrder, so is_src_access_order_any has no ROCm equivalent.
   {
-    hipMemcpyAttributes attr = {};
-    size_t attrs_idx = 0;
     size_t fail_idx = 0;
-    size_t num_attrs = 0;
-  #if HIP_VERSION >= 71300000
-    static const bool runtime_accepts_attrs = []() {
-      int runtime_version = 0;
-      return hipRuntimeGetVersion(&runtime_version) == hipSuccess &&
-             runtime_version >= 71300000;
-    }();
-    if (runtime_accepts_attrs) {
-      attr.srcAccessOrder = is_src_access_order_any
-                                ? hipMemcpySrcAccessOrderAny
-                                : hipMemcpySrcAccessOrderStream;
-      num_attrs = 1;
-    }
-  #endif
-    // hipMemcpyBatchAsync faults (GPU memory access fault) above 8192
-    // descriptors/call on ROCm 7.15, so chunk the batch at the resolved cap.
     const int64_t max_desc = resolve_max_batch_descriptors();
     const int64_t step = max_desc <= 0 ? n : max_desc;
     for (int64_t off = 0; off < n; off += step) {
@@ -224,8 +205,7 @@ void swap_blocks_batch(const torch::stable::Tensor& src_ptrs,
           reinterpret_cast<void**>(dst_data + off),
           reinterpret_cast<void**>(src_data + off),
           reinterpret_cast<size_t*>(size_data + off), static_cast<size_t>(cnt),
-          &attr, &attrs_idx, num_attrs, &fail_idx,
-          static_cast<hipStream_t>(stream));
+          nullptr, nullptr, 0, &fail_idx, static_cast<hipStream_t>(stream));
       STD_TORCH_CHECK(result == hipSuccess,
                       "hipMemcpyBatchAsync failed at index ", fail_idx,
                       " with error ", result);
