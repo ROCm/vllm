@@ -39,7 +39,7 @@ from vllm.utils.torch_utils import direct_register_custom_op
 
 from .MPLinearKernel import MPLinearKernel, MPLinearLayerConfig
 
-SUPPORTED_GROUP_SIZES = [32, 64, 128]
+SUPPORTED_GROUP_SIZES = [-1, 32, 64, 128]
 
 logger = init_logger(__name__)
 
@@ -789,7 +789,7 @@ def _rdna_hybrid_w4a16_apply_impl(
             a=_pad_activation_rows(x_2d),
             b_q=w_q.view(torch.int32),
             scales=w_s,
-            group_size=group_size,
+            group_size=K if group_size == -1 else group_size,
             zp=w_zp,
             scale_zp_carrier=w_scale_zp_carrier,
         )
@@ -870,6 +870,8 @@ class RDNAHybridW4A16LinearKernel(MPLinearKernel):
                 False,
                 f"Group size {gs} not supported; supported: {SUPPORTED_GROUP_SIZES}",
             )
+        if gs == -1 and c.zero_points:
+            return False, "per-channel (group_size=-1) weights must be symmetric"
 
         K = c.partition_weight_shape[0]
         if K % 16 != 0:
@@ -904,8 +906,10 @@ class RDNAHybridW4A16LinearKernel(MPLinearKernel):
             if w_zp is not None
             else None
         )
+        K = c.partition_weight_shape[0]
+        group_size = K if c.group_size == -1 else c.group_size
         w_dequant = dequantize_w4a16(
-            unpacked, w_s, zp, c.group_size, c.weight_type.bias, c.act_type
+            unpacked, w_s, zp, group_size, c.weight_type.bias, c.act_type
         )
         # Let UnquantizedLinearMethod apply its dense-weight layout (e.g. gfx11
         # row-stride padding) so the copy matches what an fp16 checkpoint gets.
@@ -951,12 +955,14 @@ class RDNAHybridW4A16LinearKernel(MPLinearKernel):
             )
 
         self._transform_param(layer, self.w_q_name, lambda x: w_q_skinny)
+        # A per-channel [N, 1] view of [1, N] scales is contiguous with
+        # stride(1) == N, so only a clone gives the kernels stride(1) == 1.
         self._transform_param(
             layer,
             self.w_s_name,
-            lambda x: permute_param_layout_(
-                x, input_dim=1, output_dim=0
-            ).data.contiguous(),
+            lambda x: permute_param_layout_(x, input_dim=1, output_dim=0).data.clone(
+                memory_format=torch.contiguous_format
+            ),
         )
 
         if cache_dequant:
