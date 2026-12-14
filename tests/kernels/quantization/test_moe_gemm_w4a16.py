@@ -2,12 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Correctness test for the gfx11 W4A16 MoE prefill WMMA GEMM.
 
-Validates the compiled op ``torch.ops._rocm_C.moe_gemm_w4a16`` (gated behind
-``VLLM_MOE_HIP`` in production, called directly here) against the Triton
-reference ``invoke_fused_moe_kernel_hybrid_triton`` on identical inputs, using
+Validates the compiled op `torch.ops._rocm_C.moe_gemm_w4a16` (gated behind
+`VLLM_MOE_HIP` in production, called directly here) against the Triton
+reference `invoke_fused_moe_kernel_hybrid_triton` on identical inputs, using
 the vLLM MoE weight layout (ExLlama shuffle-packed INT4).
 
-Run ``pytest tests/kernels/quantization/test_moe_gemm_w4a16.py``.
+Run `pytest tests/kernels/quantization/test_moe_gemm_w4a16.py`.
 """
 
 import pytest

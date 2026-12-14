@@ -5,13 +5,13 @@
 
 Compares the BLOCK_SIZE_M choices at the Qwen3.5-A3B prefill shape
 (E=256 experts, top_k=8, M=128 prefill batch, K=2048, intermediate N=1024)
-by mutating ``HybridW4A16MoEExperts.TRITON_BLOCK_SIZE_M`` in-process and
+by mutating `HybridW4A16MoEExperts.TRITON_BLOCK_SIZE_M` in-process and
 re-running the full prefill (no kernel-internal compile cache leakage
 because each BLOCK_SIZE_M selects a distinct Triton config tuple).
 
-Also prints the workspace footprint (``num_slots`` in
-``workspace_shapes()``) for each BLOCK_M so reviewers can verify the
-``E·(BLOCK_M-1)`` padding-term shrink argument without running the GPU.
+Also prints the workspace footprint (`num_slots` in
+`workspace_shapes()`) for each BLOCK_M so reviewers can verify the
+`E·(BLOCK_M-1)` padding-term shrink argument without running the GPU.
 
 Usage:
     python benchmarks/kernels/bench_hybrid_w4a16_moe.py
@@ -20,8 +20,8 @@ Usage:
 Limitation: end-to-end timing includes weight quantization, sort, and the
 two GEMMs back-to-back — the kernel-level numbers are drowned by the
 host-side setup. For kernel-only timings, use the
-``sweep_int4g_moe_kernel.py`` rig from the stacked int4-MoE PR (which
-drives ``fused_moe_wvSplitK_int4_gemm_sweep`` directly).
+`sweep_int4g_moe_kernel.py` rig from the stacked int4-MoE PR (which
+drives `fused_moe_wvSplitK_int4_gemm_sweep` directly).
 """
 
 from __future__ import annotations

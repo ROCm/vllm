@@ -23,6 +23,7 @@
 # limitations under the License.
 """Inference-only Qwen3MoE model compatible with HuggingFace weights."""
 
+import os
 from collections.abc import Iterable
 from itertools import islice
 from typing import Any
@@ -46,6 +47,7 @@ from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
     GateLinear,
 )
+from vllm.model_executor.layers.fusion.fused_act_quant import maybe_fused_act_quant
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
@@ -56,6 +58,7 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding import get_rope
+from vllm.model_executor.layers.utils import tiny_sigmoid_dot
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -94,14 +97,18 @@ class Qwen3MoeMLP(nn.Module):
         quant_config: QuantizationConfig | None = None,
         reduce_results: bool = True,
         expert_gate: torch.nn.Linear | None = None,
+        is_sequence_parallel: bool = False,
+        disable_tp: bool = False,
         prefix: str = "",
     ) -> None:
         super().__init__()
+        disable_tp = disable_tp or is_sequence_parallel
         self.gate_up_proj = MergedColumnParallelLinear(
             hidden_size,
             [intermediate_size] * 2,
             bias=False,
             quant_config=quant_config,
+            disable_tp=disable_tp,
             prefix=f"{prefix}.gate_up_proj",
         )
         self.down_proj = RowParallelLinear(
@@ -110,6 +117,7 @@ class Qwen3MoeMLP(nn.Module):
             bias=False,
             quant_config=quant_config,
             reduce_results=reduce_results,
+            disable_tp=disable_tp,
             prefix=f"{prefix}.down_proj",
         )
         if hidden_act != "silu":
@@ -117,15 +125,132 @@ class Qwen3MoeMLP(nn.Module):
                 f"Unsupported activation: {hidden_act}. Only silu is supported for now."
             )
         self.act_fn = SiluAndMul()
+        if expert_gate is not None:
+            # tiny_sigmoid_dot fast path in forward() assumes no bias.
+            assert expert_gate.bias is None, (
+                "Qwen3MoeMLP expert_gate must have bias=None"
+            )
         self.expert_gate = expert_gate
+
+        # META3-2: cache the result of the precondition probe for the
+        # FUSED_SILU_MUL bf16 wvSplitK fast path.  The probe is filled
+        # lazily on the first forward() call once we have a real input
+        # tensor (need its dtype + the down_proj.weight to be set).
+        # `None` = not probed; `False` = probe failed; `True` = ok.
+        self._meta3_2_fused_silu_ok: bool | None = None
+        self._meta3_2_cu_count: int = 0
+
+    def _meta3_2_probe_fused_silu(self, gate_up: torch.Tensor) -> bool:
+        """Decide whether the bf16 wvSplitK_fused_silu_mul fast path is
+        applicable for this MLP.  Result cached in
+        `self._meta3_2_fused_silu_ok` so we only pay this once.
+
+        Preconditions:
+        - `VLLM_BF16_WVSPLITK_FUSED_SILU` not explicitly disabled
+          (default ON; set to "0" to revert).
+        - ROCm platform.
+        - `gate_up` activation is bf16/fp16.
+        - `down_proj` is unquantized (`layer.weight` is the raw weight).
+        - `down_proj.reduce_results` is False, OR tp_size == 1
+          (otherwise we'd skip the all-reduce).
+        - The post-silu_mul intermediate fits LDS (always true for
+          shared_expert d ~ 512..2048).
+        - `gate_up.size(-1) == 2 * down_proj.weight.size(-1)`.
+        """
+        if os.environ.get("VLLM_BF16_WVSPLITK_FUSED_SILU", "1") != "1":
+            return False
+        if gate_up.dtype not in (torch.bfloat16, torch.float16):
+            return False
+        # Need the unquantized weight; bail out otherwise.
+        weight = getattr(self.down_proj, "weight", None)
+        if weight is None or weight.dtype != gate_up.dtype:
+            return False
+        # Skip if RowParallelLinear would do an all-reduce: the fast path
+        # bypasses the layer entirely and can't issue that all-reduce.
+        if (
+            getattr(self.down_proj, "reduce_results", True)
+            and getattr(self.down_proj, "tp_size", 1) > 1
+        ):
+            return False
+        # Bias is uncommon on these projections; the kernel does support it
+        # but the layer's TP-aware bias plumbing is non-trivial -- bail.
+        if getattr(self.down_proj, "bias", None) is not None:
+            return False
+        # Shape sanity: gate_up [..., 2*K] vs down_proj weight [hidden, K].
+        K = weight.size(-1)
+        if gate_up.size(-1) != 2 * K:
+            return False
+        # ROCm check: the op only exists in the _rocm_C namespace.
+        try:
+            self._meta3_2_cu_count = torch.cuda.get_device_properties(
+                weight.device
+            ).multi_processor_count
+        except Exception:
+            return False
+        # Probe op availability lazily (fails open-loud if rocm extension
+        # doesn't have the new op, e.g. older binary in the venv).  The
+        # Phase 2 op (`wvSplitK_fused_silu_gate_mul`) is checked at the
+        # call site; if only Phase 1 is built in we still take the Phase
+        # 1 fast path and run the Python sigmoid*out tail unchanged.
+        if not hasattr(torch.ops, "_rocm_C"):
+            return False
+        return hasattr(torch.ops._rocm_C, "wvSplitK_fused_silu_mul")
 
     def forward(self, x):
         gate_up, _ = self.gate_up_proj(x)
-        out = self.act_fn(gate_up)
+        # META3-2: bf16 wvSplitK FUSED_SILU_MUL fast path -- collapses
+        # silu_and_mul + down_proj into a single kernel.  Only N=1 (decode
+        # batch=1) is supported by the kernel; multi-token paths fall back
+        # to the unfused sequence below.  See
+        # notes/qwen35-perf-campaign/ideas-research/meta3-2-investigation.md
+        # META3-2 Phase 2 additionally folds the trailing
+        # `sigmoid(expert_gate(x)) * out` mul into the down GEMM epilogue
+        # via wvSplitK_fused_silu_gate_mul.  Same env knob.
+        if gate_up.size(0) == 1 and gate_up.dim() == 2:
+            if self._meta3_2_fused_silu_ok is None:
+                self._meta3_2_fused_silu_ok = self._meta3_2_probe_fused_silu(gate_up)
+            if self._meta3_2_fused_silu_ok:
+                # Local import to avoid pulling _custom_ops at module load
+                # time on non-ROCm platforms.
+                from vllm import _custom_ops as ops
+
+                weight = self.down_proj.weight
+                if self.expert_gate is not None and hasattr(
+                    torch.ops._rocm_C, "wvSplitK_fused_silu_gate_mul"
+                ):
+                    # Phase 2: collapse silu_mul + down + sigmoid*out
+                    # into a single fused kernel.
+                    gate_scalar = F.sigmoid(self.expert_gate(x)[0])
+                    return ops.wvSplitK_fused_silu_gate_mul(
+                        weight,
+                        gate_up,
+                        gate_scalar,
+                        self._meta3_2_cu_count,
+                        None,
+                    )
+                out = ops.wvSplitK_fused_silu_mul(
+                    weight, gate_up, self._meta3_2_cu_count, None
+                )
+                if self.expert_gate is not None:
+                    out = F.sigmoid(self.expert_gate(x)[0]) * out
+                return out
+
+        out = maybe_fused_act_quant(self.act_fn, gate_up, self.down_proj)
         out, _ = self.down_proj(out)
 
         if self.expert_gate is not None:
-            out = F.sigmoid(self.expert_gate(x)[0]) * out
+            # Fuse sigmoid(expert_gate(x)) into one Triton kernel — replaces
+            # the eager 3-launch chain (mul + sum + sigmoid) for the
+            # shared_expert_gate's Linear(hidden, 1) call.  Restricted to
+            # the decode batch=1 case (single token) where the gate result
+            # is a scalar; multi-token paths fall back to the eager Linear.
+            if x.shape[0] == 1:
+                gate_scalar = tiny_sigmoid_dot(
+                    x.reshape(-1), self.expert_gate.weight.data
+                )
+                out = gate_scalar * out
+            else:
+                out = F.sigmoid(self.expert_gate(x)[0]) * out
 
         return out
 
@@ -255,7 +380,6 @@ class Qwen3MoeAttention(nn.Module):
         cache_config: CacheConfig | None = None,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
-        dual_chunk_attention_config: dict[str, Any] | None = None,
         mrope_positions_factor: int = 4,
     ) -> None:
         super().__init__()
@@ -279,7 +403,6 @@ class Qwen3MoeAttention(nn.Module):
         self.kv_size = self.num_kv_heads * self.head_dim
         self.scaling = self.head_dim**-0.5
         self.max_position_embeddings = max_position_embeddings
-        self.dual_chunk_attention_config = dual_chunk_attention_config
 
         self.qkv_proj = QKVParallelLinear(
             hidden_size,
@@ -303,15 +426,8 @@ class Qwen3MoeAttention(nn.Module):
             self.head_dim,
             max_position=max_position_embeddings,
             rope_parameters=rope_parameters,
-            dual_chunk_attention_config=dual_chunk_attention_config,
             mrope_positions_factor=mrope_positions_factor,
         )
-        attention_kwargs: dict[str, Any] = {}
-        if dual_chunk_attention_config:
-            attention_kwargs = {
-                "layer_idx": extract_layer_index(prefix),
-                "dual_chunk_attention_config": dual_chunk_attention_config,
-            }
         self.attn = Attention(
             self.num_heads,
             self.head_dim,
@@ -320,7 +436,6 @@ class Qwen3MoeAttention(nn.Module):
             cache_config=cache_config,
             quant_config=quant_config,
             prefix=f"{prefix}.attn",
-            **attention_kwargs,
         )
 
         self.q_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)
@@ -363,9 +478,6 @@ class Qwen3MoeDecoderLayer(nn.Module):
 
         self.hidden_size = config.hidden_size
         max_position_embeddings = getattr(config, "max_position_embeddings", 8192)
-        dual_chunk_attention_config = getattr(
-            config, "dual_chunk_attention_config", None
-        )
         self.self_attn = Qwen3MoeAttention(
             hidden_size=self.hidden_size,
             num_heads=config.num_attention_heads,
@@ -378,7 +490,6 @@ class Qwen3MoeDecoderLayer(nn.Module):
             cache_config=cache_config,
             quant_config=quant_config,
             prefix=f"{prefix}.self_attn",
-            dual_chunk_attention_config=dual_chunk_attention_config,
             mrope_positions_factor=mrope_positions_factor,
         )
 
