@@ -1620,6 +1620,15 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
   #
   # _rocm_C extension
   #
+  # The skinny GEMM launchers are split per kernel family: the kernels (and the
+  # device code they instantiate) are shared through skinny_gemms.cuh, but each
+  # family gets its own translation unit so ninja compiles them in parallel.
+  set(VLLM_SKINNY_SRC
+    "csrc/rocm/skinny_gemms_llmm1.cu"
+    "csrc/rocm/skinny_gemms_wvsplitk.cu"
+    "csrc/rocm/skinny_gemms_wvsplitkrc.cu"
+    "csrc/rocm/skinny_gemms_wvsplitkq.cu")
+
   # The int4 skinny GEMM is instantiated one unit per N_in (a template over
   # N_in, see skinny_gemms_int4.h), with the dense and MoE kernels in separate
   # units so they compile in parallel: with the whole op in one unit the 9-arch
@@ -1636,6 +1645,18 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
     "csrc/rocm/skinny_gemms_int4_moe_n1.cu"
     "csrc/rocm/skinny_gemms_int4_moe_n2.cu"
     "csrc/rocm/skinny_gemms_int4_moe_n4.cu")
+  # Both families are built into _rocm_C_skinny below.
+  list(APPEND VLLM_SKINNY_SRC ${VLLM_SKINNY_INT4_SRC})
+  # The int8 skinny GEMM is instantiated one unit per N_in (a template over
+  # N_in, see skinny_gemms_int8.h) so the units compile in parallel;
+  # skinny_gemms_int8_api.cu keeps the public entry point and dispatches on N_in.
+  list(APPEND VLLM_SKINNY_SRC
+    "csrc/rocm/skinny_gemms_int8_api.cu"
+    "csrc/rocm/skinny_gemms_int8_n1.cu"
+    "csrc/rocm/skinny_gemms_int8_n2.cu"
+    "csrc/rocm/skinny_gemms_int8_n3.cu"
+    "csrc/rocm/skinny_gemms_int8_n4.cu"
+    "csrc/rocm/skinny_gemms_int8_n5.cu")
 
   # The paged attention instantiations are split over one generated translation
   # unit per (dtype, kv-cache dtype, head size, block size); compiling them in a
@@ -1727,8 +1748,7 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
 
   set(VLLM_ROCM_EXT_SRC
     "csrc/rocm/torch_bindings.cpp"
-    "csrc/rocm/skinny_gemms.cu"
-    ${VLLM_SKINNY_INT4_SRC}
+    ${VLLM_SKINNY_SRC}
     "csrc/rocm/skinny_gemms_w8a8.cu"
     "csrc/rocm/skinny_gemms_w8a8/instantiate_n1.cu"
     "csrc/rocm/skinny_gemms_w8a8/instantiate_n2.cu"
@@ -1752,24 +1772,11 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
   # s_waitcnt asm) that gfx1250 (gfx12) does not provide. Exclude them from the
   # gfx1250 build and disable their op registrations (VLLM_SKIP_SKINNY_GEMMS);
   # vLLM falls back to default/Triton GEMM for those ops on gfx1250.
-  list(REMOVE_ITEM VLLM_ROCM_EXT_SRC "csrc/rocm/skinny_gemms.cu")
-  list(REMOVE_ITEM VLLM_ROCM_EXT_SRC ${VLLM_SKINNY_INT4_SRC})
+  list(REMOVE_ITEM VLLM_ROCM_EXT_SRC ${VLLM_SKINNY_SRC})
   set(VLLM_SKINNY_ARCHES ${VLLM_GPU_ARCHES})
   list(FILTER VLLM_SKINNY_ARCHES EXCLUDE REGEX "gfx1250")
   if(VLLM_SKINNY_ARCHES)
     message(STATUS "Building skinny_gemms for archs: ${VLLM_SKINNY_ARCHES}")
-    # The int8 skinny GEMM is instantiated one unit per N_in (a template over
-    # N_in, see skinny_gemms_int8.h) so the units compile in parallel;
-    # skinny_gemms_int8_api.cu keeps the public entry point and dispatches on N_in.
-    set(VLLM_SKINNY_SRC
-      "csrc/rocm/skinny_gemms.cu"
-      ${VLLM_SKINNY_INT4_SRC}
-      "csrc/rocm/skinny_gemms_int8_api.cu"
-      "csrc/rocm/skinny_gemms_int8_n1.cu"
-      "csrc/rocm/skinny_gemms_int8_n2.cu"
-      "csrc/rocm/skinny_gemms_int8_n3.cu"
-      "csrc/rocm/skinny_gemms_int8_n4.cu"
-      "csrc/rocm/skinny_gemms_int8_n5.cu")
     hipify_sources_target(VLLM_SKINNY_HIP_SRCS _rocm_C_skinny "${VLLM_SKINNY_SRC}")
     unset(_VLLM_LAST_HIPIFY_TARGET)
     add_library(_rocm_C_skinny OBJECT ${VLLM_SKINNY_HIP_SRCS})
@@ -1902,7 +1909,7 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
     target_compile_definitions(_rocm_C PRIVATE VLLM_SKINNY_GEMM_SWEEP_BF16=1)
   endif()
 
-  # skinny_gemms.cu defines wvSplitK_sweep under VLLM_SKINNY_GEMM_SWEEP_BF16 but
+  # skinny_gemms_wvsplitk.cu defines wvSplitK_sweep under VLLM_SKINNY_GEMM_SWEEP_BF16 but
   # now compiles into _rocm_C_skinny, which captured VLLM_ROCM_EXT_FLAGS above,
   # before the sweep flags were appended to it. torch_bindings.cpp registers the
   # op from _rocm_C, so without these a sweep build registers an op whose
