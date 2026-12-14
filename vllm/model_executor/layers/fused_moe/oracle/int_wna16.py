@@ -1517,8 +1517,6 @@ def _process_weights_aiter_rdna(
         w2_coef,
         None if w13_qzeros is None else w13_qzeros.new_empty(0),
         None if w2_qzeros is None else w2_qzeros.new_empty(0),
-        None,  # w13_input_global_scale
-        None,  # w2_input_global_scale
         None,  # w13_bias
         None,  # w2_bias
     )

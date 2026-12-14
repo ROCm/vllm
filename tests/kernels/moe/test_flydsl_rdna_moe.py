@@ -169,7 +169,7 @@ def _check_experts(
         activation=activation,
     )
     layer = types.SimpleNamespace(moe_config=moe_config)
-    w13_p, w2_p, c13, c2, zp13, zp2, *_ = _process_weights_aiter_rdna(
+    w13_p, w2_p, c13, c2, zp13, zp2, _bias13, _bias2 = _process_weights_aiter_rdna(
         layer,
         *(None if t is None else t.to(device) for t in (w13, w2, s13, s2, z13, z2)),
     )
