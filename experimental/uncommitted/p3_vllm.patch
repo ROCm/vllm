@@ -1,0 +1,237 @@
+diff --git a/vllm/models/kimi_k3/amd/linear.py b/vllm/models/kimi_k3/amd/linear.py
+index 56d93fdde5..056a072965 100644
+--- a/vllm/models/kimi_k3/amd/linear.py
++++ b/vllm/models/kimi_k3/amd/linear.py
+@@ -1256,6 +1256,25 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
+             # attn-res `residual` is a block-state bank, not an additive
+             # residual; None makes the mixin capture the prefix sum directly.
+             residual = None
++            if (
++                is_workspace_manager_initialized()
++                and layer_idx >= self._aux_first_local_layer
++                and layer_idx in self.aux_hidden_state_layers
++            ):
++                # Each state into its column slice of one [T, n * H] bank: the
++                # drafter reads the bank as its concatenated input (no cat).
++                num_tokens, hidden_size = hidden_states.shape
++                n = len(self.aux_hidden_state_layers)
++                bank = current_workspace_manager().get_persistent(
++                    "kimi_k3_aux_hidden_states",
++                    (self.max_num_batched_tokens, n * hidden_size),
++                    hidden_states.dtype,
++                )
++                i = len(aux_hidden_states)
++                dst = bank[:num_tokens, i * hidden_size : (i + 1) * hidden_size]
++                dst.copy_(hidden_states)
++                aux_hidden_states.append(dst)
++                return aux_hidden_states
+         return super()._maybe_add_hidden_state(
+             aux_hidden_states, layer_idx, hidden_states, residual
+         )
+diff --git a/vllm/models/kimi_k3/amd/ops/fp4_indexer.py b/vllm/models/kimi_k3/amd/ops/fp4_indexer.py
+index 034c8c81d7..f86d241ef2 100644
+--- a/vllm/models/kimi_k3/amd/ops/fp4_indexer.py
++++ b/vllm/models/kimi_k3/amd/ops/fp4_indexer.py
+@@ -60,8 +60,9 @@ def decode_layout(
+ 
+ 
+ @triton.jit
+-def _quantize(values):
+-    values = tl.reshape(values, (4, 32))
++def _quantize(values, G: tl.constexpr = 1):
++    # G heads of 128 values: 4 G scale groups of 32
++    values = tl.reshape(values, (4 * G, 32))
+     scale = tl.maximum(tl.max(tl.abs(values), 1) / 6.0, 1.0e-4)
+     bits = scale.to(tl.int32, bitcast=True)
+     exponent = tl.minimum(((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0), 254)
+@@ -77,7 +78,7 @@ def _quantize(values):
+     code += (a >= 3.5).to(tl.uint8)
+     code += (a > 5.0).to(tl.uint8)
+     code |= ((x < 0) & (code != 0)).to(tl.uint8) << 3
+-    low, high = tl.split(tl.reshape(code, (64, 2)))
++    low, high = tl.split(tl.reshape(code, (64 * G, 2)))
+     return low | (high << 4), exponent.to(tl.uint8)
+ 
+ 
+@@ -163,13 +164,17 @@ def _quantize_prologue(
+     CS: tl.constexpr,
+     H: tl.constexpr,
+     BLOCK_H: tl.constexpr,
++    G: tl.constexpr = 1,
+ ):
+-    row, head = tl.program_id(0), tl.program_id(1)
++    # program (row, j): heads G j .. G j + G - 1, or the weights and key for j = H / G
++    row, head = tl.program_id(0), tl.program_id(1) * G
+     if head < H:
+-        values = tl.load(Q + row * QS + head * QH + tl.arange(0, 128)).to(tl.float32)
+-        packed, scales = _quantize(values)
+-        tl.store(Payload + (row * H + head) * 64 + tl.arange(0, 64), packed)
+-        tl.store(Scales + (row * H + head) * 4 + tl.arange(0, 4), scales)
++        values = tl.load(
++            Q + row * QS + (head + tl.arange(0, G))[:, None] * QH + tl.arange(0, 128)
++        ).to(tl.float32)
++        packed, scales = _quantize(values, G)
++        tl.store(Payload + (row * H + head) * 64 + tl.arange(0, 64 * G), packed)
++        tl.store(Scales + (row * H + head) * 4 + tl.arange(0, 4 * G), scales)
+     else:
+         heads = tl.arange(0, BLOCK_H)
+         value = tl.load(V + row * VS + heads, heads < H, 0)
+@@ -244,8 +249,10 @@ def quantize_prologue(
+         cache_views(cache)
+         if slots.ndim != 1 or slots.numel() > rows or slots.stride(0) != 1:
+             raise ValueError("Each key requires at most one slot entry")
++    # 8 heads a program: a quarter of the tiny workgroups, the same bytes
++    group = 8 if heads % 8 == 0 else 1
+     if rows:
+-        _quantize_prologue[(rows, heads + 1)](
++        _quantize_prologue[(rows, heads // group + 1)](
+             q,
+             keys,
+             values,
+@@ -267,6 +274,7 @@ def quantize_prologue(
+             0 if slots is None else cache.stride(0),
+             heads,
+             triton.next_power_of_2(heads),
++            group,
+             num_warps=1,
+         )
+ 
+diff --git a/vllm/v1/attention/backends/mla/rocm_aiter_mla_sparse.py b/vllm/v1/attention/backends/mla/rocm_aiter_mla_sparse.py
+index ade8e92808..b3327cea4d 100644
+--- a/vllm/v1/attention/backends/mla/rocm_aiter_mla_sparse.py
++++ b/vllm/v1/attention/backends/mla/rocm_aiter_mla_sparse.py
+@@ -447,7 +447,7 @@ def triton_convert_req_index_to_global_index(
+     BLOCK_STRIDE_ROWS: int,
+     BLOCK_SIZE: int = 64,
+     NUM_TOPK_TOKENS: int = 2048,
+-    BLOCK_N: int = 128,  # tile width along columns
++    BLOCK_N: int = 1024,  # tile width along columns
+ ):
+     """out[token_id, indice_id] =
+         block_table[req_id[token_id],
+@@ -466,6 +466,8 @@ def triton_convert_req_index_to_global_index(
+         "must cover the same tokens"
+     )
+     assert token_indices.shape[1] == NUM_TOPK_TOKENS
++    if NUM_TOPK_TOKENS % BLOCK_N:  # 128-column tiles for other top-k widths
++        BLOCK_N = 128
+     assert NUM_TOPK_TOKENS % BLOCK_N == 0, (
+         f"NUM_TOPK_TOKENS ({NUM_TOPK_TOKENS}) must be divisible byBLOCK_N ({BLOCK_N})"
+     )
+diff --git a/vllm/v1/worker/gpu/spec_decode/dflash/speculator.py b/vllm/v1/worker/gpu/spec_decode/dflash/speculator.py
+index c809eb98ce..3d9c3541b6 100644
+--- a/vllm/v1/worker/gpu/spec_decode/dflash/speculator.py
++++ b/vllm/v1/worker/gpu/spec_decode/dflash/speculator.py
+@@ -447,17 +447,36 @@ class DFlashSpeculator(DraftModelSpeculator):
+         # A FULL graph combines its first num_graph_tokens rows from the staged
+         # aux hidden states; the remaining rows are combined here.
+         start = 0
++        # Adjacent column slices of one [T, n * H] bank (a target that writes its
++        # aux states in place) already are the concatenation: no cat.
++        joined = None
++        if aux_hidden_states:
++            h0 = aux_hidden_states[0]
++            w = h0.shape[-1] * len(aux_hidden_states)
++            if h0.dim() == 2 and h0.stride() == (w, 1) and all(
++                h.shape == h0.shape
++                and h.stride() == h0.stride()
++                and h.untyped_storage().data_ptr() == h0.untyped_storage().data_ptr()
++                and h.data_ptr() == h0.data_ptr() + i * h0.shape[-1] * h0.element_size()
++                for i, h in enumerate(aux_hidden_states)
++            ):
++                joined = h0.as_strided((h0.shape[0], w), (w, 1))
+         if num_graph_tokens and self._aux_staging is not None:
+             assert aux_hidden_states
+             start = min(num_tokens, num_graph_tokens)
+-            torch.cat(
+-                [h[:start] for h in aux_hidden_states],
+-                dim=-1,
+-                out=self._aux_staging[:start],
+-            )
++            if joined is not None:
++                self._aux_staging[:start].copy_(joined[:start])
++            else:
++                torch.cat(
++                    [h[:start] for h in aux_hidden_states],
++                    dim=-1,
++                    out=self._aux_staging[:start],
++                )
+         if start == num_tokens:
+             return
+-        if aux_hidden_states:
++        if joined is not None:
++            hidden_states = self.model.combine_hidden_states(joined[start:num_tokens])
++        elif aux_hidden_states:
+             hidden_states = self.model.combine_hidden_states(
+                 torch.cat([h[start:num_tokens] for h in aux_hidden_states], dim=-1)
+             )
+diff --git a/tests/v1/spec_decode/test_dflash_aux_bank.py b/tests/v1/spec_decode/test_dflash_aux_bank.py
+new file mode 100644
+index 0000000000..ec818c6f8d
+--- /dev/null
++++ b/tests/v1/spec_decode/test_dflash_aux_bank.py
+@@ -0,0 +1,64 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Kimi-K3 attn-res targets write each aux hidden state into a column slice of
++one persistent bank; the DFlash drafter reads the bank instead of concatenating.
++Both must give the bits of the clone + torch.cat path."""
++
++from types import SimpleNamespace
++
++import pytest
++import torch
++
++from vllm.models.kimi_k3.amd.linear import KimiLinearModel
++from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
++from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_manager
++
++pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
++
++
++def _drafter(w, rows, staging_rows):
++    model = SimpleNamespace(combine_hidden_states=lambda x: x @ w.t())
++    staging = None
++    if staging_rows:
++        staging = torch.zeros(staging_rows, w.shape[1], dtype=w.dtype, device="cuda")
++    return SimpleNamespace(
++        model=model,
++        _aux_staging=staging,
++        hidden_states=torch.zeros(rows, w.shape[0], dtype=w.dtype, device="cuda"),
++    )
++
++
++@pytest.mark.parametrize("num_graph_tokens", [0, 5])
++def test_aux_bank_matches_clone_and_cat(monkeypatch, num_graph_tokens):
++    torch.manual_seed(0)
++    layers, rows, hidden, n = (3, 7, 11), 37, 64, 3
++    init_workspace_manager(torch.device("cuda"))
++    try:
++        target = SimpleNamespace(
++            config=SimpleNamespace(attn_res_block_size=4),
++            aux_hidden_state_layers=layers,
++            _aux_first_local_layer=0,
++            max_num_batched_tokens=64,
++        )
++        states = [torch.randn(rows, hidden, device="cuda").bfloat16() for _ in layers]
++        banked, cloned = [], [s.clone() for s in states]
++        for layer, s in zip(layers, states):
++            banked = KimiLinearModel._maybe_add_hidden_state(
++                target, banked, layer, s, None
++            )
++        for b, c in zip(banked, cloned):
++            assert torch.equal(b, c)
++        w = torch.randn(hidden, n * hidden, device="cuda").bfloat16()
++        new = _drafter(w, rows, num_graph_tokens)
++        old = _drafter(w, rows, num_graph_tokens)
++        DFlashSpeculator._store_hidden_states(old, rows, None, cloned, num_graph_tokens)
++        with monkeypatch.context() as m:  # the bank is read in place: no cat
++            m.setattr(torch, "cat", None)
++            DFlashSpeculator._store_hidden_states(
++                new, rows, None, banked, num_graph_tokens
++            )
++        assert torch.equal(new.hidden_states, old.hidden_states)
++        if num_graph_tokens:
++            assert torch.equal(new._aux_staging, old._aux_staging)
++    finally:
++        reset_workspace_manager()

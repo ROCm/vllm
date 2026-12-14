@@ -1,0 +1,218 @@
+diff --git a/vllm/model_executor/kernels/attention/dsa/dcp_indexer_rocm.py b/vllm/model_executor/kernels/attention/dsa/dcp_indexer_rocm.py
+index 09495865a0..71d6765ceb 100644
+--- a/vllm/model_executor/kernels/attention/dsa/dcp_indexer_rocm.py
++++ b/vllm/model_executor/kernels/attention/dsa/dcp_indexer_rocm.py
+@@ -5,6 +5,7 @@
+ import torch
+ 
+ from vllm.platforms import current_platform
++from vllm.platforms.rocm import on_gfx1250
+ from vllm.triton_utils import tl, triton
+ from vllm.v1.attention.backends.utils import (
+     dcp_local_to_global_index,
+@@ -59,6 +60,53 @@ def _pack_candidates_kernel(
+     tl.store(output + offsets, tl.where(valid, packed, -9223372036854775808), mask)
+ 
+ 
++# gfx1250 (Kimi K3.1 DCP): shape args at runtime, so new chunk shapes do not recompile
++@triton.jit
++def _pack_candidates_rt_kernel(
++    logits,
++    indices,
++    row_starts,
++    output,
++    rank,
++    rows,
++    k: tl.constexpr,
++    width,
++    logits_stride0,
++    logits_stride1,
++    indices_stride0,
++    indices_stride1: tl.constexpr,
++    starts_stride,
++    world_size: tl.constexpr,
++    interleave: tl.constexpr,
++    has_offsets: tl.constexpr,
++    BLOCK: tl.constexpr,
++):
++    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
++    row, col = offsets // k, offsets % k
++    mask = row < rows
++    local = tl.load(
++        indices + row * indices_stride0 + col * indices_stride1,
++        mask=mask,
++        other=-1,
++    ).to(tl.int64)
++    column = local
++    if has_offsets:
++        column += tl.load(row_starts + row * starts_stride, mask=mask, other=0)
++    valid = mask & (local >= 0) & (column >= 0) & (column < width)
++    score = tl.load(
++        logits + row * logits_stride0 + column * logits_stride1,
++        mask=valid,
++        other=float("nan"),
++    )
++    valid &= tl.abs(score) < float("inf")
++    bits = score.to(tl.int32, bitcast=True).to(tl.int64)
++    bits = tl.where((bits & 0x7FFFFFFF) == 0, 0, bits)
++    ordered = tl.where(bits < 0, ~bits, bits ^ 0x80000000) - 0x80000000
++    global_ids = dcp_local_to_global_index(local, rank, world_size, interleave)
++    packed = (ordered << 32) | (0xFFFFFFFF - global_ids)
++    tl.store(output + offsets, tl.where(valid, packed, -9223372036854775808), mask)
++
++
+ def pack_dcp_candidates(
+     logits: torch.Tensor,
+     indices: torch.Tensor,
+@@ -76,7 +124,8 @@ def pack_dcp_candidates(
+     output = torch.empty(indices.shape, dtype=torch.int64, device=indices.device)
+     if output.numel() == 0:
+         return output
+-    _pack_candidates_kernel[(triton.cdiv(output.numel(), 256),)](
++    kernel = _pack_candidates_rt_kernel if on_gfx1250() else _pack_candidates_kernel
++    kernel[(triton.cdiv(output.numel(), 256),)](
+         logits,
+         indices,
+         row_starts if row_starts is not None else logits,
+diff --git a/vllm/model_executor/layers/fused_moe/experts/aiter_gluon_mxfp4_moe.py b/vllm/model_executor/layers/fused_moe/experts/aiter_gluon_mxfp4_moe.py
+index b43b35ecba..cad2acf226 100644
+--- a/vllm/model_executor/layers/fused_moe/experts/aiter_gluon_mxfp4_moe.py
++++ b/vllm/model_executor/layers/fused_moe/experts/aiter_gluon_mxfp4_moe.py
+@@ -9,6 +9,8 @@ on gfx1250 the Gluon kernels read the same bytes through zero-copy views, so
+ graph capture and small batches run the FlyDSL kernel on the same weights.
+ """
+ 
++import inspect
++
+ import torch
+ 
+ import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+@@ -56,6 +58,11 @@ class AiterGluonMxfp4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
+ 
+         # AITER builds with moe_a8w4_forward build the omar maps on the GPU.
+         self.gluon_capturable = hasattr(moe_op_gemm_a8w4, "moe_a8w4_forward")
++        # Eager prefill: launch the omar GEMMs through cached CompiledKernels.
++        self.gluon_direct_launch = self.gluon_capturable and (
++            "direct_launch"
++            in inspect.signature(moe_op_gemm_a8w4.moe_a8w4_forward).parameters
++        )
+ 
+     @staticmethod
+     def activation_format() -> mk.FusedMoEActivationFormat:
+@@ -227,4 +234,5 @@ class AiterGluonMxfp4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
+             routed_scaling_factor=scale,
+             situ_beta=self.moe_config.activation_situ_beta,
+             situ_linear_beta=self.moe_config.activation_situ_linear_beta,
++            **({"direct_launch": True} if self.gluon_direct_launch else {}),
+         )
+diff --git a/vllm/model_executor/layers/mamba/abstract.py b/vllm/model_executor/layers/mamba/abstract.py
+index 8396a55904..d319a4fc44 100644
+--- a/vllm/model_executor/layers/mamba/abstract.py
++++ b/vllm/model_executor/layers/mamba/abstract.py
+@@ -126,10 +126,13 @@ def get_mamba_num_speculative_blocks(vllm_config: VllmConfig) -> int:
+     if cc.use_replayssm and not (cc.use_kda_recoverssm and current_platform.is_rocm()):
+         return 0
+     # Opt-in: the replay records live in a per-layer buffer outside the KV cache.
++    # The flag is read first: with it off nothing else is touched (as before A2).
+     if (
+-        cc.use_kda_recoverssm
++        (getattr(vllm_config, "additional_config", None) or {}).get(
++            "kda_external_replay_records"
++        )
++        and cc.use_kda_recoverssm
+         and current_platform.is_rocm()
+-        and (vllm_config.additional_config or {}).get("kda_external_replay_records")
+     ):
+         return 0
+     return vllm_config.num_speculative_tokens
+diff --git a/vllm/models/kimi_k3/amd/ops/attn_res.py b/vllm/models/kimi_k3/amd/ops/attn_res.py
+index c623bc2780..3b63441832 100644
+--- a/vllm/models/kimi_k3/amd/ops/attn_res.py
++++ b/vllm/models/kimi_k3/amd/ops/attn_res.py
+@@ -9,6 +9,7 @@
+ 
+ 
+ import functools
++import inspect
+ 
+ import torch
+ 
+@@ -158,6 +159,15 @@ def _gluon_attn_res_importable() -> bool:
+     return True
+ 
+ 
++@functools.cache
++def _gluon_attn_res_direct_launch() -> dict:
++    """Eager calls launch through aiter's cached CompiledKernel when it can."""
++    from aiter.ops.triton.gluon.attn_res_gluon import attn_res as gluon_attn_res
++
++    params = inspect.signature(gluon_attn_res).parameters
++    return {"direct_launch": True} if "direct_launch" in params else {}
++
++
+ def _use_gluon_attn_res(
+     prefix: torch.Tensor, blocks: torch.Tensor, num_blocks: int
+ ) -> bool:
+@@ -212,6 +222,7 @@ def attn_res(
+             eps,
+             output_norm_eps,
+             quant_dtype=quant_dtype,
++            **_gluon_attn_res_direct_launch(),
+         )
+     output = torch.empty_like(
+         prefix, dtype=quant_dtype or prefix.dtype, memory_format=torch.contiguous_format
+diff --git a/vllm/v1/attention/backends/gdn_attn.py b/vllm/v1/attention/backends/gdn_attn.py
+index 47c3b249f1..24c6b2fe89 100644
+--- a/vllm/v1/attention/backends/gdn_attn.py
++++ b/vllm/v1/attention/backends/gdn_attn.py
+@@ -280,12 +280,12 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
+         self.kda_external_records = (
+             self.use_spec_decode
+             and self.num_speculative_blocks == 0
+-            and vllm_config.cache_config.use_kda_recoverssm
+             and bool(
+-                (vllm_config.additional_config or {}).get(
++                (getattr(vllm_config, "additional_config", None) or {}).get(
+                     "kda_external_replay_records"
+                 )
+             )
++            and vllm_config.cache_config.use_kda_recoverssm
+         )
+         self.kda_request_indices: torch.Tensor | None = None
+         self.spec_cols: slice | torch.Tensor = (
+diff --git a/vllm/v1/worker/mamba_utils.py b/vllm/v1/worker/mamba_utils.py
+index 65e7e29bfe..8c8b9a63db 100644
+--- a/vllm/v1/worker/mamba_utils.py
++++ b/vllm/v1/worker/mamba_utils.py
+@@ -909,6 +909,9 @@ class MambaSpecDecodeGPUContext:
+     # their (row, head, token) strides; None unless kda_external_replay_records.
+     kda_record_addrs: torch.Tensor | None = None
+     kda_record_strides: tuple[int, int, int] | None = None
++    # First KDA layer and its record buffer address (commit checks it did not move)
++    kda_record_layer: Any = None
++    kda_record_ptr: int = 0
+ 
+     @classmethod
+     def create(
+@@ -1112,6 +1115,8 @@ class MambaSpecDecodeGPUContext:
+                                 self.state_base_addrs
+                             )
+                             self.kda_record_strides = records.stride()[:3]
++                            self.kda_record_layer = attention
++                            self.kda_record_ptr = records.data_ptr()
+                         assert self.kda_record_strides == records.stride()[:3]
+                         self.kda_record_addrs[idx] = _reinterpret_u64_as_i64(
+                             records.data_ptr()
+@@ -1336,6 +1341,12 @@ class MambaSpecDecodeGPUContext:
+         if num_reqs == 0 or not self.is_initialized or self.kda_replay_shape is None:
+             return
+         num_heads, v_dim, k_dim = self.kda_replay_shape
++        # raw record addresses: a re-created module buffer must fail, not be written
++        assert (
++            self.kda_record_layer is None
++            or self.kda_record_layer.kda_replay_records.data_ptr()
++            == self.kda_record_ptr
++        ), "KDA replay record buffer moved after its address was captured"
+         kda_replay_commit_align_kernel[(num_reqs, self.num_states, num_heads)](
+             num_accepted_tokens_gpu,
+             state_idx_gpu,

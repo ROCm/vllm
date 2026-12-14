@@ -1,0 +1,207 @@
+diff --git a/vllm/config/kernel.py b/vllm/config/kernel.py
+index 03e09e172f..6812313170 100644
+--- a/vllm/config/kernel.py
++++ b/vllm/config/kernel.py
+@@ -372,6 +372,14 @@ class KernelConfig:
+     at DCP1, and on the paged MXFP4 indexer's dense decode, the indices come
+     back in ascending order with smallest-index ties."""
+ 
++    rocm_topk_threshold_hint: bool = False
++    """If True (with rocm_gluon_decode_topk, gfx1250 MXFP4 indexer under DCP),
++    each DSA layer keeps a per-row threshold hint from the last decode step: the
++    MXFP4 logits kernel marks the logits not below it (relative to the mean of
++    the row's first 32 logits) in a bit mask, and the decode top-k ranks only
++    those in one launch when there are at least k of them, else takes an exact
++    path. The indices and values are the same either way."""
++
+     rocm_fused_ar_attn_res: bool = False
+     """If True, on gfx1250 the Kimi-K3 attention o_proj and routed-MoE TP
+     all-reduces run fused with the AttnRes that consumes them (aiter's Lamport
+diff --git a/vllm/models/kimi_k3/amd/dsa.py b/vllm/models/kimi_k3/amd/dsa.py
+index a0f6a4520b..510de9fffb 100644
+--- a/vllm/models/kimi_k3/amd/dsa.py
++++ b/vllm/models/kimi_k3/amd/dsa.py
+@@ -150,9 +150,14 @@ def _indexer(
+     skip_insert: bool = False,
+     q_scale: torch.Tensor | None = None,
+     gluon_topk: bool = False,
++    hint: torch.Tensor | None = None,
++    mask: torch.Tensor | None = None,
+ ) -> None:
+     """q_scale: MXFP4 q (gfx1250 natural cache, keys inserted by the caller).
+-    gluon_topk: decode top-k on aiter's Gluon row-split kernel."""
++    gluon_topk: decode top-k on aiter's Gluon row-split kernel.
++    hint, mask: the layer's per-row threshold hints and the shared mask buffer
++    (rocm_topk_threshold_hint): the logits kernel marks, the top-k ranks the
++    marked logits in one launch and writes the next step's hints."""
+     metadata = get_forward_context().attn_metadata
+     m = (
+         cast(DeepseekV32IndexerMetadata, metadata[prefix])
+@@ -203,6 +208,7 @@ def _indexer(
+     width = (
+         (max_model_len + world * interleave - 1) // (world * interleave)
+     ) * interleave
++    use_hint = hint is not None and q_scale is not None and gluon_topk and rows <= 64
+     if q_scale is not None:
+         logits = rocm_mxfp4_paged_mqa_logits(
+             q[:rows, None],
+@@ -211,6 +217,8 @@ def _indexer(
+             weights[:rows],
+             decode,
+             width,
++            hint=hint[:rows] if use_hint else None,
++            mask=mask[:rows] if use_hint else None,
+         )
+     else:
+         logits = rocm_fp8_paged_mqa_logits(
+@@ -228,7 +236,14 @@ def _indexer(
+         from aiter.ops.triton.topk_decode import top_k_per_row_decode_gluon
+ 
+         top_k_per_row_decode_gluon(
+-            logits, 1, ends, out[:rows], out.shape[1], values=scores[:rows]
++            logits,
++            1,
++            ends,
++            out[:rows],
++            out.shape[1],
++            values=scores[:rows],
++            hint=hint[:rows] if use_hint else None,
++            mask=mask[:rows] if use_hint else None,
+         )
+     else:
+         rocm_aiter_ops.indexer_top_k_decode(
+@@ -243,6 +258,10 @@ def _indexer(
+     out[rows : q.shape[0]].fill_(-1)
+ 
+ 
++# decode top-k masks, one a device and shape: every layer's logits write it and its top-k reads it
++_TOPK_MASKS: dict = {}
++
++
+ def _fake(
+     hidden: torch.Tensor,
+     q: torch.Tensor,
+@@ -260,6 +279,8 @@ def _fake(
+     skip_insert: bool = False,
+     q_scale: torch.Tensor | None = None,
+     gluon_topk: bool = False,
++    hint: torch.Tensor | None = None,
++    mask: torch.Tensor | None = None,
+ ) -> None:
+     pass
+ 
+@@ -267,7 +288,7 @@ def _fake(
+ direct_register_custom_op(
+     op_name="kimi_dcp_score_indexer",
+     op_func=_indexer,
+-    mutates_args=["cache", "out", "scores"],
++    mutates_args=["cache", "out", "scores", "hint", "mask"],
+     fake_impl=_fake,
+ )
+ 
+@@ -600,6 +621,30 @@ class KimiK3DSAIndexer(nn.Module):
+         self.gluon_topk = (
+             on_gfx1250() and vllm_config.kernel_config.rocm_gluon_decode_topk
+         )
++        # per-layer decode top-k threshold hints (+inf: none yet) and the mask
++        # the logits kernel writes for them, one buffer for every layer
++        self.topk_hint = self.topk_mask = None
++        if (
++            self.gluon_topk
++            and topk_indices_buffer is not None
++            and vllm_config.kernel_config.rocm_topk_threshold_hint
++        ):
++            spec = vllm_config.speculative_config
++            rows = max(
++                vllm_config.scheduler_config.max_num_seqs
++                * (1 + (spec.num_speculative_tokens if spec else 0)),
++                vllm_config.compilation_config.max_cudagraph_capture_size or 0,
++            )
++            dev = topk_indices_buffer.device
++            self.topk_hint = torch.full((rows,), 0x7F800000, dtype=torch.int32, device=dev)
++            width = (self.max_model_len + 31) // 32
++            key = (dev, rows, width)
++            if key not in _TOPK_MASKS:
++                _TOPK_MASKS[key] = torch.zeros((rows, width), dtype=torch.int32, device=dev)
++            self.topk_mask = _TOPK_MASKS[key]
++            # the DCP1 indexer op finds them on the cache layer
++            self.k_cache.topk_hint = self.topk_hint
++            self.k_cache.topk_mask = self.topk_mask
+         self.indexer_op = (
+             None
+             if self.use_fp4 and not self.fp4_native
+@@ -745,6 +790,8 @@ class KimiK3DSAIndexer(nn.Module):
+                 self.fuse_k_norm or self.fp4_native,
+                 q_scale,
+                 self.gluon_topk,
++                self.topk_hint,
++                self.topk_mask,
+             )
+             return self.topk_indices_buffer
+         if self.fp4_native:
+diff --git a/vllm/v1/attention/ops/rocm_aiter_mla_sparse.py b/vllm/v1/attention/ops/rocm_aiter_mla_sparse.py
+index 794298074d..5a3ca95a5b 100644
+--- a/vllm/v1/attention/ops/rocm_aiter_mla_sparse.py
++++ b/vllm/v1/attention/ops/rocm_aiter_mla_sparse.py
+@@ -1499,6 +1499,8 @@ def rocm_mxfp4_paged_mqa_logits(
+     weights: torch.Tensor,
+     decode_metadata: DeepSeekV32IndexerDecodeMetadata,
+     max_model_len: int,
++    hint: torch.Tensor | None = None,
++    mask: torch.Tensor | None = None,
+ ) -> torch.Tensor:
+     """gfx1250 MXFP4 paged MQA logits (aiter's Gluon kernel) over the natural
+     cache [num_blocks, 64, 1, 68] at its page stride.
+@@ -1534,6 +1536,8 @@ def rocm_mxfp4_paged_mqa_logits(
+         block_table,
+         max_model_len,
+         out=out,
++        hint=hint,
++        mask=mask,
+     )
+ 
+ 
+@@ -1934,6 +1938,25 @@ def rocm_aiter_sparse_attn_indexer(
+         assert batch_size == decode_metadata.seq_lens.shape[0]
+         num_padded_tokens = batch_size * next_n
+ 
++        # the layer's top-k threshold hints (rocm_topk_threshold_hint): the
++        # logits kernel marks, the Gluon decode top-k ranks the marked logits
++        hint = mask = None
++        if (
++            q_scale is not None
++            and gluon_decode_topk
++            and k31
++            and candidate_blocks is None
++            and num_padded_tokens <= 64
++            and decode_metadata.seq_lens.numel() == num_padded_tokens
++        ):
++            layer = get_forward_context().no_compile_layers.get(k_cache_prefix)
++            hint = getattr(layer, "topk_hint", None)
++            mask = getattr(layer, "topk_mask", None)
++            if hint is None or hint.shape[0] < num_padded_tokens:
++                hint = mask = None
++            else:
++                hint = hint[:num_padded_tokens]
++                mask = mask[:num_padded_tokens]
+         if q_scale is not None:
+             logits = rocm_mxfp4_paged_mqa_logits(
+                 padded_q_fp8_decode_tokens,
+@@ -1942,6 +1965,8 @@ def rocm_aiter_sparse_attn_indexer(
+                 weights[:num_padded_tokens],
+                 decode_metadata,
+                 decode_max_model_len,
++                hint=hint,
++                mask=mask,
+             )
+         else:
+             logits = rocm_fp8_paged_mqa_logits(
+@@ -2020,6 +2045,8 @@ def rocm_aiter_sparse_attn_indexer(
+                 decode_metadata.seq_lens.reshape(-1),
+                 topk_indices,
+                 topk_tokens,
++                hint=hint,
++                mask=mask,
+             )
+         elif (
+             (

@@ -1,0 +1,325 @@
+diff --git a/tests/kernels/attention/test_kimi_mxfp4_indexer_gfx1250.py b/tests/kernels/attention/test_kimi_mxfp4_indexer_gfx1250.py
+index e350911e60..5ea1a7e924 100644
+--- a/tests/kernels/attention/test_kimi_mxfp4_indexer_gfx1250.py
++++ b/tests/kernels/attention/test_kimi_mxfp4_indexer_gfx1250.py
+@@ -140,6 +140,41 @@ def test_decode_and_prefill_score_the_merged_cache(next_n, workspace_init):
+     assert err < 1e-3, f"prefill max-abs relative error {err:.2e}"
+ 
+ 
++def test_prefill_gather_rows_kernel_matches_per_token():
++    from vllm.v1.attention.ops import rocm_aiter_mla_sparse as ops
++
++    torch.manual_seed(0)
++    pages, fp8 = 40, current_platform.fp8_dtype()
++    _, cache = _merged_cache(pages)
++    cache.copy_(torch.randint(0, 256, cache.shape, dtype=torch.uint8, device="cuda"))
++    block_table = torch.randperm(pages, device="cuda")[:36].int().view(3, 12)
++    block_table[0, 1], block_table[2, 0] = -1, pages + 5  # invalid blocks: scale 0, no keys
++    lens = [700, 77, 129]
++    cu = torch.tensor([0, 700, 777, 906], dtype=torch.int32, device="cuda")
++    t2s = torch.searchsorted(cu, torch.arange(913, device="cuda").int(), right=True) - 1
++    t2s[-7:], t2s[3] = -1, 9  # tokens of no (or a bad) request: untouched
++    flat = cache.view(pages, -1)
++    vals, scales = flat[:, :4096].view(fp8), flat[:, 4096:].view(torch.float32)
++    out = []
++    for rows_kernel in (False, True):
++        k = torch.full((913, 64), 0x77, dtype=torch.uint8, device="cuda")
++        ks = torch.full((913,), float("nan"), device="cuda")
++        args = (vals, scales, k.view(fp8), ks, block_table, cu, t2s.int(), 64)
++        args += (block_table.stride(0), vals.stride(0), scales.stride(0))
++        if rows_kernel:
++            ops._cp_gather_indexer_quant_cache_rows_kernel[(8,)](
++                *args, 64, 128, 913, 3, 12, pages
++            )
++        else:
++            ops._cp_gather_indexer_quant_cache_kernel[(913,)](
++                *args, "NORMAL", 64, 16, 16, 913, 3, 12, pages
++            )
++        out.append((k, ks.view(torch.int32)))
++    assert sum(lens) == 906
++    torch.testing.assert_close(out[1][0], out[0][0], rtol=0, atol=0)
++    torch.testing.assert_close(out[1][1], out[0][1], rtol=0, atol=0)
++
++
+ @pytest.mark.parametrize("rows", [8, 1000])
+ def test_fused_prologue_matches_unfused(rows):
+     from vllm.models.kimi_k3.amd.dsa import KimiK3DSAIndexerKNorm, _index_weights_kernel
+diff --git a/vllm/models/kimi_k3/amd/ops/fp4_indexer.py b/vllm/models/kimi_k3/amd/ops/fp4_indexer.py
+index 034c8c81d7..73ade5ba2c 100644
+--- a/vllm/models/kimi_k3/amd/ops/fp4_indexer.py
++++ b/vllm/models/kimi_k3/amd/ops/fp4_indexer.py
+@@ -60,24 +60,28 @@ def decode_layout(
+ 
+ 
+ @triton.jit
+-def _quantize(values):
+-    values = tl.reshape(values, (4, 32))
++def _quantize(values, G: tl.constexpr = 1):
++    # G heads of 128 values: 4 G scale groups of 32
++    values = tl.reshape(values, (4 * G, 32))
+     scale = tl.maximum(tl.max(tl.abs(values), 1) / 6.0, 1.0e-4)
+     bits = scale.to(tl.int32, bitcast=True)
+     exponent = tl.minimum(((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0), 254)
+-    scale = (exponent << 23).to(tl.float32, bitcast=True)
+-    x = values / scale[:, None]
++    # scale = 2^(exponent - 127): exact multiplies instead of the IEEE divide (2^-127 as 2^-126 * 0.5)
++    top = exponent == 254
++    inv = tl.where(top, 2.0**-126, ((254 - exponent) << 23).to(tl.float32, bitcast=True))
++    x = values * inv[:, None]
++    x = tl.where(top[:, None], x * 0.5, x)
+     a = tl.abs(x)
+-    # E2M1 levels: 0, .5, 1, 1.5, 2, 3, 4, 6. Ties choose even codes.
+-    code = (a > 0.25).to(tl.uint8)
+-    code += (a >= 0.75).to(tl.uint8)
+-    code += (a > 1.25).to(tl.uint8)
+-    code += (a >= 1.75).to(tl.uint8)
+-    code += (a > 2.5).to(tl.uint8)
+-    code += (a >= 3.5).to(tl.uint8)
+-    code += (a > 5.0).to(tl.uint8)
+-    code |= ((x < 0) & (code != 0)).to(tl.uint8) << 3
+-    low, high = tl.split(tl.reshape(code, (64, 2)))
++    # E2M1 levels: 0, .5, 1, 1.5, 2, 3, 4, 6. Ties choose even codes (counted in 32-bit lanes).
++    code = (a > 0.25).to(tl.int32)
++    code += (a >= 0.75).to(tl.int32)
++    code += (a > 1.25).to(tl.int32)
++    code += (a >= 1.75).to(tl.int32)
++    code += (a > 2.5).to(tl.int32)
++    code += (a >= 3.5).to(tl.int32)
++    code += (a > 5.0).to(tl.int32)
++    code = (code | (((x < 0) & (code != 0)).to(tl.int32) << 3)).to(tl.uint8)
++    low, high = tl.split(tl.reshape(code, (64 * G, 2)))
+     return low | (high << 4), exponent.to(tl.uint8)
+ 
+ 
+@@ -141,7 +145,9 @@ def _welford_pair(mean, m2, OFF: tl.constexpr, COUNT: tl.constexpr):
+ 
+ 
+ @triton.jit
+-def _quantize_prologue(
++def _prologue_item(
++    row,
++    head,
+     Q,
+     K,
+     V,
+@@ -163,13 +169,16 @@ def _quantize_prologue(
+     CS: tl.constexpr,
+     H: tl.constexpr,
+     BLOCK_H: tl.constexpr,
++    G: tl.constexpr,
+ ):
+-    row, head = tl.program_id(0), tl.program_id(1)
++    # heads head .. head + G - 1 of row, or (head == H) its weights and key
+     if head < H:
+-        values = tl.load(Q + row * QS + head * QH + tl.arange(0, 128)).to(tl.float32)
+-        packed, scales = _quantize(values)
+-        tl.store(Payload + (row * H + head) * 64 + tl.arange(0, 64), packed)
+-        tl.store(Scales + (row * H + head) * 4 + tl.arange(0, 4), scales)
++        values = tl.load(
++            Q + row * QS + (head + tl.arange(0, G))[:, None] * QH + tl.arange(0, 128)
++        ).to(tl.float32)
++        packed, scales = _quantize(values, G)
++        tl.store(Payload + (row * H + head) * 64 + tl.arange(0, 64 * G), packed)
++        tl.store(Scales + (row * H + head) * 4 + tl.arange(0, 4 * G), scales)
+     else:
+         heads = tl.arange(0, BLOCK_H)
+         value = tl.load(V + row * VS + heads, heads < H, 0)
+@@ -215,6 +224,65 @@ def _quantize_prologue(
+             tl.store(Cache + page * CS + 4096 + offset * 4 + tl.arange(0, 4), scales)
+ 
+ 
++@triton.jit
++def _quantize_prologue(
++    Q,
++    K,
++    V,
++    NormW,
++    NormB,
++    Cache,
++    Slots,
++    Payload,
++    Scales,
++    Weights,
++    num_keys,
++    eps,
++    weight_scale,
++    softmax_scale,
++    QS: tl.constexpr,
++    QH: tl.constexpr,
++    KS: tl.constexpr,
++    VS: tl.constexpr,
++    CS: tl.constexpr,
++    H: tl.constexpr,
++    BLOCK_H: tl.constexpr,
++    G: tl.constexpr = 1,
++    n_rows=0,
++    PERSIST: tl.constexpr = 0,  # > 0: that many programs walk the query head groups (grid PERSIST + rows)
++):
++    # program (row, j): heads G j .. G j + G - 1, or the weights and key for j = H / G
++    if PERSIST:
++        # programs >= PERSIST: one row's weights + key each; programs < PERSIST walk the query
++        # head groups, the next group's load issued before this group's quantize
++        pid = tl.program_id(0)
++        if pid >= PERSIST:
++            _prologue_item(
++                pid - PERSIST, H, Q, K, V, NormW, NormB, Cache, Slots, Payload, Scales, Weights, num_keys, eps, weight_scale,
++                softmax_scale, QS, QH, KS, VS, CS, H, BLOCK_H, G
++            )
++        else:
++            NJ: tl.constexpr = H // G
++            n_it = n_rows * NJ
++            hh = tl.arange(0, G)[:, None] * QH + tl.arange(0, 128)
++            it = pid
++            nxt = tl.load(Q + tl.minimum(it, n_it - 1) // NJ * QS + it % NJ * G * QH + hh)
++            for it in range(pid, n_it, PERSIST):
++                cur = nxt
++                it2 = tl.minimum(it + PERSIST, n_it - 1)
++                nxt = tl.load(Q + it2 // NJ * QS + it2 % NJ * G * QH + hh)
++                row = it // NJ
++                head = it % NJ * G
++                packed, scales = _quantize(cur.to(tl.float32), G)
++                tl.store(Payload + (row * H + head) * 64 + tl.arange(0, 64 * G), packed)
++                tl.store(Scales + (row * H + head) * 4 + tl.arange(0, 4 * G), scales)
++    else:
++        _prologue_item(
++            tl.program_id(0), tl.program_id(1) * G, Q, K, V, NormW, NormB, Cache, Slots, Payload, Scales, Weights, num_keys, eps, weight_scale,
++                softmax_scale, QS, QH, KS, VS, CS, H, BLOCK_H, G
++        )
++
++
+ def quantize_prologue(
+     q: torch.Tensor,
+     keys: torch.Tensor,
+@@ -244,8 +312,10 @@ def quantize_prologue(
+         cache_views(cache)
+         if slots.ndim != 1 or slots.numel() > rows or slots.stride(0) != 1:
+             raise ValueError("Each key requires at most one slot entry")
++    # 8 heads a program: a quarter of the tiny workgroups, the same bytes
++    group = 8 if heads % 8 == 0 else 1
+     if rows:
+-        _quantize_prologue[(rows, heads + 1)](
++        _quantize_prologue[(rows, heads // group + 1)](
+             q,
+             keys,
+             values,
+@@ -267,6 +337,7 @@ def quantize_prologue(
+             0 if slots is None else cache.stride(0),
+             heads,
+             triton.next_power_of_2(heads),
++            group,
+             num_warps=1,
+         )
+ 
+diff --git a/vllm/v1/attention/backends/mla/rocm_aiter_mla_sparse.py b/vllm/v1/attention/backends/mla/rocm_aiter_mla_sparse.py
+index ade8e92808..b3327cea4d 100644
+--- a/vllm/v1/attention/backends/mla/rocm_aiter_mla_sparse.py
++++ b/vllm/v1/attention/backends/mla/rocm_aiter_mla_sparse.py
+@@ -447,7 +447,7 @@ def triton_convert_req_index_to_global_index(
+     BLOCK_STRIDE_ROWS: int,
+     BLOCK_SIZE: int = 64,
+     NUM_TOPK_TOKENS: int = 2048,
+-    BLOCK_N: int = 128,  # tile width along columns
++    BLOCK_N: int = 1024,  # tile width along columns
+ ):
+     """out[token_id, indice_id] =
+         block_table[req_id[token_id],
+@@ -466,6 +466,8 @@ def triton_convert_req_index_to_global_index(
+         "must cover the same tokens"
+     )
+     assert token_indices.shape[1] == NUM_TOPK_TOKENS
++    if NUM_TOPK_TOKENS % BLOCK_N:  # 128-column tiles for other top-k widths
++        BLOCK_N = 128
+     assert NUM_TOPK_TOKENS % BLOCK_N == 0, (
+         f"NUM_TOPK_TOKENS ({NUM_TOPK_TOKENS}) must be divisible byBLOCK_N ({BLOCK_N})"
+     )
+diff --git a/vllm/v1/attention/ops/rocm_aiter_mla_sparse.py b/vllm/v1/attention/ops/rocm_aiter_mla_sparse.py
+index 794298074d..7bb0b7e2e7 100644
+--- a/vllm/v1/attention/ops/rocm_aiter_mla_sparse.py
++++ b/vllm/v1/attention/ops/rocm_aiter_mla_sparse.py
+@@ -490,6 +490,68 @@ def _cp_gather_indexer_quant_cache_gfx950_kernel(
+     tl.store(dst_k_ptr + offset, val, mask=valid_block)
+ 
+ 
++# NORMAL-layout gather, BLOCK_T tokens per program (the per-token kernel's stores).
++@triton.jit(do_not_specialize=["num_tokens", "num_batches"])
++def _cp_gather_indexer_quant_cache_rows_kernel(
++    kv_cache_ptr,  # [n_blks, blk_size, head_dim]
++    kv_cache_scale_ptr,  # [n_blks, blk_size]
++    k_fp8_ptr,  # [num_tokens, head_dim]
++    k_scale_ptr,  # [num_tokens]
++    block_table_ptr,  # [batch_size, block_table_stride]
++    cu_seqlen_ptr,  # [batch_size + 1]
++    token_to_seq_ptr,  # [num_tokens]
++    block_size,
++    block_table_stride,
++    kv_cache_stride,
++    kv_cache_scale_stride,
++    HEAD_DIM: tl.constexpr,
++    BLOCK_T: tl.constexpr,
++    num_tokens,
++    num_batches,
++    block_table_width,
++    num_blocks,
++):
++    tid = tl.program_id(0) * BLOCK_T + tl.arange(0, BLOCK_T)
++    offset = tl.arange(0, HEAD_DIM)
++    valid_tid = tid < num_tokens
++    batch_id = tl.load(token_to_seq_ptr + tid, mask=valid_tid, other=-1)
++    valid_batch = (batch_id >= 0) & (batch_id < num_batches)
++    safe_batch_id = tl.where(valid_batch, batch_id, 0)
++    batch_start = tl.load(cu_seqlen_ptr + safe_batch_id, mask=valid_batch, other=0)
++    batch_end = tl.load(cu_seqlen_ptr + safe_batch_id + 1, mask=valid_batch, other=0)
++    batch_offset = tid - batch_start
++    valid_token = valid_tid & valid_batch & (tid >= batch_start) & (tid < batch_end)
++    block_table_id = batch_offset // block_size
++    block_offset = batch_offset % block_size
++    valid_block_table = (
++        valid_token
++        & (block_table_id >= 0)
++        & (block_table_id < block_table_width)
++        & (block_offset >= 0)
++        & (block_offset < block_size)
++    )
++    safe_block_table_id = tl.where(valid_block_table, block_table_id, 0)
++    block_table_offset = safe_batch_id * block_table_stride + safe_block_table_id
++    block_id = tl.load(
++        block_table_ptr + block_table_offset, mask=valid_block_table, other=-1
++    )
++    valid_block = valid_block_table & (block_id >= 0) & (block_id < num_blocks)
++    safe_block_id = tl.where(valid_block, block_id, 0).to(tl.int64)
++    safe_block_offset = tl.where(valid_block, block_offset, 0)
++    scale_val = tl.load(
++        kv_cache_scale_ptr + safe_block_id * kv_cache_scale_stride + safe_block_offset,
++        mask=valid_block,
++        other=0.0,
++    )
++    tl.store(k_scale_ptr + tid, scale_val, mask=valid_token)
++    src = safe_block_id * kv_cache_stride + safe_block_offset * HEAD_DIM
++    val = tl.load(
++        kv_cache_ptr + src[:, None] + offset[None, :], mask=valid_block[:, None]
++    )
++    dst = tid.to(tl.int64)[:, None] * HEAD_DIM + offset[None, :]
++    tl.store(k_fp8_ptr + dst, val, mask=valid_block[:, None])
++
++
+ def cp_gather_indexer_k_quant_cache_triton(
+     k_cache: torch.Tensor,  # [num_blocks, block_size, head_dim + 4]
+     k_fp8: torch.Tensor,
+@@ -540,6 +602,17 @@ def cp_gather_indexer_k_quant_cache_triton(
+             block_table.shape[1],
+             num_blocks,
+         )
++    elif _ON_GFX1250 and layout == "NORMAL":  # Kimi-K3.1 MXFP4 indexer cache
++        block_t = 128
++        _cp_gather_indexer_quant_cache_rows_kernel[(triton.cdiv(num_tokens, block_t),)](
++            *kernel_args[:11],
++            head_dim,
++            block_t,
++            num_tokens,
++            cu_seqlen.shape[0] - 1,
++            block_table.shape[1],
++            num_blocks,
++        )
+     else:
+         _cp_gather_indexer_quant_cache_kernel[grid](
+             *kernel_args,

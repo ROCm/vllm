@@ -1,0 +1,68 @@
+diff --git a/vllm/config/kernel.py b/vllm/config/kernel.py
+index f7537e2fc9..d338a6e96e 100644
+--- a/vllm/config/kernel.py
++++ b/vllm/config/kernel.py
+@@ -468,6 +468,11 @@ class KernelConfig:
+     """With moe_backend="aiter_gluon_a8w4": batches with fewer tokens run the
+     AITER FlyDSL MoE kernel (same weights) instead of the Gluon chain."""
+ 
++    aiter_gluon_moe_a4_min_tokens: int = Field(default=0, ge=0)
++    """With moe_backend="aiter_gluon_a8w4" (gfx1250 Kimi-K3): batches of at least
++    this many tokens run the routed experts with MXFP4 instead of MXFP8
++    activations (AITER moe_a4w4_forward, same weights). Changes numerics. 0 = off."""
++
+     sparse_indexer_topk_backend: SparseIndexerTopkBackend = "auto"
+     """Backend for the DSA sparse indexer top-k kernel. Available options:
+ 
+@@ -614,6 +619,7 @@ class KernelConfig:
+             "enable_rocm_segmented_attn_autotune",
+             "enable_rocm_aiter_gemm_warmup",
+             "aiter_gluon_moe_min_tokens",
++            "aiter_gluon_moe_a4_min_tokens",
+         }
+         if self.linear_backend_per_quant is None:
+             ignored_factors.add("linear_backend_per_quant")
+diff --git a/vllm/model_executor/layers/fused_moe/experts/aiter_gluon_mxfp4_moe.py b/vllm/model_executor/layers/fused_moe/experts/aiter_gluon_mxfp4_moe.py
+index b43b35ecba..3a70137afb 100644
+--- a/vllm/model_executor/layers/fused_moe/experts/aiter_gluon_mxfp4_moe.py
++++ b/vllm/model_executor/layers/fused_moe/experts/aiter_gluon_mxfp4_moe.py
+@@ -49,9 +49,9 @@ class AiterGluonMxfp4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
+         super().__init__(moe_config, quant_config)
+         self.topk = moe_config.experts_per_token
+         self.flydsl = AiterFlydslMxfp4Experts(moe_config, quant_config)
+-        self.gluon_min_tokens = (
+-            get_current_vllm_config().kernel_config.aiter_gluon_moe_min_tokens
+-        )
++        kernel_config = get_current_vllm_config().kernel_config
++        self.gluon_min_tokens = kernel_config.aiter_gluon_moe_min_tokens
++        self.a4_min_tokens = kernel_config.aiter_gluon_moe_a4_min_tokens
+         from aiter.ops.triton.moe import moe_op_gemm_a8w4
+ 
+         # AITER builds with moe_a8w4_forward build the omar maps on the GPU.
+@@ -212,6 +212,26 @@ class AiterGluonMxfp4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
+             )
+             return output
+ 
++        if self.a4_min_tokens and num_tokens >= self.a4_min_tokens:
++            from aiter.ops.triton.moe.moe_op_gemm_a4w4 import moe_a4w4_forward
++
++            logger.info_once(
++                "Kimi-K3 routed MoE: AITER Gluon a4w4 chain (MXFP4 activations) "
++                "for batches of >= %d tokens",
++                self.a4_min_tokens,
++                scope="global",
++            )
++            return moe_a4w4_forward(
++                hidden_states,
++                router_logits,
++                self.gluon_weights,
++                top_k=self.topk,
++                e_score_correction_bias=e_score_correction_bias,
++                routed_scaling_factor=scale,
++                situ_beta=self.moe_config.activation_situ_beta,
++                situ_linear_beta=self.moe_config.activation_situ_linear_beta,
++            )
++
+         from aiter.ops.triton.moe.moe_op_gemm_a8w4 import moe_a8w4_forward
+ 
+         logger.info_once(

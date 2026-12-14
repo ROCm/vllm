@@ -1,0 +1,60 @@
+diff --git a/vllm/model_executor/layers/activation.py b/vllm/model_executor/layers/activation.py
+index e78b505a12..fdf569e1b7 100644
+--- a/vllm/model_executor/layers/activation.py
++++ b/vllm/model_executor/layers/activation.py
+@@ -200,6 +200,16 @@ class SituAndMul(CustomOp):
+         )
+         return out
+ 
++    def forward_hip(self, x: torch.Tensor) -> torch.Tensor:
++        from vllm.platforms.rocm import on_gfx1250
++
++        if on_gfx1250() and x.dtype == torch.bfloat16 and x.stride(-1) == 1:
++            # aiter Triton kernel: the _C kernel bits, 34 -> 20 us at 7680 rows
++            from aiter.ops.triton.moe.situ_and_mul import situ_and_mul
++
++            return situ_and_mul(x, self.beta, self.linear_beta)
++        return self.forward_cuda(x)
++
+     def forward_xpu(self, x: torch.Tensor) -> torch.Tensor:
+         return self.forward_cuda(x)
+ 
+diff --git a/vllm/model_executor/layers/attention/mla_attention.py b/vllm/model_executor/layers/attention/mla_attention.py
+index 6f2218d2a1..c5b8c53db5 100644
+--- a/vllm/model_executor/layers/attention/mla_attention.py
++++ b/vllm/model_executor/layers/attention/mla_attention.py
+@@ -1538,10 +1538,14 @@ class MLAAttention(nn.Module, AttentionLayerBase):
+                 self._bf16_bmm(mqa_q_nope, W_UK_T, mqa_ql_nope)
+                 # Convert from (N, B, L) to (B, N, L)
+                 mqa_ql_nope = mqa_ql_nope.transpose(0, 1)
+-            elif (
+-                fp8_attention
+-                and self.impl.supports_quant_query_input
+-                and mqa_q_pe.shape[-1] > 0
++            elif mqa_q_pe.shape[-1] > 0 and (
++                (fp8_attention and self.impl.supports_quant_query_input)
++                # the DCP query gather below needs the (B, N, L + R) query too
++                or (
++                    gather_query
++                    and self.impl.dcp_world_size > 1
++                    and not self.use_pcp
++                )
+             ):
+                 # Concatenate in place: the bmm writes the NoPE columns of
+                 # the token-major (B, N, L + R) query and the RoPE part is
+@@ -1585,8 +1589,13 @@ class MLAAttention(nn.Module, AttentionLayerBase):
+                     mqa_q = get_tp_group().all_gather(mqa_q, dim=1)
+             else:
+                 if isinstance(mqa_q, tuple):
+-                    # concatenate mqa_ql_nope and mqa_q_pe -> (B, N, L + P)
+-                    mqa_q = torch.cat(mqa_q, dim=-1)
++                    # concatenate mqa_ql_nope and mqa_q_pe -> (B, N, L + P), unless
++                    # the bmm already wrote the concatenated query (empty RoPE part)
++                    mqa_q = (
++                        mqa_q[0]
++                        if mqa_q[1].shape[-1] == 0
++                        else torch.cat(mqa_q, dim=-1)
++                    )
+                 if not qrep_decode:
+                     assert self.dcp_manager.query_gather is not None
+                     mqa_q = self.dcp_manager.query_gather(mqa_q)

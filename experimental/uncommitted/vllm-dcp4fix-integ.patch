@@ -1,0 +1,1086 @@
+diff --git a/tests/kernels/attention/test_dcp_indexer_rocm.py b/tests/kernels/attention/test_dcp_indexer_rocm.py
+index e3a8d60aad..78b34e92bd 100644
+--- a/tests/kernels/attention/test_dcp_indexer_rocm.py
++++ b/tests/kernels/attention/test_dcp_indexer_rocm.py
+@@ -127,3 +127,21 @@ def test_strided_candidates_mask_nonfinite_and_preserve_output_padding():
+         atol=0,
+     )
+     assert bool((storage[:, 1::2] == 73).all())
++
++
++@pytest.mark.parametrize("rows", [1, 300])
++def test_rank_major_matches_topk_order(rows):
++    """Rank-major input selects torch.topk(sorted=False)'s ids, in its order."""
++    world, k = 4, 2048
++    keys = torch.randint(-(2**62), 2**62, (rows, world * k), device="cuda")
++    keys[:, ::7] = torch.iinfo(torch.int64).min
++    keys[:, 2::9] = keys[:, 1:2]
++    top = keys.topk(k, dim=-1, sorted=False).values
++    reference = torch.where(
++        top != torch.iinfo(torch.int64).min, 0xFFFFFFFF - (top & 0xFFFFFFFF), -1
++    ).to(torch.int32)
++    out = torch.empty((rows, k), dtype=torch.int32, device="cuda")
++    select_dcp_candidates(keys.view(rows, world, k).transpose(0, 1).contiguous(), out)
++    if rows < 64:  # torch.topk's order of a few rows varies from run to run
++        out, reference = out.sort(dim=-1).values, reference.sort(dim=-1).values
++    torch.testing.assert_close(out, reference, rtol=0, atol=0)
+diff --git a/tests/v1/attention/test_indexer_dcp_localize.py b/tests/v1/attention/test_indexer_dcp_localize.py
+index c9f178fd13..e580e73f11 100644
+--- a/tests/v1/attention/test_indexer_dcp_localize.py
++++ b/tests/v1/attention/test_indexer_dcp_localize.py
+@@ -993,6 +993,32 @@ def test_dcp_filter_compaction_matches_reference(
+         assert set(out[r, :n].cpu().tolist()) == set(expected.cpu().tolist())
+ 
+ 
++@requires_accelerator
++@pytest.mark.parametrize("num_rows", [7, 600])
++def test_dcp_counted_compaction_keeps_slot_order(num_rows: int):
++    """The remap kernel's single-tile compaction plus counts gives the CSR the
++    uncompacted remap plus a row scan gives, bit for bit (slot order kept)."""
++    from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
++        _compact_dcp_indices,
++    )
++
++    device = torch.device(DEVICE_TYPE)
++    torch.manual_seed(3)
++    req_id = torch.randint(0, 3, (num_rows,), dtype=torch.int32, device=device)
++    block_table = torch.randperm(3 * 64, dtype=torch.int32, device=device).view(3, 64)
++    token_indices = torch.randint(
++        0, 4 * 64 * 64, (num_rows, 2048), dtype=torch.int32, device=device
++    )
++    token_indices[torch.rand(num_rows, 2048, device=device) < 0.2] = -1
++    args = (req_id, block_table, token_indices, 4, 1)
++    plain = triton_filter_and_convert_dcp_index(*args, compact_valid_to_front=False)
++    indptr, packed = _compact_dcp_indices(plain)
++    counted = triton_filter_and_convert_dcp_index(*args, return_valid_counts=True)
++    indptr2, packed2 = _compact_dcp_indices(*counted)
++    assert torch.equal(indptr, indptr2)
++    assert torch.equal(packed[: indptr[-1]], packed2[: indptr[-1]])
++
++
+ @requires_accelerator
+ @pytest.mark.parametrize("interleave", [1, 2, 4])
+ def test_dcp_global_topk_physical_attention_matches_non_dcp(interleave: int):
+diff --git a/tests/v1/attention/test_sparse_mla_backends.py b/tests/v1/attention/test_sparse_mla_backends.py
+index eb43ebc4b5..e223676be3 100644
+--- a/tests/v1/attention/test_sparse_mla_backends.py
++++ b/tests/v1/attention/test_sparse_mla_backends.py
+@@ -228,6 +228,7 @@ ROCM_PORTABLE_TESTS = {
+     "test_rocm_long_bf16_prefill_avoids_nonpersistent_aiter",
+     "test_split_indexer_prefill_chunks",
+     "test_split_indexer_prefill_chunks_single_request_overflow",
++    "test_split_indexer_prefill_chunks_dcp_merges_whole_sub_chunks",
+     "test_sparse_mla_common_impl_resolves_buffer_lazily",
+ }
+ 
+@@ -279,6 +280,7 @@ XPU_PORTABLE_TESTS = {
+     "test_triton_convert_returns_valid_counts",
+     "test_split_indexer_prefill_chunks",
+     "test_split_indexer_prefill_chunks_single_request_overflow",
++    "test_split_indexer_prefill_chunks_dcp_merges_whole_sub_chunks",
+ }
+ 
+ 
+@@ -2616,6 +2618,24 @@ def test_split_indexer_prefill_chunks_single_request_overflow():
+     assert out == expected
+ 
+ 
++def test_split_indexer_prefill_chunks_dcp_merges_whole_sub_chunks():
++    """DCP4: logits span a rank's shard, so whole sub-chunks of the plain plan
++    merge; the remainder stays, and so do plans of radix-sized (<=256) pieces."""
++    split = DeepseekV32IndexerMetadataBuilder._split_indexer_prefill_chunks
++    budget = 512 * 1024 * 1024
++    plain = split(torch.tensor([132000]), torch.tensor([7300]), 1 << 30, budget)
++    out = split(
++        torch.tensor([132000]), torch.tensor([7300]), 1 << 30, budget,
++        dcp_world_size=4,
++    )  # fmt: skip
++    # plain: 7 x 1016 rows + 188; DCP: 4 x 1016 and 3 x 1016, then the same 188
++    assert [q.stop - q.start for _, q in plain] == [1016] * 7 + [188]
++    assert [(q.start, q.stop) for _, q in out] == [(0, 4064), (4064, 7112), (7112, 7300)]
++    # 900K context: 149-row pieces (radix) are not merged
++    long = (torch.tensor([900000]), torch.tensor([1000]), 1 << 30, budget)
++    assert split(*long, dcp_world_size=4) == split(*long)
++
++
+ # Power-of-two, GLM's padded tile, and atomic fallback, with reused buffers.
+ @pytest.mark.parametrize(
+     "num_topk_tokens,reuse_buffers",
+diff --git a/vllm/_aiter_ops.py b/vllm/_aiter_ops.py
+index 13f7b17520..e277f4c534 100644
+--- a/vllm/_aiter_ops.py
++++ b/vllm/_aiter_ops.py
+@@ -4740,6 +4740,29 @@ class rocm_aiter_ops:
+             return False
+         return "req_topk" in inspect.signature(sparse_mla_fwd).parameters
+ 
++    @staticmethod
++    @functools.cache
++    def sparse_mla_takes_head_strided_query() -> bool:
++        """Whether aiter's fp8_k3_mla_640 kernels take the q and out head strides
++        at runtime, so a head-major q/out does not compile once per token count."""
++        try:
++            from aiter.ops.triton._gluon_kernels.gfx1250.attention import (
++                pa_decode_sparse,
++                pa_decode_sparse_fp8,
++            )
++        except ImportError:
++            return False
++        fwd = pa_decode_sparse_fp8._pa_decode_sparse_fp8
++        red = pa_decode_sparse._pa_decode_sparse_reduce
++        return all(
++            k.arg_names.index(name) not in k.constexprs
++            for k, name in (
++                (fwd, "q_stride_h"),
++                (fwd, "out_stride_h"),
++                (red, "out_stride_h"),
++            )
++        )
++
+     @staticmethod
+     @functools.cache
+     def k3_mla_640() -> Any:
+diff --git a/vllm/distributed/device_communicators/cuda_communicator.py b/vllm/distributed/device_communicators/cuda_communicator.py
+index 4e4aadc8f9..2b725cbcb2 100644
+--- a/vllm/distributed/device_communicators/cuda_communicator.py
++++ b/vllm/distributed/device_communicators/cuda_communicator.py
+@@ -531,6 +531,16 @@ class CudaCommunicator(DeviceCommunicatorBase):
+             out = self._maybe_aiter_all_gather(input_, dim)
+             if out is not None:
+                 return out
++            dtype = input_.dtype
++            if (
++                dtype in (torch.int64, torch.int32, torch.int16, torch.uint8, torch.int8)
++                and input_.is_contiguous()
++                and input_.dim() > 0
++                and input_.shape[-1] * input_.element_size() % 4 == 0
++            ):
++                # Integer gathers ran RCCL's generic kernel, float ones its DDA one:
++                # the gather copies bytes, so integer rows travel as fp32 words.
++                return super().all_gather(input_.view(torch.float32), dim).view(dtype)
+             return super().all_gather(input_, dim)
+ 
+         input_size = input_.size()
+diff --git a/vllm/model_executor/kernels/attention/dsa/dcp_indexer_rocm.py b/vllm/model_executor/kernels/attention/dsa/dcp_indexer_rocm.py
+index 09495865a0..cddb5f1c08 100644
+--- a/vllm/model_executor/kernels/attention/dsa/dcp_indexer_rocm.py
++++ b/vllm/model_executor/kernels/attention/dsa/dcp_indexer_rocm.py
+@@ -5,7 +5,8 @@
+ import torch
+ 
+ from vllm.platforms import current_platform
+-from vllm.triton_utils import tl, triton
++from vllm.platforms.rocm import on_gfx1250
++from vllm.triton_utils import gl, gluon, tl, triton
+ from vllm.v1.attention.backends.utils import (
+     dcp_local_to_global_index,
+ )
+@@ -20,14 +21,14 @@ def _pack_candidates_kernel(
+     row_starts,
+     output,
+     rank,
+-    rows: tl.constexpr,
++    rows,
+     k: tl.constexpr,
+-    width: tl.constexpr,
+-    logits_stride0: tl.constexpr,
+-    logits_stride1: tl.constexpr,
+-    indices_stride0: tl.constexpr,
++    width,
++    logits_stride0,
++    logits_stride1,
++    indices_stride0,
+     indices_stride1: tl.constexpr,
+-    starts_stride: tl.constexpr,
++    starts_stride,
+     world_size: tl.constexpr,
+     interleave: tl.constexpr,
+     has_offsets: tl.constexpr,
+@@ -66,14 +67,18 @@ def pack_dcp_candidates(
+     world_size: int,
+     interleave: int,
+     row_starts: torch.Tensor | None = None,
++    output: torch.Tensor | None = None,
+ ) -> torch.Tensor:
+-    """Pack each local candidate into one sortable int64 collective element."""
++    """Pack each local candidate into one sortable int64 collective element
++    (into `output`, contiguous [rows, k], when given)."""
+     assert logits.dtype == torch.float32 and indices.dtype == torch.int32
+     assert 0 <= rank < world_size and interleave > 0
+     invalid = torch.iinfo(torch.int64).min
++    if output is None:
++        output = torch.empty(indices.shape, dtype=torch.int64, device=indices.device)
++    assert output.shape == indices.shape and output.is_contiguous()
+     if logits.shape[1] == 0:
+-        return torch.full_like(indices, invalid, dtype=torch.int64)
+-    output = torch.empty(indices.shape, dtype=torch.int64, device=indices.device)
++        return output.fill_(invalid)
+     if output.numel() == 0:
+         return output
+     _pack_candidates_kernel[(triton.cdiv(output.numel(), 256),)](
+@@ -114,26 +119,151 @@ def _decode_selected_candidates(
+     tl.store(Output + row * OS + col * OCOL, ids, col < Width)
+ 
+ 
++@gluon.jit
++def _add(a, b):
++    return a + b
++
++
++@gluon.jit
++def _select_candidates_kernel(
++    Keys,
++    Output,
++    RS,
++    KS,
++    Count: gl.constexpr,
++    K: gl.constexpr,
++    N: gl.constexpr,
++    OS: gl.constexpr,
++    OCOL: gl.constexpr,
++    BLOCK: gl.constexpr,
++):
++    """One row a workgroup (wave32): the Count largest keys, as token ids."""
++    W: gl.constexpr = gl.num_warps()
++    V: gl.constexpr = BLOCK // (32 * W)
++    L: gl.constexpr = gl.BlockedLayout([V], [32], [W], [0])
++    L2: gl.constexpr = gl.BlockedLayout([1, V], [32, 1], [W, 1], [1, 0])
++    # Every warp holds all 256 bins: the bin scans and sums stay in the warp.
++    HL: gl.constexpr = gl.BlockedLayout([256 // 32], [32], [W], [0])
++    row = gl.program_id(0).to(gl.int64)
++    col = gl.arange(0, BLOCK, layout=L)
++    inside = col < N
++    # Column c is candidate c % K of rank c // K (rank-major all-gather).
++    keys = gl.load(
++        Keys + row * KS + (col // K).to(gl.int64) * RS + col % K,
++        mask=inside,
++        other=-9223372036854775808,
++    )
++    # Signed 32-bit halves: score order, then token-id order (sign-flipped).
++    hi = (keys >> 32).to(gl.int32)
++    lo = keys.to(gl.int32) ^ -2147483648
++    hist = gl.allocate_shared_memory(
++        gl.int32, [256], gl.SwizzledSharedLayout(1, 1, 1, [0])
++    )
++    zero = gl.zeros([256], gl.int32, HL)
++    hist.store(zero)
++    gl.barrier()
++    bins = gl.arange(0, 256, layout=HL)
++    first = gl.arange(0, V, layout=gl.SliceLayout(0, L2))[None, :] == 0
++    live = inside
++    need = Count
++    done = 0
++    # Radix-select the Count-th largest (hi, lo), 8 bits a pass from the top.
++    for p in range(8):
++        if done == 0:
++            word = gl.where(p < 4, hi, lo) ^ -2147483648
++            digit = (word >> (24 - 8 * (p % 4))) & 0xFF
++            # LDS histogram; one atomic adds a lane's keys in its first key's bin.
++            d2 = gl.convert_layout(
++                gl.reshape(digit, [32 * W, V]), L2, assert_trivial=True
++            )
++            l2 = gl.convert_layout(
++                gl.reshape(live, [32 * W, V]), L2, assert_trivial=True
++            )
++            d0 = gl.max(gl.where(first, d2, -1), axis=1)[:, None]
++            n0 = gl.sum(((d2 == d0) & l2).to(gl.int32), axis=1)[:, None]
++            hist.atomic_scatter_add(
++                gl.reshape(gl.where(first, n0, 1), [BLOCK]),
++                gl.reshape(gl.where(first, d0, d2), [BLOCK]),
++                0,
++                mask=gl.reshape(gl.where(first, n0 > 0, l2 & (d2 != d0)), [BLOCK]),
++            )
++            gl.barrier()
++            h = hist.load(HL)
++            gl.barrier()
++            hist.store(zero)
++            gl.barrier()
++            at_least = gl.sum(h, 0) - gl.associative_scan(h, 0, _add) + h
++            bucket = gl.sum((at_least >= need).to(gl.int32), 0) - 1
++            size = gl.sum(gl.where(bins == bucket, h, 0), 0)
++            need -= gl.sum(gl.where(bins == bucket, at_least, 0), 0) - size
++            live = live & (digit == bucket)
++            done = (size == need).to(gl.int32)
++    kth_hi = gl.min(gl.where(live, hi, 2147483647), 0)
++    kth_lo = gl.min(gl.where(live & (hi == kth_hi), lo, 2147483647), 0)
++    # torch.topk(sorted=False) order: keys above kth, then keys equal to it.
++    greater = inside & ((hi > kth_hi) | ((hi == kth_hi) & (lo > kth_lo)))
++    equal = inside & (hi == kth_hi) & (lo == kth_lo)
++    # One scan: greater counts in the low 16 bits, equal counts in the high ones.
++    both = gl.associative_scan(
++        greater.to(gl.int32) | (equal.to(gl.int32) << 16), 0, _add
++    )
++    above = gl.sum(greater.to(gl.int32), 0)
++    slot = gl.where(greater, both & 0xFFFF, above + (both >> 16)) - 1
++    sentinel = (hi == -2147483648) & (lo == -2147483648)
++    ids = gl.where(sentinel, -1, ~(lo ^ -2147483648))
++    gl.store(
++        Output + row * OS + slot * OCOL,
++        ids,
++        mask=(greater | equal) & (slot < Count),
++    )
++
++
+ def select_dcp_candidates(gathered: torch.Tensor, out: torch.Tensor) -> None:
+     """Select global candidates without floating-point conversion of token ids.
+ 
+-    The selected set follows the packed (score, token id) order, but the ids are
+-    written in no particular order within a row.
++    gathered: [rows, candidates], or rank-major [world, rows, k] as an
++    all-gather along dim 0 returns it (gfx1250 reads it in place).
++    The selected set follows the packed (score, token id) order; ids land in
++    torch.topk(sorted=False) order (larger keys in column order, then the ties
++    of the smallest selected key; torch's order of a few rows varies by run).
+     """
+     if not out.numel():
+         return
+-    count = min(out.shape[1], gathered.shape[1])
++    if gathered.dim() == 2:
++        gathered = gathered[None]
++    world, rows, k = gathered.shape
++    count = min(out.shape[1], world * k)
+     if count == 0:
+         out.fill_(-1)
+         return
+-    keys = gathered.topk(count, dim=-1, sorted=False).values
+-    _decode_selected_candidates[(out.shape[0], triton.cdiv(out.shape[1], 256))](
+-        keys,
++    assert rows == out.shape[0] and gathered.stride(2) == 1
++    # The wave32 kernel packs two 16-bit running counts into one scan.
++    if not on_gfx1250() or world * k > 16384:
++        keys = gathered.movedim(0, 1).reshape(rows, world * k)
++        keys = keys.topk(count, dim=-1, sorted=False).values
++        _decode_selected_candidates[(rows, triton.cdiv(out.shape[1], 256))](
++            keys,
++            out,
++            out.shape[1],
++            count,
++            keys.stride(0),
++            out.stride(0),
++            out.stride(1),
++            B=256,
++        )
++        return
++    if count < out.shape[1]:
++        out[:, count:].fill_(-1)
++    _select_candidates_kernel[(rows,)](
++        gathered,
+         out,
+-        out.shape[1],
++        gathered.stride(0),
++        gathered.stride(1),
+         count,
+-        keys.stride(0),
++        k,
++        world * k,
+         out.stride(0),
+         out.stride(1),
+-        B=256,
++        BLOCK=max(triton.next_power_of_2(world * k), 512),
++        num_warps=16,
+     )
+diff --git a/vllm/model_executor/layers/attention/mla_attention.py b/vllm/model_executor/layers/attention/mla_attention.py
+index 6f2218d2a1..2b41de4d77 100644
+--- a/vllm/model_executor/layers/attention/mla_attention.py
++++ b/vllm/model_executor/layers/attention/mla_attention.py
+@@ -1477,6 +1477,18 @@ class MLAAttention(nn.Module, AttentionLayerBase):
+         mqa_q_nope, mqa_q_pe = mqa_q.split(
+             [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
+         )
++        # DCP gather of a head-major query on dim 0: no concat, no transposing copy
++        head_major_gather = (
++            gather_query
++            and not qrep_decode
++            and not self.use_pcp
++            and self.impl.dcp_world_size > 1
++            and getattr(self.impl, "accepts_head_strided_query", False)
++            and self.dcp_manager is not None
++            and self.dcp_manager.gathers_head_major
++            and self.qk_rope_head_dim > 0
++        )
++        mqa_q_hm = None
+ 
+         # Convert from (B, N, P) to (N, B, P)
+         mqa_q_nope = mqa_q_nope.transpose(0, 1)
+@@ -1553,6 +1565,13 @@ class MLAAttention(nn.Module, AttentionLayerBase):
+                 self._bf16_bmm(mqa_q_nope, W_UK_T, mqa_q_cat[..., :L].transpose(0, 1))
+                 mqa_q_cat[..., L:].copy_(mqa_q_pe)
+                 mqa_ql_nope, mqa_q_pe = mqa_q_cat, mqa_q_pe[..., :0]
++            elif head_major_gather:
++                # The bmm writes (N, B, L) beside the RoPE part of one (N, B, L + R) buffer.
++                R = mqa_q_pe.shape[-1]
++                mqa_q_hm = mqa_q_nope.new_empty((N, B, L + R))
++                self._bf16_bmm(mqa_q_nope, W_UK_T, mqa_q_hm[..., :L])
++                mqa_q_hm[..., L:].copy_(mqa_q_pe.transpose(0, 1))
++                mqa_ql_nope, mqa_q_pe = mqa_q_hm.transpose(0, 1), mqa_q_pe[..., :0]
+             else:
+                 # Write the (N, B, L) bmm result straight into a
+                 # token-major (B, N, L) buffer so the MQA query is already
+@@ -1583,6 +1602,12 @@ class MLAAttention(nn.Module, AttentionLayerBase):
+                     if isinstance(mqa_q, tuple):
+                         mqa_q = torch.cat(mqa_q, dim=-1)
+                     mqa_q = get_tp_group().all_gather(mqa_q, dim=1)
++            elif mqa_q_hm is not None:
++                pack = getattr(self.impl, "dcp_query_pack", None)
++                if pack is not None:
++                    L = self.kv_lora_rank
++                    mqa_q_hm = pack(mqa_q_hm[..., :L], mqa_q_hm[..., L:])
++                mqa_q = self.dcp_manager.gather_query_head_major(mqa_q_hm)
+             else:
+                 if isinstance(mqa_q, tuple):
+                     # concatenate mqa_ql_nope and mqa_q_pe -> (B, N, L + P)
+diff --git a/vllm/model_executor/layers/sparse_attn_indexer.py b/vllm/model_executor/layers/sparse_attn_indexer.py
+index 42d3138ecb..ae6c9508a3 100644
+--- a/vllm/model_executor/layers/sparse_attn_indexer.py
++++ b/vllm/model_executor/layers/sparse_attn_indexer.py
+@@ -183,8 +183,11 @@ def _merge_dcp_topk_global(
+         packed = pack_dcp_candidates(
+             logits, topk_indices, dcp_rank, dcp_world_size, cp_interleave, row_starts
+         )
+-        gathered = get_dcp_group().all_gather(packed, dim=1)
+-        select_dcp_candidates(gathered, topk_indices)
++        # Rank-major [world, rows, k]: the selector reads it without a transpose.
++        gathered = get_dcp_group().all_gather(packed, dim=0)
++        select_dcp_candidates(
++            gathered.view(dcp_world_size, *packed.shape), topk_indices
++        )
+         return
+ 
+     # CuteDSL-only path (no PyTorch fallback): Triton-pack each rank's
+diff --git a/vllm/models/kimi_k3/amd/ops/fp4_indexer.py b/vllm/models/kimi_k3/amd/ops/fp4_indexer.py
+index 034c8c81d7..f86d241ef2 100644
+--- a/vllm/models/kimi_k3/amd/ops/fp4_indexer.py
++++ b/vllm/models/kimi_k3/amd/ops/fp4_indexer.py
+@@ -60,8 +60,9 @@ def decode_layout(
+ 
+ 
+ @triton.jit
+-def _quantize(values):
+-    values = tl.reshape(values, (4, 32))
++def _quantize(values, G: tl.constexpr = 1):
++    # G heads of 128 values: 4 G scale groups of 32
++    values = tl.reshape(values, (4 * G, 32))
+     scale = tl.maximum(tl.max(tl.abs(values), 1) / 6.0, 1.0e-4)
+     bits = scale.to(tl.int32, bitcast=True)
+     exponent = tl.minimum(((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0), 254)
+@@ -77,7 +78,7 @@ def _quantize(values):
+     code += (a >= 3.5).to(tl.uint8)
+     code += (a > 5.0).to(tl.uint8)
+     code |= ((x < 0) & (code != 0)).to(tl.uint8) << 3
+-    low, high = tl.split(tl.reshape(code, (64, 2)))
++    low, high = tl.split(tl.reshape(code, (64 * G, 2)))
+     return low | (high << 4), exponent.to(tl.uint8)
+ 
+ 
+@@ -163,13 +164,17 @@ def _quantize_prologue(
+     CS: tl.constexpr,
+     H: tl.constexpr,
+     BLOCK_H: tl.constexpr,
++    G: tl.constexpr = 1,
+ ):
+-    row, head = tl.program_id(0), tl.program_id(1)
++    # program (row, j): heads G j .. G j + G - 1, or the weights and key for j = H / G
++    row, head = tl.program_id(0), tl.program_id(1) * G
+     if head < H:
+-        values = tl.load(Q + row * QS + head * QH + tl.arange(0, 128)).to(tl.float32)
+-        packed, scales = _quantize(values)
+-        tl.store(Payload + (row * H + head) * 64 + tl.arange(0, 64), packed)
+-        tl.store(Scales + (row * H + head) * 4 + tl.arange(0, 4), scales)
++        values = tl.load(
++            Q + row * QS + (head + tl.arange(0, G))[:, None] * QH + tl.arange(0, 128)
++        ).to(tl.float32)
++        packed, scales = _quantize(values, G)
++        tl.store(Payload + (row * H + head) * 64 + tl.arange(0, 64 * G), packed)
++        tl.store(Scales + (row * H + head) * 4 + tl.arange(0, 4 * G), scales)
+     else:
+         heads = tl.arange(0, BLOCK_H)
+         value = tl.load(V + row * VS + heads, heads < H, 0)
+@@ -244,8 +249,10 @@ def quantize_prologue(
+         cache_views(cache)
+         if slots.ndim != 1 or slots.numel() > rows or slots.stride(0) != 1:
+             raise ValueError("Each key requires at most one slot entry")
++    # 8 heads a program: a quarter of the tiny workgroups, the same bytes
++    group = 8 if heads % 8 == 0 else 1
+     if rows:
+-        _quantize_prologue[(rows, heads + 1)](
++        _quantize_prologue[(rows, heads // group + 1)](
+             q,
+             keys,
+             values,
+@@ -267,6 +274,7 @@ def quantize_prologue(
+             0 if slots is None else cache.stride(0),
+             heads,
+             triton.next_power_of_2(heads),
++            group,
+             num_warps=1,
+         )
+ 
+diff --git a/vllm/v1/attention/backends/mla/indexer.py b/vllm/v1/attention/backends/mla/indexer.py
+index 085384e5ad..f27490c1a3 100644
+--- a/vllm/v1/attention/backends/mla/indexer.py
++++ b/vllm/v1/attention/backends/mla/indexer.py
+@@ -58,6 +58,10 @@ from vllm.v1.kv_cache_interface import (
+ 
+ logger = init_logger(__name__)
+ 
++# Prefill pieces of at most this many rows take aiter's radix top-k on gfx1250
++# (_GFX1250_DSA_AITER_MAX_PREFILL_ROWS): DCP sub-chunk merging leaves them as they are.
++_DCP_MERGE_MIN_ROWS = 256
++
+ # The DSA indexer K cache is always quantized; "auto" means fp8 (V3.2 layout)
+ # and mxfp4 is the opt-in Blackwell, gfx950 and gfx1250 path.
+ DSA_INDEXER_KV_DTYPES = ("fp8", "mxfp4")
+@@ -1459,6 +1463,8 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
+         max_logits_bytes: int,
+         request_offset: int = 0,
+         fused_mqa_topk_eligible: bool = False,
++        dcp_world_size: int = 1,
++        dcp_interleave: int = 1,
+     ) -> list[tuple[slice, slice]]:
+         """Split this step's prefill requests into chunks, respecting:
+         - N constraint: total_seq_lens <= workspace_size (existing O(N)
+@@ -1522,7 +1528,18 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
+             )
+             if fused_mqa_topk_eligible and chunk_n <= FUSED_MQA_TOPK_MAX_KEYS:
+                 max_q = FUSED_MQA_TOPK_MAX_ROWS
+-            for q_off in range(0, chunk_m, max_q):
++            # DCP: a rank's logits span only its KV shard, so whole sub-chunks
++            # merge while they fit; the remainder and sub-chunks small enough
++            # for the gfx1250 radix top-k stay, so each row keeps its kernels.
++            full, step = 0, max_q
++            if dcp_world_size > 1 and max_q > _DCP_MERGE_MIN_ROWS and chunk_n > 0:
++                span = dcp_world_size * dcp_interleave
++                local_n = (-(-chunk_n // span) + end - start) * dcp_interleave
++                full = chunk_m - chunk_m % max_q
++                step = max_q * max(1, max_logits_elems // (max_q * local_n))
++            for q_off in range(0, full, step):
++                chunks.append((req_slice, slice(q_off, min(q_off + step, full))))
++            for q_off in range(full, chunk_m, max_q):
+                 sub_m = min(max_q, chunk_m - q_off)
+                 chunks.append((req_slice, slice(q_off, q_off + sub_m)))
+ 
+@@ -1694,6 +1711,10 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
+                     max_logits_bytes,
+                     request_offset=num_decodes,
+                     fused_mqa_topk_eligible=self.fused_mqa_topk_eligible,
++                    dcp_world_size=(
++                        self.dcp_world_size if current_platform.is_rocm() else 1
++                    ),
++                    dcp_interleave=self.compressed_cp_interleave_size,
+                 )
+ 
+             chunks = []
+diff --git a/vllm/v1/attention/backends/mla/rocm_aiter_mla_sparse.py b/vllm/v1/attention/backends/mla/rocm_aiter_mla_sparse.py
+index ade8e92808..3448445cea 100644
+--- a/vllm/v1/attention/backends/mla/rocm_aiter_mla_sparse.py
++++ b/vllm/v1/attention/backends/mla/rocm_aiter_mla_sparse.py
+@@ -111,10 +111,13 @@ def _compact_dcp_indices(
+ 
+     """
+     rows, topk = indices.shape
+-    if counts is None:
++    if counts is None or rows > 512:
++        # Many rows: one prefix sum of the counts, not a count scan in every program.
+         indptr = torch.zeros(rows + 1, dtype=torch.int32, device=indices.device)
+-        valid = (indices >= 0).sum(dim=1, dtype=torch.int32)
+-        torch.cumsum(valid, dim=0, out=indptr[1:])
++        if counts is None:
++            counts = (indices >= 0).sum(dim=1, dtype=torch.int32)
++        torch.cumsum(counts, dim=0, out=indptr[1:])
++        counts = None
+     else:
+         # _pack_valid_rows fills indptr, but it does not run without rows.
+         alloc = torch.empty if rows else torch.zeros
+@@ -197,11 +200,13 @@ def merge_dcp_scores(
+     world_size: int,
+     page_size: int,
+     block_stride_rows: int,
++    gluon_topk: bool = False,
+ ) -> tuple[torch.Tensor, torch.Tensor]:
+     """Merge rank-major score candidates into this rank's physical CSR slots.
+ 
+     Same selection as aiter `flydsl_dcp_topk_merge`: the global top-k by
+     score, ties at the k-th score taken in rank-major position order.
++    gluon_topk: up to 64 rows, the k-th score from aiter's Gluon decode top-k.
+     """
+     rows, k = local_indices.shape
+     width = scores.shape[1]
+@@ -214,14 +219,22 @@ def merge_dcp_scores(
+         _score_widths[(scores.device, width)] = ends
+     # Only the k-th score is used: any tie order is fine here.
+     top = torch.empty(local_indices.shape, dtype=torch.float32, device=scores.device)
+-    rocm_aiter_ops.indexer_top_k_decode(
+-        scores,
+-        1,
+-        ends,
+-        torch.empty_like(local_indices),
+-        k,
+-        values=top,
+-    )
++    if gluon_topk and rows <= 64:
++        # As the DCP1 decode selector: the Gluon kernel beats the radix one here
++        from aiter.ops.triton.topk_decode import top_k_per_row_decode_gluon
++
++        top_k_per_row_decode_gluon(
++            scores, 1, ends, torch.empty_like(local_indices), k, values=top
++        )
++    else:
++        rocm_aiter_ops.indexer_top_k_decode(
++            scores,
++            1,
++            ends,
++            torch.empty_like(local_indices),
++            k,
++            values=top,
++        )
+     staging = torch.empty_like(local_indices)
+     counts = torch.empty(rows, dtype=torch.int32, device=scores.device)
+     _select_owned_slots[(rows,)](
+@@ -447,7 +460,7 @@ def triton_convert_req_index_to_global_index(
+     BLOCK_STRIDE_ROWS: int,
+     BLOCK_SIZE: int = 64,
+     NUM_TOPK_TOKENS: int = 2048,
+-    BLOCK_N: int = 128,  # tile width along columns
++    BLOCK_N: int = 1024,  # tile width along columns
+ ):
+     """out[token_id, indice_id] =
+         block_table[req_id[token_id],
+@@ -466,6 +479,8 @@ def triton_convert_req_index_to_global_index(
+         "must cover the same tokens"
+     )
+     assert token_indices.shape[1] == NUM_TOPK_TOKENS
++    if NUM_TOPK_TOKENS % BLOCK_N:  # 128-column tiles for other top-k widths
++        BLOCK_N = 128
+     assert NUM_TOPK_TOKENS % BLOCK_N == 0, (
+         f"NUM_TOPK_TOKENS ({NUM_TOPK_TOKENS}) must be divisible byBLOCK_N ({BLOCK_N})"
+     )
+@@ -1314,6 +1329,29 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
+             self.use_shardq = False
+ 
+         self.use_hisparse = isinstance(self.index_group, HiSparseMLAIndexGroup)
++        # DCP ag_rs: the k3_640 kernel reads a head-strided bf16 query and writes a
++        # head-major [H, B, D] partial output that the reduce-scatter takes as is.
++        self.accepts_head_strided_query = (
++            self.kv_cache_dtype == "fp8_k3_mla_640"
++            and self.dcp_world_size > 1
++            and vllm_config.parallel_config.dcp_comm_backend == "ag_rs"
++            and vllm_config.parallel_config.prefill_context_parallel_size == 1
++            and not self.use_shardq
++            and not self.use_hisparse
++            and rocm_aiter_ops.sparse_mla_takes_head_strided_query()
++        )
++        # Each rank packs its own heads to the 640 B record before the gather:
++        # 640 instead of 1152 B a head-token, the same bits the kernel would quantize.
++        self.dcp_query_pack = (
++            rocm_aiter_ops.k3_mla_640().k3_mla_640_q_pack
++            if self.accepts_head_strided_query
++            else None
++        )
++        # The decode score merge's k-th score: Gluon top-k with the DCP1 decode one
++        self.gluon_score_topk = (
++            self.kv_cache_dtype == "fp8_k3_mla_640"
++            and vllm_config.kernel_config.rocm_gluon_decode_topk
++        )
+         if self.use_hisparse:
+             # The DeepSeek V3.2 AMD model picks this backend without the
+             # selector, so run the selector's HiSparse check here as well.
+@@ -1784,6 +1822,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
+                     self.dcp_world_size,
+                     attn_metadata.block_size,
+                     block_stride_rows,
++                    self.gluon_score_topk,
+                 )
+             else:
+                 indices = triton_filter_and_convert_dcp_index(
+@@ -1796,18 +1835,33 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
+                     BLOCK_SIZE=attn_metadata.block_size,
+                     BLOCK_STRIDE_ROWS=block_stride_rows,
+                     NUM_TOPK_TOKENS=attn_metadata.topk_tokens,
+-                    compact_valid_to_front=False,
++                    return_valid_counts=True,
+                 )
+                 # Compact prefill rows too: the k3_640 kernel gathers a -1 slot from
+                 # the last cache row, unmapped while an extensible cache is partial.
+-                indptr, packed = _compact_dcp_indices(cast(torch.Tensor, indices))
+-            output = torch.empty(
+-                (q.shape[0], q.shape[1], self.kv_lora_rank),
+-                dtype=attn_metadata.attn_out_dtype,
+-                device=q.device,
+-            )
++                # The remap kernel already moved the valid slots, in order, to the
++                # row front and counted them (one tile a row).
++                indptr, packed = _compact_dcp_indices(*indices)
++            if self.accepts_head_strided_query:
++                output = torch.empty(
++                    (q.shape[1], q.shape[0], self.kv_lora_rank),
++                    dtype=attn_metadata.attn_out_dtype,
++                    device=q.device,
++                ).transpose(0, 1)
++            else:
++                output = torch.empty(
++                    (q.shape[0], q.shape[1], self.kv_lora_rank),
++                    dtype=attn_metadata.attn_out_dtype,
++                    device=q.device,
++                )
+             k3_640 = self.kv_cache_dtype == "fp8_k3_mla_640"
+-            if k3_640 and q_pair is None and not q.is_contiguous():
++            # a head-major gathered q needs a unit last stride only
++            if (
++                k3_640
++                and q_pair is None
++                and not self.accepts_head_strided_query
++                and not q.is_contiguous()
++            ):
+                 q = q.contiguous()
+             lse = rocm_aiter_ops.triton_sparse_mla_fwd(
+                 q if q_pair is None else q_pair,
+diff --git a/vllm/v1/attention/ops/dcp.py b/vllm/v1/attention/ops/dcp.py
+index 977a0e7345..0422ebd365 100644
+--- a/vllm/v1/attention/ops/dcp.py
++++ b/vllm/v1/attention/ops/dcp.py
+@@ -118,6 +118,7 @@ class CorrectAttnCPOutKernel(VllmTritonJitKernel["CorrectAttnCPOutKernel.Compile
+         lses_stride_h: int
+         lse_idx: int
+         head_dim: int
++        num_heads: int
+         n_rounded: int
+         is_base_e: bool
+ 
+@@ -138,6 +139,8 @@ class CorrectAttnCPOutKernel(VllmTritonJitKernel["CorrectAttnCPOutKernel.Compile
+         HEAD_DIM: tl.constexpr,
+         N_ROUNDED: tl.constexpr,
+         IS_BASE_E: tl.constexpr,
++        NUM_HEADS: tl.constexpr,
++        BLOCK_H: tl.constexpr,
+     ):
+         """Apply the all-gathered lses to correct each local rank's attention
+         output. we still need perform a cross-rank reduction to obtain the
+@@ -162,44 +165,47 @@ class CorrectAttnCPOutKernel(VllmTritonJitKernel["CorrectAttnCPOutKernel.Compile
+             HEAD_DIM: Head dimension, as a constexpr
+             N_ROUNDED: Rank count rounded to a power of two, as a constexpr
+             IS_BASE_E: Whether the lses are natural-log based, as a constexpr
++            NUM_HEADS: Head count H, as a constexpr
++            BLOCK_H: Heads per program, as a constexpr
+ 
+         """
+         batch_idx = tl.program_id(axis=0).to(tl.int64)
+-        head_idx = tl.program_id(axis=1).to(tl.int64)
++        head_idx = tl.program_id(axis=1).to(tl.int64) * BLOCK_H + tl.arange(0, BLOCK_H)
++        head_mask = head_idx < NUM_HEADS
+         d_offsets = tl.arange(0, HEAD_DIM)
+         num_n_offsets = tl.arange(0, N_ROUNDED)
+ 
+-        # shape = [N]
++        # shape = [BLOCK_H, N]
+         lse_offsets = (
+-            num_n_offsets * lses_stride_N
++            num_n_offsets[None, :] * lses_stride_N
+             + batch_idx * lses_stride_B
+-            + head_idx * lses_stride_H
++            + head_idx[:, None] * lses_stride_H
+         )
+ 
+         # calc final lse
+-        lse = tl.load(lses_ptr + lse_offsets).to(tl.float32)
++        lse = tl.load(lses_ptr + lse_offsets, head_mask[:, None], 0.0).to(tl.float32)
+         lse = tl.where((lse != lse) | (lse == float("inf")), -float("inf"), lse)
+-        lse_max = tl.max(lse, axis=0)
++        lse_max = tl.max(lse, axis=1)
+         lse_max = tl.where(lse_max == -float("inf"), 0, lse_max)
+-        lse -= lse_max
++        lse -= lse_max[:, None]
+         if IS_BASE_E:
+             lse_exp = tl.exp(lse)
+-            lse_acc = tl.sum(lse_exp, axis=0)
++            lse_acc = tl.sum(lse_exp, axis=1)
+             lse = tl.log(lse_acc)
+         else:
+             lse_exp = tl.exp2(lse)
+-            lse_acc = tl.sum(lse_exp, axis=0)
++            lse_acc = tl.sum(lse_exp, axis=1)
+             lse = tl.log2(lse_acc)
+         lse += lse_max
+ 
+         lse_offsets = batch_idx * lses_stride_B + head_idx * lses_stride_H
+-        tl.store(vlse_ptr + lse_offsets, lse)
++        tl.store(vlse_ptr + lse_offsets, lse, head_mask)
+ 
+-        # shape = [D]
++        # shape = [BLOCK_H, D]
+         output_offsets = (
+             batch_idx * outputs_stride_B
+-            + head_idx * outputs_stride_H
+-            + d_offsets * outputs_stride_D
++            + head_idx[:, None] * outputs_stride_H
++            + d_offsets[None, :] * outputs_stride_D
+         )
+ 
+         # correct output
+@@ -208,7 +214,7 @@ class CorrectAttnCPOutKernel(VllmTritonJitKernel["CorrectAttnCPOutKernel.Compile
+             + batch_idx * lses_stride_B
+             + head_idx * lses_stride_H
+         )
+-        lse_tmp = tl.load(lses_ptr + lse_offset).to(tl.float32)
++        lse_tmp = tl.load(lses_ptr + lse_offset, head_mask, 0.0).to(tl.float32)
+         lse_finally = lse_tmp - lse
+         lse_finally = tl.where(
+             (lse_finally != lse_finally) | (lse_finally == float("inf")),
+@@ -216,11 +222,11 @@ class CorrectAttnCPOutKernel(VllmTritonJitKernel["CorrectAttnCPOutKernel.Compile
+             lse_finally,
+         )
+         factor = tl.exp(lse_finally) if IS_BASE_E else tl.exp2(lse_finally)
+-        output = tl.load(outputs_ptr + output_offsets)
+-        output = output * factor
+-        output = tl.where(factor == 0.0, 0.0, output)
++        output = tl.load(outputs_ptr + output_offsets, head_mask[:, None])
++        output = output * factor[:, None]
++        output = tl.where(factor[:, None] == 0.0, 0.0, output)
+ 
+-        tl.store(new_output_ptr + output_offsets, output)
++        tl.store(new_output_ptr + output_offsets, output, head_mask[:, None])
+ 
+     def dispatch(
+         self,
+@@ -255,6 +261,7 @@ class CorrectAttnCPOutKernel(VllmTritonJitKernel["CorrectAttnCPOutKernel.Compile
+             lses_stride_h=triton_scalar_specialization_rep(lses_stride_h),
+             lse_idx=triton_scalar_specialization_rep(lse_idx),
+             head_dim=head_dim,
++            num_heads=num_heads,
+             n_rounded=n_rounded,
+             is_base_e=is_base_e,
+         )
+@@ -303,7 +310,7 @@ class CorrectAttnCPOutKernel(VllmTritonJitKernel["CorrectAttnCPOutKernel.Compile
+     def warmup_inputs(self, compile_key: CompileKey) -> dict[str, Any]:
+         output_ptr = TritonWarmupTensor(
+             compile_key.output_dtype,
+-            shape=(1, 1, compile_key.head_dim),
++            shape=(1, compile_key.num_heads, compile_key.head_dim),
+             strides=(
+                 compile_key.outputs_stride_b,
+                 compile_key.outputs_stride_h,
+@@ -345,7 +352,9 @@ class CorrectAttnCPOutKernel(VllmTritonJitKernel["CorrectAttnCPOutKernel.Compile
+         n_rounded = lses.shape[0]
+         outputs_stride_b, outputs_stride_h, outputs_stride_d = outputs.stride()
+         lses_stride_n, lses_stride_b, lses_stride_h = lses.stride()
+-        grid = (num_tokens, num_heads, 1)
++        # A few heads per program: one head per program leaves the copy far below HBM rate
++        block_h = 8
++        grid = (num_tokens, triton.cdiv(num_heads, block_h), 1)
+         return grid, dict(
+             outputs_stride_B=outputs_stride_b,
+             outputs_stride_H=outputs_stride_h,
+@@ -356,6 +365,8 @@ class CorrectAttnCPOutKernel(VllmTritonJitKernel["CorrectAttnCPOutKernel.Compile
+             HEAD_DIM=head_dim,
+             N_ROUNDED=n_rounded,
+             IS_BASE_E=is_base_e,
++            NUM_HEADS=num_heads,
++            BLOCK_H=block_h,
+             _runtime_launcher=None if self._warming else ctx.call_kernel,
+             # CPTritonContext caches the non-constexpr positional prefix; derive
+             # its length so adding/reordering a kernel arg cannot silently
+@@ -495,7 +506,11 @@ def cp_lse_ag_out_rs(
+         seq_lens=seq_lens,
+         query_start_loc=query_start_loc,
+     )
+-    out = cp_group.reduce_scatter(out, dim=1)
++    if out.transpose(0, 1).is_contiguous():
++        # Head-major [H, B, D] storage scatters on dim 0 without the two transposing copies.
++        out = cp_group.reduce_scatter(out.transpose(0, 1), dim=0).transpose(0, 1)
++    else:
++        out = cp_group.reduce_scatter(out, dim=1)
+ 
+     if return_lse:
+         cp_num_heads = lse.shape[1] // cp_group.world_size
+@@ -1762,6 +1777,10 @@ class MLADCPManager:
+                 query_dtype,
+             )
+         )
++        # The plain NCCL query gather can take a head-major query instead.
++        self.gathers_head_major = (
++            self.query_gather == self._gather_query and padded_num_heads is None
++        )
+ 
+     def _init_combine(
+         self,
+@@ -1873,6 +1892,10 @@ class MLADCPManager:
+             query = reserve_query_head_storage(query, self.padded_num_heads)
+         return query
+ 
++    def gather_query_head_major(self, query: torch.Tensor) -> torch.Tensor:
++        """[N, B, D] head-major local query -> [B, W * N, D] view of the [W * N, B, D] gather."""
++        return self.group.all_gather(query, dim=0).transpose(0, 1)
++
+     def _gather_query_into_storage(self, query: torch.Tensor) -> torch.Tensor:
+         assert self.query_storage_heads is not None
+         world_size = self.group.world_size
+diff --git a/vllm/v1/attention/ops/rocm_aiter_mla_sparse.py b/vllm/v1/attention/ops/rocm_aiter_mla_sparse.py
+index 794298074d..2095165352 100644
+--- a/vllm/v1/attention/ops/rocm_aiter_mla_sparse.py
++++ b/vllm/v1/attention/ops/rocm_aiter_mla_sparse.py
+@@ -1730,6 +1730,7 @@ def rocm_aiter_sparse_attn_indexer(
+     if resolved_cache_layout is None and _indexer_k_is_c4a_block_flat(compress_ratio):
+         resolved_cache_layout = "NORMAL"
+ 
++    packed, lead = None, 0
+     if has_prefill:
+         prefill_metadata = layer_attn_metadata.prefill
+         assert prefill_metadata is not None
+@@ -1746,43 +1747,62 @@ def rocm_aiter_sparse_attn_indexer(
+             prefill_q, prefill_weights = q_fp8[indices], weights[indices]
+             if q_scale is not None:
+                 prefill_q_scale = q_scale[indices]
++        # DCP: every chunk packs its local candidates into one buffer, merged by
++        # one all-gather and one select after the loop (chunks tile the rows).
++        if dcp_world_size > 1 and prefill_metadata.chunks:
++            from vllm.distributed import get_dcp_group
++            from vllm.model_executor.kernels.attention.dsa.dcp_indexer_rocm import (
++                pack_dcp_candidates,
++                select_dcp_candidates,
++            )
++
++            first = prefill_metadata.chunks[0].token_start
++            last = prefill_metadata.chunks[-1].token_end
++            decode = layer_attn_metadata.decode
++            # The decode rows just ahead of the chunks join that merge (see decode).
++            if (
++                has_decode
++                and decode is not None
++                and not decode.requires_padding
++                and first == num_decode_tokens
++                and prefill_metadata.shardq_gather_indices is None
++                and not _gathers_shardq_topk(k_cache_prefix)
++            ):
++                lead = first
++            packed = torch.empty(
++                (last - first + lead, topk_tokens),
++                dtype=torch.int64,
++                device=q_fp8.device,
++            )
++            tiled = first
+         for chunk in prefill_metadata.chunks:
+             local_length = chunk.total_seq_lens
+             cu_lens, token_to_seq = chunk.cu_seq_lens, chunk.token_to_seq
+             if dcp_world_size > 1:
+                 local_length = chunk.local_total_seq_lens
+                 cu_lens = chunk.local_cu_seq_lens
+-                token_to_seq = (
+-                    torch.searchsorted(
+-                        cu_lens,
+-                        torch.arange(local_length, device=q_fp8.device),
+-                        right=True,
+-                    ).to(torch.int32)
+-                    - 1
+-                )
++                assert packed is not None and chunk.token_start == tiled
++                tiled = chunk.token_end
+                 if local_length == 0:
+-                    selected = topk_indices_buffer[
+-                        chunk.token_start : chunk.token_end, :topk_tokens
+-                    ]
+-                    selected.fill_(-1)
+-                    _merge_dcp_topk_global(
+-                        torch.empty(
+-                            (selected.shape[0], 0),
+-                            dtype=torch.float32,
+-                            device=q_fp8.device,
+-                        ),
+-                        selected,
+-                        topk_tokens,
+-                        dcp_rank,
+-                        dcp_world_size,
+-                        cp_interleave,
+-                    )
++                    packed[
++                        chunk.token_start - first + lead : chunk.token_end - first + lead
++                    ] = torch.iinfo(torch.int64).min
+                     continue
+             k_fp8 = k_fp8_full[:local_length]
+             k_scale = k_scale_full[:local_length]
+             # Query-split sub-chunks of one request share the K workspace
+             # filled by the first sub-chunk.
+             if not chunk.skip_kv_gather:
++                if dcp_world_size > 1:
++                    # Only the K gather reads it: query-split sub-chunks skip both.
++                    token_to_seq = (
++                        torch.searchsorted(
++                            cu_lens,
++                            torch.arange(local_length, device=q_fp8.device),
++                            right=True,
++                        ).to(torch.int32)
++                        - 1
++                    )
+                 cp_gather_indexer_k_quant_cache_triton(
+                     kv_cache,
+                     k_fp8,
+@@ -1883,14 +1903,23 @@ def rocm_aiter_sparse_attn_indexer(
+                     logits.stride(1),
+                     topk_tokens,
+                 )
+-            _merge_dcp_topk_global(
+-                logits,
+-                topk_indices,
+-                topk_tokens,
+-                dcp_rank,
+-                dcp_world_size,
+-                cp_interleave,
+-                chunk.cu_seqlen_ks,
++            if packed is not None:
++                pack_dcp_candidates(
++                    logits,
++                    topk_indices,
++                    dcp_rank,
++                    dcp_world_size,
++                    cp_interleave,
++                    chunk.cu_seqlen_ks,
++                    packed[
++                        chunk.token_start - first + lead : chunk.token_end - first + lead
++                    ],
++                )
++        if packed is not None and not lead:
++            gathered = get_dcp_group().all_gather(packed, dim=0)
++            select_dcp_candidates(
++                gathered.view(dcp_world_size, *packed.shape),
++                topk_indices_buffer[first:last, :topk_tokens],
+             )
+ 
+         exchange_shardq_topk(
+@@ -2060,14 +2089,31 @@ def rocm_aiter_sparse_attn_indexer(
+                 topk_tokens,
+             )
+ 
+-        _merge_dcp_topk_global(
+-            logits,
+-            topk_indices,
+-            topk_tokens,
+-            dcp_rank,
+-            dcp_world_size,
+-            cp_interleave,
+-        )
++        if lead:
++            # One all-gather and select for these rows and the prefill chunks'.
++            pack_dcp_candidates(
++                logits,
++                topk_indices,
++                dcp_rank,
++                dcp_world_size,
++                cp_interleave,
++                None,
++                packed[:lead],
++            )
++            gathered = get_dcp_group().all_gather(packed, dim=0)
++            select_dcp_candidates(
++                gathered.view(dcp_world_size, *packed.shape),
++                topk_indices_buffer[: packed.shape[0], :topk_tokens],
++            )
++        else:
++            _merge_dcp_topk_global(
++                logits,
++                topk_indices,
++                topk_tokens,
++                dcp_rank,
++                dcp_world_size,
++                cp_interleave,
++            )
+         if decode_metadata.requires_padding:
+             # if padded, we need to unpack
+             # the topk indices removing padded tokens
