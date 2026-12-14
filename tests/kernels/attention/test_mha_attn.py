@@ -47,32 +47,23 @@ if current_platform.is_rocm():
 
 
 @pytest.mark.parametrize("varlen_importable", [True, False])
-def test_rocm_vit_flash_attn_needs_importable_varlen_func(
-    varlen_importable, monkeypatch
-):
-    """With the Triton-AMD kernels installed (e.g. inside AITER) but no
-    importable flash_attn_varlen_func, RDNA ViTs stay on TRITON_ATTN rather
-    than select FLASH_ATTN and fail at its first call."""
+def test_rocm_vit_flash_attn_needs_importable_varlen_func(varlen_importable):
+    """With flash_attn installed but no importable flash_attn_varlen_func,
+    RDNA ViTs stay on TRITON_ATTN rather than select FLASH_ATTN and fail at
+    its first call."""
     from vllm._aiter_ops import rocm_aiter_ops
-    from vllm.platforms import rocm
 
-    monkeypatch.setenv("FLASH_ATTENTION_TRITON_AMD_ENABLE", "TRUE")
-    rocm.flash_attn_triton_available.cache_clear()
-    try:
-        with (
-            patch.object(rocm_aiter_ops, "is_mha_enabled", return_value=False),
-            patch("vllm.platforms.rocm.on_cdna", return_value=False),
-            patch("vllm.platforms.rocm.on_gfx1x", return_value=True),
-            patch("importlib.util.find_spec", return_value=object()),
-            patch(
-                "vllm.v1.attention.backends.fa_utils."
-                "is_flash_attn_varlen_func_available",
-                return_value=varlen_importable,
-            ),
-        ):
-            backend = RocmPlatform.get_vit_attn_backend(64, torch.bfloat16)
-    finally:
-        rocm.flash_attn_triton_available.cache_clear()
+    with (
+        patch.object(rocm_aiter_ops, "is_mha_enabled", return_value=False),
+        patch("vllm.platforms.rocm.on_cdna", return_value=False),
+        patch("vllm.platforms.rocm.on_gfx1x", return_value=True),
+        patch("importlib.util.find_spec", return_value=object()),
+        patch(
+            "vllm.v1.attention.backends.fa_utils.is_flash_attn_varlen_func_available",
+            return_value=varlen_importable,
+        ),
+    ):
+        backend = RocmPlatform.get_vit_attn_backend(64, torch.bfloat16)
     assert backend == (
         AttentionBackendEnum.FLASH_ATTN
         if varlen_importable
@@ -96,7 +87,7 @@ def test_mha_attn_platform(default_vllm_config, device: str):
             patch("vllm.model_executor.models.vision.current_platform", RocmPlatform()),
         ):
             attn = MMEncoderAttention(16, 64, scale=1)
-            # On RDNA, uses FLASH_ATTN if triton backend available, else TRITON_ATTN
+            # On RDNA, uses FLASH_ATTN if flash_attn is installed, else TRITON_ATTN
             assert attn.attn_backend in {
                 AttentionBackendEnum.FLASH_ATTN,
                 AttentionBackendEnum.TRITON_ATTN,

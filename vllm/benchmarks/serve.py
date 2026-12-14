@@ -242,7 +242,7 @@ async def fetch_prometheus_metrics(
         return None
 
 
-@dataclass
+@dataclass(slots=True)
 class SpecDecodeMetrics:
     """Speculative decoding metrics from the server's Prometheus endpoint."""
 
@@ -250,6 +250,7 @@ class SpecDecodeMetrics:
     num_draft_tokens: int
     num_accepted_tokens: int
     accepted_per_pos: dict[int, int]
+    num_verified_tokens: int
 
 
 def parse_spec_decode_metrics(
@@ -260,6 +261,7 @@ def parse_spec_decode_metrics(
     num_draft_tokens = 0
     num_accepted_tokens = 0
     accepted_per_pos: dict[int, int] = {}
+    num_verified_tokens = 0
     found_spec_decode = False
 
     for name, samples in metrics.items():
@@ -283,6 +285,8 @@ def parse_spec_decode_metrics(
                         )
                 elif "num_accepted_tokens" in name:
                     num_accepted_tokens += int(float(value_str))
+                elif "num_verified_tokens" in name:
+                    num_verified_tokens += int(float(value_str))
 
     if not found_spec_decode:
         return None
@@ -292,6 +296,7 @@ def parse_spec_decode_metrics(
         num_draft_tokens=num_draft_tokens,
         num_accepted_tokens=num_accepted_tokens,
         accepted_per_pos=accepted_per_pos,
+        num_verified_tokens=num_verified_tokens,
     )
 
 
@@ -320,7 +325,7 @@ def parse_cpu_metrics(metrics: PrometheusMetrics) -> CpuMetrics | None:
     )
 
 
-@dataclass
+@dataclass(slots=True)
 class DiffusionMetrics:
     """Diffusion (dLLM) decoding metrics from the server's Prometheus endpoint."""
 
@@ -368,7 +373,7 @@ class TaskType(Enum):
     POOLING = "pooling"
 
 
-@dataclass
+@dataclass(slots=True)
 class BenchmarkMetrics:
     completed: int
     failed: int
@@ -403,7 +408,7 @@ class BenchmarkMetrics:
     rtfx: float = 0.0  # Inverse Real-Time Factor for ASR benchmarks
 
 
-@dataclass
+@dataclass(slots=True)
 class EmbedBenchmarkMetrics:
     completed: int
     failed: int
@@ -1182,6 +1187,10 @@ async def benchmark(
             spec_decode_metrics_after.num_accepted_tokens
             - spec_decode_metrics_before.num_accepted_tokens
         )
+        delta_verified = (
+            spec_decode_metrics_after.num_verified_tokens
+            - spec_decode_metrics_before.num_verified_tokens
+        )
         per_pos_rates: list[float] = []
         if delta_drafts > 0:
             positions = sorted(
@@ -1205,6 +1214,7 @@ async def benchmark(
                 "num_drafts": delta_drafts,
                 "draft_tokens": delta_draft_tokens,
                 "accepted_tokens": delta_accepted,
+                "verified_tokens": delta_verified,
                 "acceptance_rate": acceptance_rate,
                 "acceptance_length": acceptance_length,
                 "per_position_acceptance_rates": per_pos_rates,
@@ -1423,6 +1433,9 @@ async def benchmark(
         result["spec_decode_accepted_tokens"] = int(
             spec_decode_stats["accepted_tokens"]
         )
+        result["spec_decode_verified_tokens"] = int(
+            spec_decode_stats["verified_tokens"]
+        )
         result["spec_decode_per_position_acceptance_rates"] = spec_decode_stats.get(
             "per_position_acceptance_rates", []
         )
@@ -1540,6 +1553,11 @@ async def benchmark(
         print(
             "{:<40} {:<10}".format(
                 "Accepted tokens:", int(spec_decode_stats["accepted_tokens"])
+            )
+        )
+        print(
+            "{:<40} {:<10}".format(
+                "Verified tokens:", int(spec_decode_stats["verified_tokens"])
             )
         )
         per_pos = spec_decode_stats.get("per_position_acceptance_rates", [])
