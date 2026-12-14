@@ -50,6 +50,9 @@ static int get_lds_size_int4() {
   return result;
 }
 
+// K must be a multiple of this; checked host-side in wvSplitK_int4_g_impl.
+static constexpr int kInt4KAlign = 16;
+
 template <unsigned... Versions>
 static bool on_gfx_int4() {
   static const bool result =
@@ -356,6 +359,14 @@ __device__ __forceinline__ void wvSplitK_int4_compute_sml_(
     float f[A_CHUNK / 8];
   };
 
+  // k_ is a multiple of A_CHUNK and K of kInt4KAlign, so s[k_ + K * n] is
+  // aligned to the smaller of the two. Some tuples use A_CHUNK = 32.
+  static constexpr size_t kActLdsAlign =
+      sizeof(bigTypeA) < kInt4KAlign * sizeof(scalar_t)
+          ? sizeof(bigTypeA)
+          : kInt4KAlign * sizeof(scalar_t);
+  static_assert(kActLdsAlign >= 16, "LDS activation loads must stay b128");
+
   // CHUNKED puts __syncthreads() *inside* the m-loop, and s_barrier is untagged
   // on gfx11 (split barriers are gfx12+).  A wave parked at the trailing
   // barrier of the guarded section below would satisfy a reload barrier and
@@ -468,14 +479,8 @@ __device__ __forceinline__ void wvSplitK_int4_compute_sml_(
           }
 
           for (int n = 0; n < N; n++) {
-            // K % 16 == 0 (host-checked) and k_ is a multiple of A_CHUNK (16),
-            // so s[k_ + K * n] is always 32-byte aligned. Telling the compiler
-            // lets it widen the LDS read to ds_load_b128 for every activation
-            // row instead of falling back to ds_load_2addr_b32 for rows n >= 1
-            // (whose K*n offset it otherwise can't prove aligned, since K is a
-            // runtime value).  Note the scale and zero-point lookups below
-            // stay on the *absolute* k_ -- only the LDS address is
-            // chunk-relative.
+            // Only the LDS address is chunk-relative; the scale and zero-point
+            // lookups below stay on the absolute k_.
             if constexpr (CHUNKED) {
               // Piece-major band, see the lds_piece comment.  k (not k_) is the
               // block base; the lane offset moves in 16-byte pieces instead of
@@ -490,7 +495,7 @@ __device__ __forceinline__ void wvSplitK_int4_compute_sml_(
                 dst[p] = src[p * THRDS];
             } else {
               bigA[n][k2] = *((const bigTypeA*)__builtin_assume_aligned(
-                  &(s[k_ + K * n]), sizeof(bigTypeA)));
+                  &(s[k_ + K * n]), kActLdsAlign));
             }
           }
         }
@@ -797,7 +802,7 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
                           const int B_row_stride_bytes,
                           const int group_stride) {
   constexpr int max_lds_len = LDS_SIZE / sizeof(scalar_t);
-  __shared__ scalar_t s[max_lds_len];
+  __shared__ alignas(A_CHUNK * sizeof(scalar_t)) scalar_t s[max_lds_len];
   // CHUNKED fills s[] itself, once per chunk, from inside the compute body.
   if constexpr (!CHUNKED)
     load_act_into_lds<scalar_t, THRDS, WvPrGrp, A_CHUNK, N>(s, A, K,
@@ -851,6 +856,14 @@ __device__ __forceinline__ void wvSplitK_int4_compute_(
     uint32_t u32[A_CHUNK / 8];
     float f[A_CHUNK / 8];
   };
+
+  // k_ is a multiple of A_CHUNK and K of kInt4KAlign, so s[k_ + K * n] is
+  // aligned to the smaller of the two. Some tuples use A_CHUNK = 32.
+  static constexpr size_t kActLdsAlign =
+      sizeof(bigTypeA) < kInt4KAlign * sizeof(scalar_t)
+          ? sizeof(bigTypeA)
+          : kInt4KAlign * sizeof(scalar_t);
+  static_assert(kActLdsAlign >= 16, "LDS activation loads must stay b128");
 
   uint32_t commitColumn[YTILE];
   for (uint32_t i = 0; i < YTILE; i++) {
@@ -910,11 +923,9 @@ __device__ __forceinline__ void wvSplitK_int4_compute_(
           if (k_ >= K) break;
 
           for (int n = 0; n < N; n++) {
-            // See note in wvSplitK_int4_compute_sml_: s[k_ + K * n] is 32-byte
-            // aligned, so the LDS read can widen to ds_load_b128 for all rows.
             if (k_ + K * n < max_lds_len)
               bigA[n][k2] = *((const bigTypeA*)__builtin_assume_aligned(
-                  &(s[k_ + K * n]), sizeof(bigTypeA)));
+                  &(s[k_ + K * n]), kActLdsAlign));
             else
               bigA[n][k2] = *((const bigTypeA*)(&(A[k_ + K * n])));
           }
@@ -1136,7 +1147,7 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
                       const int _WvPrGrp, const int CuCount,
                       const int B_row_stride_bytes, const int group_stride) {
   constexpr int max_lds_len = LDS_SIZE / sizeof(scalar_t);
-  __shared__ scalar_t s[max_lds_len];
+  __shared__ alignas(A_CHUNK * sizeof(scalar_t)) scalar_t s[max_lds_len];
   load_act_into_lds<scalar_t, THRDS, WvPrGrp, A_CHUNK, N>(s, A, K, max_lds_len);
   wvSplitK_int4_compute_<scalar_t, THRDS, YTILE, WvPrGrp, A_CHUNK, UNRL, N,
                          GROUP_SIZE, HAS_ZERO_POINTS>(
@@ -1276,7 +1287,7 @@ torch::Tensor wvSplitK_int4_g_impl(VLLM_SKINNY_INT4_SIG) {
                   in_zero_points->size(1), "]");
     }
   }
-  TORCH_CHECK(K_in % 16 == 0, "K must be divisible by 16");
+  TORCH_CHECK(K_in % kInt4KAlign == 0, "K must be divisible by ", kInt4KAlign);
   // load_act_into_lds walks the activation as one flat K*N run, i.e. it
   // assumes stride(0) == K.
   TORCH_CHECK(in_b.is_contiguous(), "Activation must be contiguous");
@@ -1700,7 +1711,7 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS) moe_wvSplitK_int4_hf_sml_(
   // Per-row stride of A in the source layout.  Doubled for FUSED_SILU_MUL
   // because each row holds gate(K)+up(K) = 2*K elements.
   constexpr int A_ROW_STRIDE_MUL = FUSED_SILU_MUL ? 2 : 1;
-  __shared__ scalar_t s[MOE_LDS_ELEMS];
+  __shared__ alignas(A_CHUNK * sizeof(scalar_t)) scalar_t s[MOE_LDS_ELEMS];
   // Per-row byte stride of B = per-expert stride / N_weight (= M here). This
   // honors a padded weight row stride (E,N,K//8+pad view) without threading a
   // new param: contiguous weights give expert_stride_w/M == K/2 as before.
@@ -1776,7 +1787,7 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
   // Note: in compute_, only the first LDS_SIZE/2 elements of A live in s[];
   // the suffix is read directly from A in the compute loop, so we cannot
   // skip passing the live A pointer even when the LDS preload is reused.
-  __shared__ scalar_t s[LDS_SIZE / 2];
+  __shared__ alignas(A_CHUNK * sizeof(scalar_t)) scalar_t s[LDS_SIZE / 2];
   // Per-row byte stride of B = per-expert stride / N_weight (= M here); honors
   // a padded weight row stride. Contiguous weights give K/2 as before.
   const int b_row_stride_bytes = static_cast<int>(expert_stride_w / M);
