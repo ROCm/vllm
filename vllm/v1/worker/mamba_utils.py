@@ -1100,7 +1100,7 @@ class MambaSpecDecodeGPUContext:
                         f"Expected at least {len(state_copy_funcs)} Mamba state "
                         f"tensors, got {len(kv_caches)}"
                     )
-                # only a KDA replay layer owns external records (not any duck-typed layer)
+                # only a KDA replay layer owns external records
                 records = (
                     getattr(attention, "kda_replay_records", None)
                     if isinstance(attention, MambaBase)

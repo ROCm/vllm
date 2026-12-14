@@ -616,9 +616,9 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 if bool(spec_sequence_masks_cpu[:num_spec_decodes].all()):
                     num_spec_tokens = int(query_start_loc_cpu[num_spec_decodes])
 
-                spec_state_indices_tensor = block_table_tensor[
-                    spec_sequence_masks_cpu
-                ][:, self.spec_cols]
+                spec_state_indices_tensor = block_table_tensor[spec_sequence_masks_cpu][
+                    :, self.spec_cols
+                ]
                 non_spec_state_indices_tensor = block_table_tensor[
                     non_spec_sequence_masks_cpu, 0
                 ]
