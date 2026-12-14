@@ -42,6 +42,7 @@ from vllm.config import (
     set_current_vllm_config,
 )
 from vllm.platforms import current_platform
+from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
 from vllm.v1.attention.backends.utils import (
     CommonAttentionMetadata,
     get_supported_kv_cache_layouts,
@@ -54,6 +55,7 @@ from vllm.v1.kv_cache_interface import (
     compute_layer_kv_cache_shape_bytes,
     compute_layout_strides,
     create_kv_cache_views,
+    get_kv_quant_mode,
 )
 
 # ============================================================================
@@ -225,7 +227,7 @@ def _create_vllm_config(
     scheduler_config = SchedulerConfig(
         max_num_seqs=256,
         max_num_batched_tokens=8192,
-        max_model_len=8192,
+        max_model_len=max(8192, max_model_len),
         is_encoder_decoder=False,
         enable_chunked_prefill=True,
     )
@@ -427,6 +429,23 @@ def dtype_size(config) -> int:
     return 1 if config.kv_cache_dtype.startswith("fp8") else config.dtype.itemsize
 
 
+def _kv_cache_spec(config: BenchmarkConfig, dtype: torch.dtype) -> FullAttentionSpec:
+    if config.kv_cache_dtype == "auto":
+        cache_dtype = dtype
+    elif config.kv_cache_dtype.startswith("fp8"):
+        cache_dtype = current_platform.fp8_dtype()
+    else:
+        cache_dtype = STR_DTYPE_TO_TORCH_DTYPE[config.kv_cache_dtype]
+    return FullAttentionSpec(
+        block_size=config.block_size,
+        num_kv_heads=config.num_kv_heads,
+        head_size=config.head_dim,
+        dtype=cache_dtype,
+        kv_quant_mode=get_kv_quant_mode(config.kv_cache_dtype),
+        sliding_window=config.sliding_window,
+    )
+
+
 def _create_kv_cache(
     config: BenchmarkConfig,
     max_num_blocks: int,
@@ -436,18 +455,10 @@ def _create_kv_cache(
     layout: KVCacheLayout,
 ) -> list:
     """Create KV cache tensors for all layers using the standard allocator."""
-    if config.kv_cache_dtype.startswith("fp8"):
-        cache_dtype = current_platform.fp8_dtype()
-    else:
-        cache_dtype = dtype
-    spec = FullAttentionSpec(
-        block_size=config.block_size,
-        num_kv_heads=config.num_kv_heads,
-        head_size=config.head_dim,
-        dtype=cache_dtype,
-    )
+    spec = _kv_cache_spec(config, dtype)
     # Apply the backend's page customization, as the worker does for the real spec.
     spec = backend_class.customize_spec(spec)
+    cache_dtype = spec.dtype
     total_bytes = (
         prod(compute_layer_kv_cache_shape_bytes(spec, max_num_blocks))
         * config.num_layers
@@ -629,13 +640,7 @@ def run_attention_benchmark(config: BenchmarkConfig) -> BenchmarkResult:
                 q_lens, kv_lens, config.block_size, device, config.sliding_window
             )
 
-            kv_cache_spec = FullAttentionSpec(
-                block_size=config.block_size,
-                num_kv_heads=config.num_kv_heads,
-                head_size=config.head_dim,
-                dtype=dtype,
-                sliding_window=config.sliding_window,
-            )
+            kv_cache_spec = backend_class.customize_spec(_kv_cache_spec(config, dtype))
 
             builder = _create_metadata_builder(
                 backend_class, kv_cache_spec, vllm_config, device, config.backend

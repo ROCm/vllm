@@ -83,7 +83,7 @@ def ref_masked_attention(
 @pytest.mark.parametrize("max_seq_len", [1024])
 @pytest.mark.parametrize("H_Q", [32])
 @pytest.mark.parametrize("H_KV", [32, 8])
-@pytest.mark.parametrize("D", [64, 72, 80, 96, 128])
+@pytest.mark.parametrize("D", [64, 72, 80, 96, 128, 256, 512])
 @pytest.mark.parametrize("is_causal", [True, False])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_context_attention(
@@ -360,6 +360,9 @@ def test_context_attention_non_contiguous_heads(D: int):
         q, k, v, o, b_start_loc, seq_lens, S, is_causal=True, sliding_window_q=None
     )
 
+    # SDPA's flash backend on CUDA assumes 16-byte aligned strides, so the
+    # reference gets contiguous copies; only the kernel sees the padded views.
+    q, k, v = (t.contiguous() for t in (q, k, v))
     o_ref = torch.zeros_like(o)
     for i in range(B):
         start = b_start_loc[i].item()

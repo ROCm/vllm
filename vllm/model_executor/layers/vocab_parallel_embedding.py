@@ -27,9 +27,13 @@ from vllm.model_executor.layers.quantization.base_config import (
     method_has_implemented_embedding,
     resolve_quant_method,
 )
-from vllm.model_executor.layers.utils import dispatch_unquantized_gemm
+from vllm.model_executor.layers.quantization.utils.fp8_utils import is_fp8
+from vllm.model_executor.layers.utils import (
+    dispatch_unquantized_gemm,
+    maybe_use_skinny_gemm,
+)
 from vllm.model_executor.parameter import BasevLLMParameter
-from vllm.model_executor.utils import set_weight_attrs
+from vllm.model_executor.utils import copy_weight_, set_weight_attrs
 from vllm.platforms import current_platform
 
 DEFAULT_VOCAB_PADDING_SIZE = 64
@@ -68,6 +72,8 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
             from vllm.model_executor.layers.utils import dispatch_cpu_unquantized_gemm
 
             dispatch_cpu_unquantized_gemm(layer, remove_weight=False)
+        elif current_platform.is_cuda() and isinstance(layer, ParallelLMHead):
+            maybe_use_skinny_gemm(layer)
 
     def apply(
         self,
@@ -240,52 +246,13 @@ class VocabParallelEmbedding(PluggableLayer):
         quant_config: quant config for the layer
         prefix: full name of the layer in the state dict
         disable_tp: If true, tensor parallelism will be disabled for this layer.
+        reduce_results: Whether to all-reduce contributions from vocabulary shards.
         quant_method: Preselected quantization method for model-specific layers.
         parallel_group: Process group used to shard and reduce the embedding.
 
     """  # noqa: E501
 
     # --8<-- [end:vocab_parallel_embedding]
-
-    @staticmethod
-    def _has_tied_embeddings() -> bool:
-        """Check if the model ties embed_tokens and lm_head weights."""
-        from vllm.config import get_current_vllm_config
-
-        hf_config = get_current_vllm_config().model_config.hf_config
-        return getattr(hf_config, "tie_word_embeddings", False)
-
-    def _is_main_embedding(self) -> bool:
-        """Return True if this is the primary token embedding.
-
-        Used to distinguish the primary token embedding (which doubles as
-        lm_head when tie_word_embeddings is True) from auxiliary embeddings
-        that should NOT receive dynamic int8 quantization.
-
-        The primary embedding is identified by having embedding_dim equal
-        to the model's hidden_size. This is a structural invariant of
-        transformer language models: the token embedding projects vocab
-        tokens into the hidden dimension that flows through all layers.
-
-        Auxiliary embeddings (e.g. Gemma 4's Per-Layer Embeddings) may
-        share the same vocab size but use a different embedding dimension
-        (e.g. num_layers * per_layer_dim), so vocab size alone is not
-        sufficient to distinguish them.
-
-        If a future architecture introduces a second embedding with
-        embedding_dim == hidden_size that is NOT the lm_head, this
-        heuristic would incorrectly apply int8 to it. This would be
-        architecturally unusual — it would mean two separate projections
-        from vocab to hidden_size, which is redundant.
-        """
-        from vllm.config import get_current_vllm_config
-
-        hf_config = get_current_vllm_config().model_config.hf_config
-        text_config = getattr(hf_config, "text_config", hf_config)
-        hidden_size = getattr(text_config, "hidden_size", None)
-        if hidden_size is None:
-            return False
-        return self.embedding_dim == hidden_size
 
     def __init__(
         self,
@@ -298,6 +265,7 @@ class VocabParallelEmbedding(PluggableLayer):
         prefix: str = "",
         *,
         disable_tp: bool = False,
+        reduce_results: bool = True,
         quant_method: QuantizeMethodBase | None = None,
         parallel_group: GroupCoordinator | None = None,
     ):
@@ -306,6 +274,7 @@ class VocabParallelEmbedding(PluggableLayer):
         # Keep the input dimensions.
         self.disable_tp = disable_tp
         self.parallel_group = parallel_group
+        self.reduce_results = reduce_results
         if disable_tp:
             tp_rank, self.tp_size = 0, 1
         elif parallel_group is not None:
@@ -354,18 +323,7 @@ class VocabParallelEmbedding(PluggableLayer):
         if quant_method is None and quant_config is not None:
             quant_method = resolve_quant_method(quant_config, self, prefix=prefix)
         if quant_method is None:
-            from vllm.model_executor.layers.quantization.dynamic_int8_lm_head import (
-                DynamicInt8LMHeadMethod,
-                should_use_dynamic_int8_lm_head,
-            )
-
-            is_lm_head = isinstance(self, ParallelLMHead) or (
-                self._has_tied_embeddings() and self._is_main_embedding()
-            )
-            if is_lm_head and should_use_dynamic_int8_lm_head(embedding_dim):
-                quant_method = DynamicInt8LMHeadMethod()
-            else:
-                quant_method = UnquantizedEmbeddingMethod()
+            quant_method = UnquantizedEmbeddingMethod()
 
         # If we are making an embedding layer, then our quantization linear
         # method must implement the embedding operation. If we are another
@@ -538,7 +496,7 @@ class VocabParallelEmbedding(PluggableLayer):
             ):
                 loaded_weight = loaded_weight.reshape(1)
             assert param.data.shape == loaded_weight.shape
-            param.data.copy_(loaded_weight)
+            copy_weight_(param.data, loaded_weight)
             return
 
         # Shard indexes for loading the weight
@@ -563,10 +521,11 @@ class VocabParallelEmbedding(PluggableLayer):
 
         # Copy the data. Select chunk corresponding to current shard.
         loaded_weight = loaded_weight.narrow(output_dim, start_idx, shard_size)
-        param[: loaded_weight.shape[0]].data.copy_(loaded_weight)
+        copy_weight_(param[: loaded_weight.shape[0]].data, loaded_weight)
         param[loaded_weight.shape[0] :].data.fill_(0)
 
     def forward(self, input_):
+        """Look up IDs, optionally reducing contributions from vocabulary shards."""
         if self.tp_size == 1:
             return self.quant_method.embedding(self, input_.long())
 
@@ -594,24 +553,20 @@ class VocabParallelEmbedding(PluggableLayer):
                 self.shard_indices.added_vocab_end_index,
             )
             output_parallel = self.quant_method.embedding(self, masked_input.long())
-            if output_parallel.dtype in (
-                torch.float8_e4m3fn,
-                torch.float8_e5m2,
-            ):
-                # Each vocab token has one owner, so FP8 bytes can use int8 SUM.
-                comm_output = output_parallel.view(torch.int8)
-                comm_output.masked_fill_(input_mask.unsqueeze(-1), 0)
-                output = (
-                    self.parallel_group.all_reduce(comm_output)
-                    if self.parallel_group is not None
-                    else tensor_model_parallel_all_reduce(comm_output)
-                )
-                return output.view(output_parallel.dtype)
+
+        output_dtype = output_parallel.dtype
+        if is_fp8(output_dtype):
+            # Each vocab token has one owner, so FP8 bytes can use int8 SUM.
+            output_parallel = output_parallel.view(torch.int8)
+        if not self.use_fused_embedding:
             output_parallel.masked_fill_(input_mask.unsqueeze(-1), 0)
-        # Reduce across all the model parallel GPUs.
-        if self.parallel_group is not None:
-            return self.parallel_group.all_reduce(output_parallel)
-        return tensor_model_parallel_all_reduce(output_parallel)
+        if self.reduce_results:
+            output_parallel = (
+                self.parallel_group.all_reduce(output_parallel)
+                if self.parallel_group is not None
+                else tensor_model_parallel_all_reduce(output_parallel)
+            )
+        return output_parallel.view(output_dtype)
 
     def extra_repr(self) -> str:
         s = f"num_embeddings={self.num_embeddings}"
@@ -657,6 +612,7 @@ class ParallelLMHead(VocabParallelEmbedding):
         prefix: str = "",
         *,
         disable_tp: bool = False,
+        quant_method: QuantizeMethodBase | None = None,
     ):
         self.has_bias = bias
         super().__init__(
@@ -668,6 +624,7 @@ class ParallelLMHead(VocabParallelEmbedding):
             quant_config,
             prefix,
             disable_tp=disable_tp,
+            quant_method=quant_method,
         )
         self.quant_config = quant_config
         if bias:

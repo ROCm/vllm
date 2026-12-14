@@ -1,7 +1,7 @@
 // Sweep wrapper: parallel-compiled TU sharing kernel templates with the
-// production .cu via skinny_gemms_int4_kernels.cuh.
+// production units via skinny_gemms_int4.cuh.
 #ifdef VLLM_SKINNY_GEMM_SWEEP
-  #include "skinny_gemms_int4_kernels.cuh"
+  #include "skinny_gemms_int4.cuh"
 
 torch::Tensor wvSplitK_int4g_sweep(
     const at::Tensor& in_w, const at::Tensor& in_x, const at::Tensor& in_scale,

@@ -19,9 +19,6 @@ from vllm.model_executor.kernels.linear.mixed_precision.dynamic_4bit import (
 from vllm.model_executor.kernels.linear.mixed_precision.exllama import (
     ExllamaLinearKernel,
 )
-from vllm.model_executor.kernels.linear.mixed_precision.hip_w8a16 import (
-    HipW8A16LinearKernel,
-)
 from vllm.model_executor.kernels.linear.mixed_precision.humming import (
     HummingLinearKernel,
 )
@@ -40,6 +37,9 @@ from vllm.model_executor.kernels.linear.mixed_precision.rdna3_w4a16 import (
 )
 from vllm.model_executor.kernels.linear.mixed_precision.rdna_hybrid_w4a16 import (
     RDNAHybridW4A16LinearKernel,
+)
+from vllm.model_executor.kernels.linear.mixed_precision.rdna_w8a16 import (
+    RDNAW8A16LinearKernel,
 )
 from vllm.model_executor.kernels.linear.mixed_precision.triton_w4a16 import (
     TritonW4A16LinearKernel,
@@ -61,12 +61,12 @@ __all__ = [
     "CutlassW4A8LinearKernel",
     "Dynamic4bitLinearKernel",
     "ExllamaLinearKernel",
-    "HipW8A16LinearKernel",
     "HummingLinearKernel",
     "MacheteLinearKernel",
     "MarlinLinearKernel",
     "RDNA3W4A16LinearKernel",
     "RDNAHybridW4A16LinearKernel",
+    "RDNAW8A16LinearKernel",
     "TritonW4A16LinearKernel",
     "XPUW4A8IntLinearKernel",
     "XPUwNa16LinearKernel",

@@ -7,7 +7,7 @@
 // rows multiply the register footprint, sweeps UNRL {1,2,4} x A_CHUNK {16,32}.
 // Instantiations are split across TUs so they compile in parallel; see
 // skinny_gemms_int4_sweep_skinny_*.cu.
-#include "skinny_gemms_int4_kernels.cuh"
+#include "skinny_gemms_int4.cuh"
 
 template <typename fptype, bool HAS_ZP, int N>
 torch::Tensor wvSplitK_int4g_sweep_skinny_impl(

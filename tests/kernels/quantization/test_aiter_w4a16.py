@@ -29,6 +29,7 @@ from test_rdna_hybrid_w4a16 import (  # noqa: E402
     _rdna_hybrid_w4a16_reference,
 )
 
+from vllm.distributed import cleanup_dist_env_and_memory  # noqa: E402
 from vllm.model_executor.kernels.linear.mixed_precision.aiter_w4a16 import (  # noqa: E402
     AiterW4A16LinearKernel,
     k_order_bytes,
@@ -40,6 +41,16 @@ from vllm.model_executor.kernels.linear.mixed_precision.rdna_hybrid_w4a16 import
     _on_gfx115x,
 )
 from vllm.scalar_type import scalar_types  # noqa: E402
+
+# Per-test global cleanup costs more than these tests; clean up once per file.
+pytestmark = pytest.mark.skip_global_cleanup
+
+
+@pytest.fixture(scope="module", autouse=True)
+def cleanup_after_all_tests():
+    yield
+    cleanup_dist_env_and_memory()
+
 
 device = "cuda"
 

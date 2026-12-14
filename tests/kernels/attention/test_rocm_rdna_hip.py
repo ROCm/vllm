@@ -520,6 +520,30 @@ def test_window_covering_max_model_len_runs_kernels(vllm_runner, monkeypatch):
     assert fallback == 0
 
 
+def test_rdna_prefers_built_page_size():
+    """Runs without --block-size get the pages the kernels are built for."""
+    _skip_unless_rdna35_or_rdna4()
+    from vllm.config.cache import CacheConfig
+    from vllm.v1.attention.backends import rocm_rdna_attn as rdna
+
+    backend = rdna.RocmRdnaAttentionBackend
+    assert backend.get_preferred_block_size(CacheConfig.DEFAULT_BLOCK_SIZE) == 16
+    assert any(v.page_size == 16 for v in hip.variants())
+
+
+def test_triton_attn_prefers_16_token_pages_on_gfx1151():
+    """gfx1151's TRITON_ATTN launch tables are tuned for 16-token pages."""
+    from vllm.platforms.rocm import on_gfx1151
+
+    if not on_gfx1151():
+        pytest.skip("gfx1151 only")
+    from vllm.config.cache import CacheConfig
+    from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
+
+    default = CacheConfig.DEFAULT_BLOCK_SIZE
+    assert TritonAttentionBackend.get_preferred_block_size(default) == 16
+
+
 # ---------------------------------------------------------------- prefill
 
 

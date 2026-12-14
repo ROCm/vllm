@@ -30,7 +30,7 @@ on the AMD frameworks buckets), never by this script.
 import argparse
 import glob
 import os
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import boto3
 
@@ -70,7 +70,7 @@ def upload_wheels(
 
 def cleanup_staging(s3, bucket: str, max_age_days: int) -> None:
     """Delete staging/ prefixes older than max_age_days."""
-    cutoff = datetime.now(timezone.utc) - timedelta(days=max_age_days)
+    cutoff = datetime.now(UTC) - timedelta(days=max_age_days)
     paginator = s3.get_paginator("list_objects_v2")
     pages = paginator.paginate(Bucket=bucket, Prefix="staging/")
 

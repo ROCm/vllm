@@ -300,8 +300,10 @@ class BenchmarkConfig:
     # Grow num_layers until the KV working set reaches this size.
     min_working_set_mb: float | None = None
 
-    # "auto" or "fp8"
+    # Any CacheDType: "auto", "fp8", "int8_per_token_head", ...
     kv_cache_dtype: str = "auto"
+    # Model whose config the backend sees (dtype, rotary dims, ...)
+    model: str = "meta-llama/Meta-Llama-3-8B"
 
     # Sliding window in keys (None: full attention).
     sliding_window: int | None = None

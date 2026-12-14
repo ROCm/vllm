@@ -40,7 +40,7 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           fetch-depth: 0
           fetch-tags: true
@@ -102,7 +102,7 @@ jobs:
           cp constraints.txt dist/
 
       - name: Expose GitHub Actions cache env vars
-        uses: actions/github-script@v8
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
         with:
           script: |
             core.exportVariable('ACTIONS_CACHE_SERVICE_V2', 'true')
@@ -120,7 +120,7 @@ jobs:
         env:
           PYTORCH_ROCM_ARCH: ${{ env.PYTORCH_ROCM_ARCH }}
           VLLM_TARGET_DEVICE: rocm
-          MAX_JOBS: 2
+          MAX_JOBS: 4
           SCCACHE_GHA_ENABLED: "true"
           SCCACHE_IDLE_TIMEOUT: 0
         run: |
@@ -149,7 +149,7 @@ jobs:
           ls -la
 
       - name: Upload wheel artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: vllm-rocm-wheel
           path: |
@@ -165,7 +165,7 @@ jobs:
       test_name: correctness
       runs_on: linux-strix-halo-gpu-rocm-oem
       ci_image: ghcr.io/rocm/vllm/gfx11-ci:latest
-      combined_test_timeout_minutes: 15
+      combined_test_timeout_minutes: 10
       per_test_timeout_seconds: 300
       pytorch_index: ${{ github.event.inputs.pytorch_index || 'https://nightly.repo.amd.com/rocm/whl-next' }}
       pytest_args: >-
@@ -176,14 +176,15 @@ jobs:
         tests/kernels/quantization/test_rdna_hybrid_w4a16.py
         tests/kernels/quantization/test_rocm_compressed_tensors_w4a16.py
         tests/kernels/quantization/test_rocm_skinny_gemms.py
-        tests/kernels/quantization/test_dynamic_int8_lm_head.py
+        tests/kernels/quantization/test_rdna_w8a16.py
+        tests/quantization/test_online_lm_head.py
         tests/kernels/test_wvsplitk_fused_silu.py
         tests/models/multimodal/processing/test_openvla.py
 
   test-kernels-performance:
     # TEMPORARILY DISABLED: noneng runners are offline (since 2026-06-23).
     # Remove `if: false` once the runner pool is restored.
-    if: false
+    if: ${{ vars.ENABLE_TEST_KERNELS_PERFORMANCE_JOB == 'true' }}
     name: test-kernels (performance)
     needs: build-wheel
     uses: ./.github/workflows/test-rocm-kernels.yml
@@ -211,13 +212,13 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           sparse-checkout: .github/workflows/scripts
           fetch-depth: 1
 
       - name: Download wheel artifact
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           name: vllm-rocm-wheel
           path: dist/
@@ -279,13 +280,13 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           sparse-checkout: .github/workflows/scripts
           fetch-depth: 1
 
       - name: Download wheel artifact
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           name: vllm-rocm-wheel
           path: dist/
