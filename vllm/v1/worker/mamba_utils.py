@@ -909,6 +909,9 @@ class MambaSpecDecodeGPUContext:
     # their (row, head, token) strides; None unless kda_external_replay_records.
     kda_record_addrs: torch.Tensor | None = None
     kda_record_strides: tuple[int, int, int] | None = None
+    # First KDA layer and its record buffer address (commit checks it did not move)
+    kda_record_layer: Any = None
+    kda_record_ptr: int = 0
 
     @classmethod
     def create(
@@ -1112,6 +1115,8 @@ class MambaSpecDecodeGPUContext:
                                 self.state_base_addrs
                             )
                             self.kda_record_strides = records.stride()[:3]
+                            self.kda_record_layer = attention
+                            self.kda_record_ptr = records.data_ptr()
                         assert self.kda_record_strides == records.stride()[:3]
                         self.kda_record_addrs[idx] = _reinterpret_u64_as_i64(
                             records.data_ptr()
@@ -1336,6 +1341,12 @@ class MambaSpecDecodeGPUContext:
         if num_reqs == 0 or not self.is_initialized or self.kda_replay_shape is None:
             return
         num_heads, v_dim, k_dim = self.kda_replay_shape
+        # raw record addresses: a re-created module buffer must fail, not be written
+        assert (
+            self.kda_record_layer is None
+            or self.kda_record_layer.kda_replay_records.data_ptr()
+            == self.kda_record_ptr
+        ), "KDA replay record buffer moved after its address was captured"
         kda_replay_commit_align_kernel[(num_reqs, self.num_states, num_heads)](
             num_accepted_tokens_gpu,
             state_idx_gpu,

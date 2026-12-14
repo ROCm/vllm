@@ -280,12 +280,12 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         self.kda_external_records = (
             self.use_spec_decode
             and self.num_speculative_blocks == 0
-            and vllm_config.cache_config.use_kda_recoverssm
             and bool(
-                (vllm_config.additional_config or {}).get(
+                (getattr(vllm_config, "additional_config", None) or {}).get(
                     "kda_external_replay_records"
                 )
             )
+            and vllm_config.cache_config.use_kda_recoverssm
         )
         self.kda_request_indices: torch.Tensor | None = None
         self.spec_cols: slice | torch.Tensor = (

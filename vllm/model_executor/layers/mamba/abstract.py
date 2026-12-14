@@ -126,10 +126,13 @@ def get_mamba_num_speculative_blocks(vllm_config: VllmConfig) -> int:
     if cc.use_replayssm and not (cc.use_kda_recoverssm and current_platform.is_rocm()):
         return 0
     # Opt-in: the replay records live in a per-layer buffer outside the KV cache.
+    # The flag is read first: with it off nothing else is touched (as before A2).
     if (
-        cc.use_kda_recoverssm
+        (getattr(vllm_config, "additional_config", None) or {}).get(
+            "kda_external_replay_records"
+        )
+        and cc.use_kda_recoverssm
         and current_platform.is_rocm()
-        and (vllm_config.additional_config or {}).get("kda_external_replay_records")
     ):
         return 0
     return vllm_config.num_speculative_tokens
