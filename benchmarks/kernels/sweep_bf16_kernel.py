@@ -165,12 +165,9 @@ def run_sweep(shapes, batch_sizes, warmup, rep, dtype, csv_path):
                     continue
                 try:
                     us = time_us(
-                        lambda yt=ytile,
-                        ur=unrl,
-                        ac=ac,
-                        w=w,
-                        a=A,
-                        b=B: ops.wvSplitK_sweep(a, b, cu_count, yt, ur, ac, w),
+                        lambda yt=ytile, ur=unrl, ac=ac, w=w, a=A, b=B: (
+                            ops.wvSplitK_sweep(a, b, cu_count, yt, ur, ac, w)
+                        ),
                         warmup=warmup,
                         rep=rep,
                     )
