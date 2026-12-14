@@ -214,6 +214,7 @@ def _check_experts(
             activation=activation,
             apply_router_weight_on_input=on_input,
         )
+    assert isinstance(out, torch.Tensor)
     assert torch.equal(out[m:], torch.zeros_like(out[m:]))
     out, ref = out[:m].float(), ref.float()
     # Both round the GEMM1 output to bf16, at different points: a few

@@ -213,16 +213,16 @@ def _backend_incompatibility_reason(
         if not AiterRdnaWNA16Experts._supports_current_device():
             return "it needs gfx115x and aiter.ops.flydsl.moe_w4a16_rdna"
         if isinstance(quant_config, MoeWNA16Config):
-            num_bits, group_size = quant_config.weight_bits, quant_config.group_size
+            w_bits, w_group = quant_config.weight_bits, quant_config.group_size
         elif isinstance(quant_config, QuantizationArgs):
             if may_have_zp:
                 return "asymmetric compressed-tensors checkpoints are not supported"
             if quant_config.actorder == "group":
                 return "group activation ordering is not supported"
-            num_bits, group_size = quant_config.num_bits, quant_config.group_size
+            w_bits, w_group = quant_config.num_bits, quant_config.group_size
         else:
             return "only MoeWNA16 and compressed-tensors checkpoints are supported"
-        if num_bits != 4 or not group_size or group_size % 16 != 0:
+        if w_bits != 4 or not w_group or w_group % 16 != 0:
             return "only 4-bit weights with a group size multiple of 16 are supported"
         if moe_config.in_dtype not in (torch.bfloat16, torch.float16):
             return "only bfloat16 and float16 activations are supported"
@@ -236,7 +236,7 @@ def _backend_incompatibility_reason(
         gate_up = inter * (2 if moe_config.activation.is_gated else 1)
         if hidden % TILE_N != 0 or gate_up % TILE_N != 0:
             return f"layer widths have to be multiples of {TILE_N}"
-        if hidden % group_size != 0 or inter % group_size != 0:
+        if hidden % w_group != 0 or inter % w_group != 0:
             return "layer widths have to be multiples of the group size"
 
     if backend == WNA16MoEBackend.ZEN_CPU:
@@ -1501,7 +1501,7 @@ def _process_weights_aiter_rdna(
         # land in the blocks of the packing temporaries and keep the excess
         # (0.75 GiB on Qwen3.6-35B-A3B).
         if t.is_cuda:
-            torch.cuda.empty_cache()
+            torch.accelerator.empty_cache()
 
     order = None
     if fuses_silu_mul(layer.moe_config):
