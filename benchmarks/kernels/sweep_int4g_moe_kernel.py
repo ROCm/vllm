@@ -28,6 +28,7 @@ Usage:
 
 import argparse
 import csv
+import functools
 import itertools
 import time
 
@@ -175,13 +176,10 @@ def run_sweep(shapes, block_sizes, warmup, rep, dtype, csv_path):
 
             # Production anchor — dispatcher chooses ytile/unrl
             prod_us = time_us(
-                lambda a=a,
-                w=w,
-                scales=scales,
-                c=c,
-                expert_ids=expert_ids,
-                bsm=bsm: ops.fused_moe_wvSplitK_int4_gemm(
-                    a, w, scales, c, expert_ids, bsm, cu_count, GROUP_SIZE
+                lambda a=a, w=w, scales=scales, c=c, expert_ids=expert_ids, bsm=bsm: (
+                    ops.fused_moe_wvSplitK_int4_gemm(
+                        a, w, scales, c, expert_ids, bsm, cu_count, GROUP_SIZE
+                    )
                 ),
                 warmup=warmup,
                 rep=rep,
@@ -196,16 +194,8 @@ def run_sweep(shapes, block_sizes, warmup, rep, dtype, csv_path):
                     continue
                 try:
                     us = time_us(
-                        lambda yt=yt,
-                        un=un,
-                        ac=ac,
-                        wv=wv,
-                        a=a,
-                        w=w,
-                        scales=scales,
-                        c=c,
-                        expert_ids=expert_ids,
-                        bsm=bsm: ops.fused_moe_wvSplitK_int4_gemm_sweep(
+                        functools.partial(
+                            ops.fused_moe_wvSplitK_int4_gemm_sweep,
                             a,
                             w,
                             scales,
