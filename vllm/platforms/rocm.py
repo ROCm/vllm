@@ -686,6 +686,7 @@ class RocmPlatform(Platform):
         "modelopt_fp4",
         "modelopt_mxfp8",
         "modelopt_mixed",
+        "modelopt_int8",
         "fp8_per_tensor",
         "fp8_per_block",
         "fp8_per_channel",
@@ -820,7 +821,7 @@ class RocmPlatform(Platform):
             except ImportError:
                 sel_invalid_reasons = ["ImportError"]
             if not sel_invalid_reasons:
-                logger.info_once(
+                logger.debug_once(
                     "Using %s backend (selected via --attention-backend).",
                     selected_backend.name,
                 )
@@ -920,7 +921,7 @@ class RocmPlatform(Platform):
                 valid_str,
             )
         else:
-            logger.info_once(
+            logger.debug_once(
                 "Using %s backend out of potential backends: %s.",
                 selected_backend.name,
                 valid_str,
@@ -955,7 +956,7 @@ class RocmPlatform(Platform):
                 f"Backend {backend} is not supported for vit attention. "
                 f"Supported backends are: {cls.get_supported_vit_attn_backends()}"
             )
-            logger.info_once(f"Using backend {backend} for vit attention")
+            logger.debug_once(f"Using backend {backend} for vit attention")
             return backend
 
         from importlib.util import find_spec
@@ -967,7 +968,7 @@ class RocmPlatform(Platform):
             and on_cdna()
             and (dtype == torch.float16 or dtype == torch.bfloat16)
         ):
-            logger.info_once("Using AITER Flash Attention backend for ViT model.")
+            logger.debug_once("Using AITER Flash Attention backend for ViT model.")
             return AttentionBackendEnum.ROCM_AITER_FA
 
         if (
@@ -982,7 +983,7 @@ class RocmPlatform(Platform):
             # flash_attn can be present without the flash_attn_varlen_func
             # that FLASH_ATTN calls.
             if not on_gfx1x() or is_flash_attn_varlen_func_available():
-                logger.info_once("Using Flash Attention backend for ViT model.")
+                logger.debug_once("Using Flash Attention backend for ViT model.")
                 return AttentionBackendEnum.FLASH_ATTN
 
         # RDNA3/RDNA4 without FlashAttention: vLLM's Triton attention.
@@ -990,7 +991,7 @@ class RocmPlatform(Platform):
             logger.info_once("Using vLLM Triton Attention for ViT model on RDNA.")
             return AttentionBackendEnum.TRITON_ATTN
 
-        logger.info_once("Using Torch SDPA backend for ViT model.")
+        logger.debug_once("Using Torch SDPA backend for ViT model.")
         return AttentionBackendEnum.TORCH_SDPA
 
     @classmethod
@@ -1101,8 +1102,9 @@ class RocmPlatform(Platform):
     @classmethod
     @with_amdsmi_context
     def get_device_uuid(cls, device_id: int = 0) -> str:
+        physical_device_id = cls.device_id_to_physical_device_id(device_id)
         try:
-            device = amdsmi_get_processor_handles()[device_id]
+            device = amdsmi_get_processor_handles()[physical_device_id]
         except AmdSmiException as error:
             logger.error("amdsmi device query failed ", exc_info=error)
             return ""
@@ -1157,17 +1159,14 @@ class RocmPlatform(Platform):
         use_aiter_fp8_linear = rocm_aiter_ops.is_linear_fp8_enabled()
         use_aiter_fused_se = rocm_aiter_ops.is_fusion_moe_shared_experts_enabled()
 
-        if use_aiter_fp8_linear and "-quant_fp8" not in compilation_config.custom_ops:
-            compilation_config.custom_ops.append("+quant_fp8")
+        if use_aiter_fp8_linear:
+            compilation_config.enable_custom_op_by_default("quant_fp8")
 
         # Only RMSNorm's custom op reaches rms_norm_batch_invariant. Inductor
         # lowers the native one to a reduction whose block size it picks by
         # benchmarking, so the summation order varies with the batch and run.
-        if (
-            envs.VLLM_BATCH_INVARIANT
-            and "-rms_norm" not in compilation_config.custom_ops
-        ):
-            compilation_config.custom_ops.append("+rms_norm")
+        if envs.VLLM_BATCH_INVARIANT:
+            compilation_config.enable_custom_op_by_default("rms_norm")
 
         if use_aiter_fused_se and "-grouped_topk" in compilation_config.custom_ops:
             logger.warning_once(
@@ -1178,26 +1177,17 @@ class RocmPlatform(Platform):
             compilation_config.custom_ops.remove("-grouped_topk")
         # Ensure grouped_topk is always enabled when using AITER if
         # its not disabled by user
-        if (
-            use_aiter_fused_moe
-            and "+grouped_topk" not in compilation_config.custom_ops
-            and "-grouped_topk" not in compilation_config.custom_ops
-        ):
-            compilation_config.custom_ops.append("+grouped_topk")
+        if use_aiter_fused_moe:
+            compilation_config.enable_custom_op_by_default("grouped_topk")
 
         # Default dispatch to rocm's sparse_attn_indexer implementation
-        compilation_config.custom_ops.append("+sparse_attn_indexer")
+        compilation_config.enable_custom_op_by_default("sparse_attn_indexer")
 
         # Default the gated RMSNorm custom op on for unquantized models. Quantized
         # is untested in serving.
         model_config = vllm_config.model_config
-        if (
-            model_config is not None
-            and model_config.quantization is None
-            and "+rms_norm_gated" not in compilation_config.custom_ops
-            and "-rms_norm_gated" not in compilation_config.custom_ops
-        ):
-            compilation_config.custom_ops.append("+rms_norm_gated")
+        if model_config is not None and model_config.quantization is None:
+            compilation_config.enable_custom_op_by_default("rms_norm_gated")
 
     @classmethod
     def check_and_update_config(cls, vllm_config: "VllmConfig") -> None:
@@ -1490,6 +1480,7 @@ class RocmPlatform(Platform):
     def get_default_ir_op_priority(
         cls, vllm_config: "VllmConfig"
     ) -> "IrOpPriorityConfig":
+        from vllm._aiter_ops import rocm_aiter_ops
         from vllm.config.compilation import CompilationMode, CUDAGraphMode
         from vllm.config.kernel import IrOpPriorityConfig
 
@@ -1513,11 +1504,24 @@ class RocmPlatform(Platform):
         else:
             rms_norm = default
 
+        rotary_embedding_query_only = default
+        rotary_embedding = default
+        if cc.uses_rope_kernel():
+            rotary_embedding_query_only = [
+                "vllm_c",
+                *(p for p in default if p != "vllm_c"),
+            ]
+            rotary_embedding = rotary_embedding_query_only
+            if rocm_aiter_ops.is_triton_rotary_embed_enabled():
+                rotary_embedding = ["aiter", *rotary_embedding]
+
         return IrOpPriorityConfig.with_default(
             default,
             rms_norm=rms_norm,
             fused_add_rms_norm=rms_norm,
             gelu_and_mul_sparse=["native"],
+            rotary_embedding=rotary_embedding,
+            rotary_embedding_query_only=rotary_embedding_query_only,
         )
 
     @classmethod
