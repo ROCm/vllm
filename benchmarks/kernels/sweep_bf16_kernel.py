@@ -42,7 +42,7 @@ from vllm.utils.platform_utils import num_compute_units as get_cu_count
 # Shape list: (M = output_features, K = input_features, label).  Mirrors the
 # int4g/w8a8 sweep coverage plus the Qwen3.5-A3B-specific bf16 callers (its
 # int4 build only hits the bf16 wvSplitK path on the shared-expert MLP and,
-# when --dynamic-lm-head-quantization is off, the lm_head).
+# when the lm_head is not int8-quantized, the lm_head).
 SHAPES = [
     # --- Qwen3.5-A3B bf16 wvSplitK callers (the model this PR was tuned for) ---
     (256, 2048, "Qwen3.5-A3B router gate"),

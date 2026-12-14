@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
+from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.config.quantization import (
     QuantizationConfigArgs,
     QuantSpec,
@@ -450,42 +450,3 @@ def test_tied_head_keeps_the_embedding(online_head_config, scheme, monkeypatch):
     out = head.quant_method.apply(head, x)
     err = _rel_err(out[:, :VOCAB], _reference_logits(scheme, x, original[:VOCAB]))
     assert err < 1e-2, err
-
-
-# --------------------------------------------- deprecated --dynamic-lm-head
-
-
-def _model_config_stub(spec, quantization=None, quantization_config=None):
-    return SimpleNamespace(
-        dynamic_lm_head_quantization=spec,
-        quantization=quantization,
-        quantization_config=quantization_config,
-    )
-
-
-@pytest.mark.parametrize(
-    ("spec", "weight"),
-    [("int8", "int8_per_channel_static"), ("int8:g32", "int8_per_group_32")],
-)
-@pytest.mark.parametrize("checkpoint_method", [None, "compressed-tensors"])
-def test_dynamic_lm_head_alias(spec, weight, checkpoint_method):
-    config = _model_config_stub(spec, quantization=checkpoint_method)
-    ModelConfig._apply_dynamic_lm_head_quantization(config)
-    assert config.quantization_config.targets == {
-        "re:.*lm_head$": QuantSpec(weight=weight)
-    }
-    # Without a checkpoint method the head is quantized by the online config.
-    assert config.quantization == (checkpoint_method or "online")
-
-
-def test_dynamic_lm_head_alias_rejects_other_groups():
-    with pytest.raises(ValueError, match="not supported"):
-        ModelConfig._apply_dynamic_lm_head_quantization(_model_config_stub("int8:g128"))
-
-
-def test_dynamic_lm_head_alias_rejects_quantization_config():
-    config = _model_config_stub(
-        "int8", quantization_config=QuantizationConfigArgs(linear="fp8_per_tensor")
-    )
-    with pytest.raises(ValueError, match="cannot be combined"):
-        ModelConfig._apply_dynamic_lm_head_quantization(config)
