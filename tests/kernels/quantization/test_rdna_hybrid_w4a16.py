@@ -717,8 +717,7 @@ def test_rdna_hybrid_w4a16_prefill_dequant_reserves_min_kv(
     # the activation headroom: enough for the layer unless KV claims 8 GiB.
     _stub_memory_snapshot(monkeypatch, free_gib=60)
     monkeypatch.setattr(
-        "vllm.v1.core.kv_cache_planning.max_memory_usage_bytes",
-        lambda vllm_config, specs: min_kv_gib * 2**30,
+        hybrid_module, "_min_kv_cache_bytes", lambda vllm_config: min_kv_gib * 2**30
     )
     set_random_seed(0)
     layer, kernel, *_ = _build_prefill_dequant_case(256, 128, 128, has_zp=False)

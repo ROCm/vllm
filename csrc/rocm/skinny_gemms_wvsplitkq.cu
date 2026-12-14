@@ -59,17 +59,22 @@ void wvSplitKQ(const at::Tensor& in_b, const at::Tensor& in_a,
     }                                                                          \
   }
 
+// Wave32 on gfx12 and gfx1170/gfx1171 (#65202), wave64 elsewhere.
 #define WVSPLITKQ(_WvPrGrp, _YTILEs, _YTILEm, _UNRLs, _UNRLm, _N)          \
   {                                                                        \
-    constexpr bool any12 = std::ranges::any_of(kRocmArchs, is_gfx<12>);    \
-    constexpr bool all12 = std::ranges::all_of(kRocmArchs, is_gfx<12>);    \
-    if constexpr (any12) {                                                 \
-      if (all12 || on_gfx<12>()) {                                         \
+    constexpr auto w32 = [](std::string_view arch) {                       \
+      return is_gfx<12>(arch) || arch.starts_with("gfx117");               \
+    };                                                                     \
+    constexpr bool any32 = std::ranges::any_of(kRocmArchs, w32);           \
+    constexpr bool all32 = std::ranges::all_of(kRocmArchs, w32);           \
+    const bool on32 = on_gfx<12>() || on_gfx117x();                        \
+    if constexpr (any32) {                                                 \
+      if (all32 || on32) {                                                 \
         WVSPLITKQ_IMPL(32, _WvPrGrp, _YTILEs, _YTILEm, _UNRLs, _UNRLm, _N) \
       }                                                                    \
     }                                                                      \
-    if constexpr (!all12) {                                                \
-      if (!any12 || !on_gfx<12>()) {                                       \
+    if constexpr (!all32) {                                                \
+      if (!any32 || !on32) {                                               \
         WVSPLITKQ_IMPL(64, _WvPrGrp, _YTILEs, _YTILEm, _UNRLs, _UNRLm, _N) \
       }                                                                    \
     }                                                                      \
