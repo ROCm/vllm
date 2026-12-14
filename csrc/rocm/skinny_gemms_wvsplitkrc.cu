@@ -10,9 +10,10 @@
 
 #include "skinny_gemms.cuh"
 
-// Number of streams the pre-allocated split-K pool covers. ~7.5 MiB per slot.
+// Pre-allocated split-K workspace pool (see WvSplitKrcPool below):
+// ~7.5 MiB per slot, plus slots held back for capturing streams, which
+// cannot allocate one themselves.
 static constexpr int64_t kWvSlots = 8;
-// Slots held back for capturing streams, which cannot allocate one themselves.
 static constexpr int64_t kWvCaptureSlots = 8;
 
 torch::Tensor wvSplitKrc(const at::Tensor& in_a, const at::Tensor& in_b,

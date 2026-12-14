@@ -7,23 +7,21 @@
 
 #pragma once
 
-#include <torch/all.h>
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
+// <torch/all.h> is not needed here: it also pulls in autograd, nn and jit,
+// which is several seconds of frontend for every skinny GEMM translation unit.
+#include <torch/types.h>            // torch::Tensor, torch::empty, AT_DISPATCH
+#include <ATen/cuda/CUDAContext.h>  // at::cuda::getCurrentCUDAStream
+#include <c10/cuda/CUDAGuard.h>     // at::cuda::OptionalCUDAGuard
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 
-#include <stdexcept>
 #include <algorithm>
-#include <map>
-#include <mutex>
+#include <string>
 #include <utility>
 
 #include "core/cuda_compat.h"
-#include "dispatch_utils.h"
-#include "quantization/w8a8/fp8/common.cuh"
 #include "core/utils.hpp"
 #include "rocm_arch_dispatch.h"
 
@@ -60,6 +58,17 @@
   #define LDS_SIZE 64 * 1024
 #endif
 
+// Traps unconditionally, so it does not depend on NDEBUG or on <assert.h> being
+// included with a particular state (this used to #undef/#define NDEBUG around
+// the include, which is order-dependent now that the file is a header). Note
+// this trades the device-assert message (file/line) for a bare trap: these
+// stubs are never launched, they only exist so the arch-specific #if in the
+// launchers has something to call.
+#define UNREACHABLE_CODE __builtin_trap()
+
+// The helpers below keep function-local statics (device properties); because
+// they are inline, the C++ rules make that one object for the whole program
+// instead of one per translation unit, which is what the callers want.
 inline int get_lds_size() {
   static const int result = [] {
     const auto* dprops = at::cuda::getCurrentDeviceProperties();
@@ -97,16 +106,6 @@ inline bool on_gfx1150_class() {
   }();
   return result;
 }
-
-#if defined(NDEBUG)
-  #undef NDEBUG
-  #include <assert.h>
-  #define UNREACHABLE_CODE assert(false);
-  #define NDEBUG
-#else
-  #define UNREACHABLE_CODE assert(false);
-#endif
-
 template <typename T>
 struct scalar {};
 
@@ -618,7 +617,7 @@ __global__ void wvSplitK_hf_sml_(const int K, const int Kbp, const int Kap,
                                  const scalar_t* __restrict__ BIAS, scalar_t* C,
                                  const int _WvPrGrp, const int CuCount,
                                  const scalar_t* __restrict__ GATE = nullptr) {
-  UNREACHABLE_CODE
+  UNREACHABLE_CODE;
 }
 #endif
 
@@ -852,7 +851,7 @@ __global__ void wvSplitK_hf_(const int K, const int Kbp, const int Kap,
                              const scalar_t* B, const scalar_t* __restrict__ A,
                              const scalar_t* __restrict__ BIAS, scalar_t* C,
                              const int _WvPrGrp, const int CuCount) {
-  UNREACHABLE_CODE
+  UNREACHABLE_CODE;
 }
 #endif
 
@@ -1203,7 +1202,7 @@ __global__ void wvSplitK_hf_big_(const int K, const int Kbp, const int Kap,
                                  const scalar_t* __restrict__ A,
                                  const scalar_t* __restrict__ BIAS, scalar_t* C,
                                  const int _WvPrGrp, const int CuCount) {
-  UNREACHABLE_CODE
+  UNREACHABLE_CODE;
 }
 #endif
 
@@ -1705,7 +1704,7 @@ __global__ void wvSplitKrc_(const int actlN, const int K, const int Kap,
                             const scalar_t* B, const scalar_t* __restrict__ A,
                             const scalar_t* __restrict__ BIAS, float* glbl,
                             int* cntr, scalar_t* C, const int CuCount) {
-  UNREACHABLE_CODE
+  UNREACHABLE_CODE;
 }
 #endif  // defined(__HIP__GFX9__) TODO: Add NAVI support
 
@@ -1901,7 +1900,7 @@ __global__ void wvSplitKQ_hf_sml_(const int K, const int Kap, const int Kbp,
                                   scalar_t* C, const float* __restrict__ s_A,
                                   const float* __restrict__ s_B,
                                   const int _WvPrGrp, const int CuCount) {
-  UNREACHABLE_CODE
+  UNREACHABLE_CODE;
 }
 #endif  // defined(__HIP__MI3XX__) || defined(__GFX12__)
 
@@ -2098,7 +2097,7 @@ __global__ void wvSplitKQ_hf_(const int K, const int Kap, const int Kbp,
                               const float* __restrict__ s_A,
                               const float* __restrict__ s_B, const int _WvPrGrp,
                               const int CuCount) {
-  UNREACHABLE_CODE
+  UNREACHABLE_CODE;
 }
 #endif  // defined(__HIP__MI3XX__) || defined(__GFX12__)
 

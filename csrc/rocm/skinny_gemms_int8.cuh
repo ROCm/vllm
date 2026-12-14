@@ -22,8 +22,8 @@
 #include "skinny_gemms_int8.h"
 
 // These helpers duplicate ones in skinny_gemms.cuh, which this header cannot
-// include as is: it lacks on_gfx1x() and defines LDS_SIZE (as a macro) and
-// UNREACHABLE_CODE differently.
+// include as is: it lacks on_gfx1x(), and both define scalar<>, loadnt(),
+// min__() and DOT2C.
 #if defined(__GFX11__) || defined(__GFX12__)
   #define __HIP__GFX1X__
 #endif
