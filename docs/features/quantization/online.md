@@ -295,9 +295,6 @@ vllm serve Qwen/Qwen3-4B --quantization online \
   a checkpoint-quantized lm_head raises `NotImplementedError`.
 - `targets` is mutually exclusive with `linear` and `moe`. To also quantize
   the linear layers online, add patterns for them to `targets`.
-- `--dynamic-lm-head-quantization int8` and `int8:g32` are deprecated aliases
-  for `int8_per_channel_static` and `int8_per_group_32` with the
-  `"re:.*lm_head$"` pattern above.
 - This quantizes the model's own lm_head. It is unrelated to
   `draft_lm_head_quantization` in `--speculative-config`, which gives a
   speculative-decoding drafter a private quantized copy of the target's lm_head
