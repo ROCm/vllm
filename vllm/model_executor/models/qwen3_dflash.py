@@ -704,8 +704,13 @@ class DFlashQwen3Model(nn.Module):
         # --- Fused KV projection (one GEMM for all layers) ---
         normed_context_states = self._normalize_context_states(context_states)
         if self._fused_kv_weight is not None:
-            # ROCm: the platform GEMM dispatch (aiter Gluon on gfx1250), not hipBLASLt
-            if current_platform.is_rocm():
+            # gfx1250: the platform GEMM dispatch (aiter Gluon), not hipBLASLt
+            rocm_gemm = current_platform.is_rocm()
+            if rocm_gemm:
+                from vllm.platforms.rocm import on_gfx1250
+
+                rocm_gemm = on_gfx1250()
+            if rocm_gemm:
                 from vllm.model_executor.layers.utils import rocm_unquantized_gemm
 
                 all_kv_flat = rocm_unquantized_gemm(

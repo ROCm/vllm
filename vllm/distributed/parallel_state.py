@@ -2311,6 +2311,16 @@ def initialize_model_parallel(
             tensor_model_parallel_size,
         )
 
+    # gfx1250: a group with the TP group's ranks shares its communicators
+    # (each RCCL comm costs GiBs).
+    from vllm.platforms import current_platform
+
+    reuse_tp_group = current_platform.is_rocm()
+    if reuse_tp_group:
+        from vllm.platforms.rocm import on_gfx1250
+
+        reuse_tp_group = on_gfx1250()
+
     # Build the DCP model-parallel groups.
     global _DCP
     assert _DCP is None, "decode context model parallel group is already initialized"
@@ -2324,8 +2334,7 @@ def initialize_model_parallel(
     # full TP x PCP group's members must be listed in that order too, or
     # rank_in_group disagrees with the collectives' output order.
     group_ranks = [sorted(x.tolist()) for x in group_ranks]
-    if dcp_size > 1 and group_ranks == _TP.group_ranks:
-        # Same ranks as TP: share its communicators (each RCCL comm costs GiBs).
+    if reuse_tp_group and dcp_size > 1 and group_ranks == _TP.group_ranks:
         _DCP = _TP
     else:
         _DCP = init_model_parallel_group(
@@ -2431,8 +2440,7 @@ def initialize_model_parallel(
                     coord_store=coord_store,
                     use_all2all=use_all2all,
                 )
-        elif not use_all2all and group_ranks == _TP.group_ranks:
-            # Same ranks as TP: share its communicators (each RCCL comm costs GiBs).
+        elif reuse_tp_group and not use_all2all and group_ranks == _TP.group_ranks:
             _EP = _TP
         else:
             _EP = init_model_parallel_group(

@@ -99,10 +99,15 @@ class MambaHybridModelState(DefaultModelState):
             self.max_num_reqs, dtype=torch.int32, device=self.device
         )
         self._replayssm_query_start_loc: torch.Tensor | None = None
-        # Request rows of the ROCm KDA external replay records, per batch row.
-        self._kda_request_indices = torch.zeros(
-            self.max_num_reqs, dtype=torch.int32, device=self.device
-        )
+        # Request rows of the ROCm KDA external replay records, per batch row
+        # (only with additional_config kda_external_replay_records).
+        self._kda_request_indices: torch.Tensor | None = None
+        if (getattr(vllm_config, "additional_config", None) or {}).get(
+            "kda_external_replay_records"
+        ):
+            self._kda_request_indices = torch.zeros(
+                self.max_num_reqs, dtype=torch.int32, device=self.device
+            )
         # Pre-copy prefix-cache state (V2). The migration of each request's
         # mamba state across block boundaries runs as a fused GPU kernel reusing
         # the postprocess copy machinery, so the per-step src columns and the
@@ -325,15 +330,18 @@ class MambaHybridModelState(DefaultModelState):
             )
             num_decode_draft_tokens_cpu = torch.from_numpy(num_decode_draft_tokens_np)
 
-        kda_record_builders = [
-            group.get_metadata_builder(0)
-            for group_list in attn_groups
-            for group in group_list
-        ]
-        kda_record_builders = [
-            b for b in kda_record_builders if getattr(b, "kda_external_records", False)
-        ]
+        kda_record_builders = []
+        if self._kda_request_indices is not None:
+            builders = [
+                group.get_metadata_builder(0)
+                for group_list in attn_groups
+                for group in group_list
+            ]
+            kda_record_builders = [
+                b for b in builders if getattr(b, "kda_external_records", False)
+            ]
         if kda_record_builders:
+            assert self._kda_request_indices is not None
             # Records are keyed by request state index; padded rows read row 0.
             request_indices = None
             if not for_capture:

@@ -1785,6 +1785,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                     attn_metadata.block_size,
                     block_stride_rows,
                 )
+                compact = True
             else:
                 indices = triton_filter_and_convert_dcp_index(
                     attn_metadata.req_id_per_token[:num_actual_toks],
@@ -1798,9 +1799,22 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                     NUM_TOPK_TOKENS=attn_metadata.topk_tokens,
                     compact_valid_to_front=False,
                 )
-                # Compact prefill rows too: the k3_640 kernel gathers a -1 slot from
+                # k3_640 compacts prefill rows too: its kernel gathers a -1 slot from
                 # the last cache row, unmapped while an extensible cache is partial.
-                indptr, packed = _compact_dcp_indices(cast(torch.Tensor, indices))
+                compact = (
+                    self.kv_cache_dtype == "fp8_k3_mla_640"
+                    or attn_metadata.num_prefills == 0
+                )
+                if compact:
+                    indptr, packed = _compact_dcp_indices(cast(torch.Tensor, indices))
+                else:
+                    indptr = (
+                        torch.arange(
+                            num_actual_toks + 1, dtype=torch.int32, device=q.device
+                        )
+                        * attn_metadata.topk_tokens
+                    )
+                    packed = cast(torch.Tensor, indices).flatten()
             output = torch.empty(
                 (q.shape[0], q.shape[1], self.kv_lora_rank),
                 dtype=attn_metadata.attn_out_dtype,
@@ -1818,7 +1832,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                 packed,
                 kv_lora_rank=self.kv_lora_rank,
                 qk_rope_head_dim=self.qk_rope_head_dim,
-                has_invalid=False,
+                has_invalid=not compact,
                 return_lse=True,
                 kv_format=self.kv_cache_dtype if k3_640 else None,
                 keys_per_row=(

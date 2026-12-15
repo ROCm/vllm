@@ -30,7 +30,10 @@ from vllm.model_executor.layers.linear import (
     ReplicatedLinear,
     RowParallelLinear,
 )
-from vllm.model_executor.layers.mla import MLAModules
+from vllm.model_executor.layers.mla import (
+    MLAModules,
+    MultiHeadLatentAttentionWrapper,
+)
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     per_token_group_quant_fp8,
@@ -531,15 +534,32 @@ class KimiK3DSAIndexer(nn.Module):
         )
         # The indexer query projection (wq_index) may be quantized in fp8
         # checkpoints, while the shared-key (wk_index) and per-head weights
-        # (wv_index) projections are stored in bf16.
-        self.wkv_index = MergedColumnParallelLinear(
-            hidden_size,
-            [self.index_head_dim, self.index_num_heads],
-            bias=False,
-            quant_config=None,
-            prefix=f"{prefix}.wkv_index",
-            disable_tp=True,
-        )
+        # (wv_index) projections are stored in bf16. gfx1250 runs them as one GEMM.
+        self.wkv_index: MergedColumnParallelLinear | None = None
+        if on_gfx1250():
+            self.wkv_index = MergedColumnParallelLinear(
+                hidden_size,
+                [self.index_head_dim, self.index_num_heads],
+                bias=False,
+                quant_config=None,
+                prefix=f"{prefix}.wkv_index",
+                disable_tp=True,
+            )
+        else:
+            self.wk_index = ReplicatedLinear(
+                hidden_size,
+                self.index_head_dim,
+                bias=False,
+                quant_config=None,
+                prefix=f"{prefix}.wk_index",
+            )
+            self.wv_index = ReplicatedLinear(
+                hidden_size,
+                self.index_num_heads,
+                bias=False,
+                quant_config=None,
+                prefix=f"{prefix}.wv_index",
+            )
         self.k_index_norm: nn.Module
         if index_k_norm_type == "layernorm":
             self.k_index_norm = KimiK3DSAIndexerKNorm(
@@ -585,8 +605,11 @@ class KimiK3DSAIndexer(nn.Module):
                 dtype=torch.float32,
                 device=topk_indices_buffer.device,
             )
-        self.fuse_k_norm = not self.use_fp4 and isinstance(
-            self.k_index_norm, KimiK3DSAIndexerKNorm
+        # gfx1250: the FP8 key LayerNorm runs inside the key quant + cache write
+        self.fuse_k_norm = (
+            on_gfx1250()
+            and not self.use_fp4
+            and isinstance(self.k_index_norm, KimiK3DSAIndexerKNorm)
         )
         # gfx1250 MXFP4: the FP8 path's ops with aiter's MXFP4 scorers, over the
         # natural cache (head_dim: its 64 value bytes a key); gfx950: FlyDSL op
@@ -675,9 +698,13 @@ class KimiK3DSAIndexer(nn.Module):
         index_q = self.wq_index(index_q_input)[0].view(
             -1, self.index_num_heads, self.index_head_dim
         )
-        index_k, index_v = self.wkv_index(hidden_states)[0].split(
-            [self.index_head_dim, self.index_num_heads], dim=-1
-        )
+        if self.wkv_index is not None:
+            index_k, index_v = self.wkv_index(hidden_states)[0].split(
+                [self.index_head_dim, self.index_num_heads], dim=-1
+            )
+        else:
+            index_k = self.wk_index(hidden_states)[0]
+            index_v = self.wv_index(hidden_states)[0]
         if not self.fuse_k_norm and not self.fused_prologue:
             index_k = self.k_index_norm(index_k.contiguous())
         if self.use_fp4 and not self.fp4_native:
@@ -812,7 +839,11 @@ class KimiK3DSAAttention(nn.Module):
 
         self.scaling = self.qk_head_dim**-0.5
 
-        if self.q_lora_rank is not None and config.mla_use_output_gate:
+        # gfx1250: [q_a | kv_a | g_proj] as one GEMM; elsewhere g_proj stays separate
+        fuse_gate = (
+            self.q_lora_rank is not None and config.mla_use_output_gate and on_gfx1250()
+        )
+        if fuse_gate:
             self.fused_qkv_a_proj = KimiK3MergedQKVGateLinear(
                 self.hidden_size,
                 self.q_lora_rank,
@@ -890,7 +921,7 @@ class KimiK3DSAAttention(nn.Module):
             mscale = yarn_get_mscale(scaling_factor, float(mscale_all_dim))
             self.scaling = self.scaling * mscale * mscale
 
-        if config.mla_use_output_gate and self.q_lora_rank is None:
+        if config.mla_use_output_gate and not fuse_gate:
             self.g_proj = ColumnParallelLinear(
                 self.hidden_size,
                 self.v_head_dim * self.num_heads,
@@ -969,7 +1000,15 @@ class KimiK3DSAAttention(nn.Module):
             is_sparse=True,
             topk_indices_buffer=self.topk_indices_buffer,
         )
-        self.mla_attn = KimiK3MultiHeadLatentAttentionWrapper(
+        # gfx1250: K3's wrapper (fused q/kv norm, gate). Elsewhere the plain one: the
+        # K3 wrapper's fused decode Q-prep writes 576-wide rows, which the 656-byte
+        # fp8_ds_mla records cannot take.
+        wrapper_cls = (
+            KimiK3MultiHeadLatentAttentionWrapper
+            if on_gfx1250()
+            else MultiHeadLatentAttentionWrapper
+        )
+        self.mla_attn = wrapper_cls(
             self.hidden_size,
             self.num_local_heads,
             self.scaling,
