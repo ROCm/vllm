@@ -87,12 +87,7 @@ class KimiK3MultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             from .dsa_mono import KimiK3DSADecodeMono
 
             if KimiK3DSADecodeMono.supported(self):
-                self._dsa_mono = KimiK3DSADecodeMono(
-                    self,
-                    kcfg.rocm_dsa_decode_monokernel_merged_gemm,
-                    kcfg.rocm_dsa_decode_monokernel_fused_topk,
-                    kcfg.rocm_dsa_decode_monokernel_fused_epilogue,
-                )
+                self._dsa_mono = KimiK3DSADecodeMono(self)
 
     def _fused_qk_prep_supported(self) -> bool:
         attn = self.mla_attn

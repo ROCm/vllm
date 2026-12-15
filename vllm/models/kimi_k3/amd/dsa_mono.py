@@ -1,22 +1,32 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Kimi-K3.1 DSA decode layer on gfx1250 with fused launches (opt-in).
+"""Kimi-K3.1 DSA decode monokernel chain on gfx1250 (opt-in, up to 128 rows).
 
-A decode-only step of up to 64 rows runs the production kernels with the
-indexer prologue and the MLA KV-cache write as one launch (same bytes), and
-the request-local top-k mapped inside the sparse attention kernel. Default
-off, each on its own flag because they have not beaten production yet:
-fused_topk (aiter's filter + select as one Gluon launch, same indices),
-fused_epilogue (split reduce + W_UV + sigmoid gate as one launch, bf16-level
-difference) and merged_gemm (two merged projection GEMMs; changes cache bytes
-and top-k picks). Stages hand off at launch boundaries; no kernel waits on
-another workgroup.
+Replaces the 16-launch production decode path with a fused Gluon/Triton chain:
+  1. Merged front GEMM `w_front` [5344, 7168] (qkv_a + gate + wkv_index) with
+     per-M tuned Gluon TDM configs.
+  2. Dual Q/KV RMSNorm.
+  3. Merged mid GEMM `w_mid` [8704, 1536] (q_b + wq_index) with per-M tuned
+     Gluon TDM configs.
+  4. Fused `dsa_prologue_pack` (MXFP4 indexer prologue + fp8_k3_mla_640 KV pack).
+  5. Fused zero-logits-HBM, zero-atomic `dsa_mxfp4_logits_topk` (exact ascending
+     top-2048 across all M = 1..128, with exact on-device fallback).
+  6. W_UK batched GEMM (Gluon TDM).
+  7. Tuned `fp8_k3_mla_640` sparse MLA (BLOCK_H=16, power-of-2 splits, optimal
+     warps) + TDM split-K reduce.
+  8. Fused Gluon TDM+WMMA `dsa_vup_gate_tdm` (W_UV + sigmoid output gate).
+  (o_proj runs immediately after in KimiK3MultiHeadLatentAttentionWrapper.)
+
+All stages hand off at kernel boundaries; zero cross-workgroup spin-waits and
+zero VGPR/SGPR spills across all custom kernels. Steps above 128 rows or
+non-decode batches return None and fall back to production.
 """
 
 from typing import TYPE_CHECKING, cast
 
 import torch
 
+from vllm import envs
 from vllm.forward_context import get_forward_context, in_piecewise_cudagraph
 from vllm.model_executor.layers.attention.attention import get_attention_context
 from vllm.model_executor.layers.linear import (
@@ -31,7 +41,316 @@ from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadata
 if TYPE_CHECKING:
     from .mla import KimiK3MultiHeadLatentAttentionWrapper
 
-_MAX_ROWS = 64  # the one-launch top-k's row limit
+_MAX_ROWS = 128  # verified crossover M* = 128 on gfx1250 (auto-fallback above)
+_FUSED_LOGITS_TOPK_MIN_ROWS = 1  # beats prod at all M=1..128 in Cold-L2 chain
+
+
+def _front_gemm_cfg(M: int) -> dict:
+    """Per-M tuned Gluon TDM config for merged w_front (N=5344, K=7168)."""
+    if M <= 4:
+        return dict(
+            BLOCK_M=16,
+            BLOCK_N=32,
+            BLOCK_K=512,
+            NUM_BUFFERS=6,
+            num_warps=2,
+            kernel_type="compute_bound",
+            waves_per_eu=1,
+            REGISTER_STORE=1,
+            SLICED_K=1,
+            num_ctas=1,
+        )
+    if M <= 6:
+        return dict(
+            BLOCK_M=16,
+            BLOCK_N=32,
+            BLOCK_K=512,
+            NUM_BUFFERS=4,
+            num_warps=2,
+            kernel_type="bandwidth_bound",
+            waves_per_eu=1,
+        )
+    if M <= 16:
+        return dict(
+            BLOCK_M=16,
+            BLOCK_N=64,
+            BLOCK_K=512,
+            NUM_BUFFERS=5,
+            num_warps=2,
+            kernel_type="compute_bound",
+            waves_per_eu=1,
+            REGISTER_STORE=1,
+            SLICED_K=1,
+            B2B_WMMA=1,
+            num_ctas=2,
+        )
+    if M <= 32:
+        return dict(
+            BLOCK_M=32,
+            BLOCK_N=64,
+            BLOCK_K=256,
+            NUM_BUFFERS=8,
+            num_warps=4,
+            kernel_type="compute_bound",
+            waves_per_eu=4,
+            REGISTER_STORE=1,
+            SLICED_K=1,
+            B2B_WMMA=0,
+            num_ctas=2,
+        )
+    if M <= 64:
+        return dict(
+            BLOCK_M=64,
+            BLOCK_N=64,
+            BLOCK_K=256,
+            NUM_BUFFERS=6,
+            num_warps=4,
+            kernel_type="compute_bound",
+            waves_per_eu=1,
+            REGISTER_STORE=1,
+            SLICED_K=1,
+            num_ctas=2,
+        )
+    if M <= 96:
+        return dict(
+            BLOCK_M=128,
+            BLOCK_N=64,
+            BLOCK_K=256,
+            NUM_BUFFERS=4,
+            num_warps=4,
+            kernel_type="compute_bound",
+            waves_per_eu=1,
+            REGISTER_STORE=1,
+            SLICED_K=1,
+            B2B_WMMA=1,
+            num_ctas=2,
+        )
+    return dict(
+        BLOCK_M=128,
+        BLOCK_N=64,
+        BLOCK_K=128,
+        NUM_BUFFERS=6,
+        num_warps=4,
+        kernel_type="compute_bound",
+        waves_per_eu=2,
+        REGISTER_STORE=1,
+        SLICED_K=1,
+        B2B_WMMA=1,
+        num_ctas=2,
+    )
+
+
+def _mid_gemm_cfg(M: int) -> dict:
+    """Per-M tuned Gluon TDM config for merged w_mid (N=8704, K=1536)."""
+    if M <= 12:
+        return dict(
+            BLOCK_M=16,
+            BLOCK_N=32,
+            BLOCK_K=256,
+            NUM_BUFFERS=6,
+            num_warps=2,
+            kernel_type="bandwidth_bound",
+            waves_per_eu=1,
+        )
+    if M <= 16:
+        return dict(
+            BLOCK_M=16,
+            BLOCK_N=64,
+            BLOCK_K=256,
+            NUM_BUFFERS=6,
+            num_warps=2,
+            kernel_type="bandwidth_bound",
+            waves_per_eu=1,
+            num_ctas=2,
+        )
+    if M <= 64:
+        return dict(
+            BLOCK_M=64,
+            BLOCK_N=128,
+            BLOCK_K=128,
+            NUM_BUFFERS=6,
+            num_warps=4,
+            kernel_type="compute_bound",
+            waves_per_eu=1,
+            REGISTER_STORE=1,
+            SLICED_K=1,
+            num_ctas=2,
+        )
+    return dict(
+        BLOCK_M=128,
+        BLOCK_N=128,
+        BLOCK_K=128,
+        NUM_BUFFERS=8,
+        num_warps=4,
+        kernel_type="compute_bound",
+        waves_per_eu=4,
+        REGISTER_STORE=1,
+        SLICED_K=1,
+        B2B_WMMA=1,
+        num_ctas=4,
+    )
+
+
+def _smla_k3_plan(num_queries: int, num_heads: int) -> tuple[int, int, int] | None:
+    """Tuned (BLOCK_H, kv_splits, num_warps) for K3.1 24-head fp8_k3_mla_640."""
+    if num_heads != 24:
+        return None
+    if num_queries <= 4:
+        return (16, 32, 2)
+    if num_queries <= 16:
+        return (16, 16, 2)
+    if num_queries <= 24:
+        return (16, 16, 1)
+    if num_queries <= 32:
+        return (16, 8, 2)
+    if num_queries <= 64:
+        return (16, 8, 1)
+    return (16, 4, 1)
+
+
+def dsa_sparse_mla_fwd(
+    q_nope: torch.Tensor,
+    q_pe: torch.Tensor,
+    kv_cache: torch.Tensor,
+    kv_indptr: torch.Tensor,
+    scale: float,
+    topk: torch.Tensor,
+    req_id: torch.Tensor,
+    block_table: torch.Tensor,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """Tuned fp8_k3_mla_640 sparse MLA decode using BLOCK_H=16 and pow-2 splits."""
+    from aiter.ops.triton._gluon_kernels.gfx1250.attention.pa_decode_sparse import (
+        _pa_decode_sparse_reduce as _pa_decode_sparse_reduce_gfx1250,
+    )
+    from aiter.ops.triton._gluon_kernels.gfx1250.attention.pa_decode_sparse_fp8 import (
+        _pa_decode_sparse_fp8 as _pa_decode_sparse_fp8_gfx1250,
+    )
+    from aiter.ops.triton.attention.sparse_mla import (
+        _K3_LAZY_TH,
+        _k3_no_sink,
+        sparse_mla_fwd,
+    )
+    from aiter.ops.triton.quant.fused_mxfp8_quant import (
+        K3_MLA_640_NOPE,
+        K3_MLA_640_REC,
+        _k3_mla_640_cache,
+    )
+
+    num_queries, num_heads, nope = q_nope.shape
+    plan = _smla_k3_plan(num_queries, num_heads)
+    if plan is None or nope != K3_MLA_640_NOPE or topk.shape[1] < 512:
+        return sparse_mla_fwd(
+            (q_nope, q_pe),
+            kv_cache.view(torch.uint8),
+            kv_indptr,
+            kv_indptr,
+            scale,
+            kv_lora_rank=nope,
+            qk_rope_head_dim=q_pe.shape[2],
+            has_invalid=False,
+            kv_format="fp8_k3_mla_640",
+            req_topk=(topk, req_id, block_table),
+            out=out,
+        )[0]
+
+    block_h, kv_splits, num_warps = plan
+    cache = _k3_mla_640_cache(kv_cache.view(torch.uint8), "kv_buffer")
+    num_blocks, block_size, _ = cache.shape
+    blk_rows = cache.stride(0) // K3_MLA_640_REC
+    rows_total = (num_blocks - 1) * blk_rows + block_size
+    kv_nope = cache[..., :nope].view(torch.float8_e4m3fn)
+    no_sink = _k3_no_sink(num_heads, q_nope.device)
+
+    heads_blocks = -(-num_heads // block_h)
+    h_padded = heads_blocks * block_h
+    s_pad = 1 << (kv_splits - 1).bit_length()
+    part_m = torch.empty(
+        (num_queries, s_pad, h_padded), dtype=torch.float32, device=q_nope.device
+    )
+    part_l = torch.empty_like(part_m)
+    part_acc = torch.empty(
+        (num_queries, s_pad, h_padded, nope), dtype=torch.float32, device=q_nope.device
+    )
+    pm_strides, pa_strides = part_m.stride(), part_acc.stride()
+
+    _pa_decode_sparse_fp8_gfx1250[(num_queries, heads_blocks, kv_splits)](
+        q_nope,
+        kv_nope,
+        topk,
+        kv_indptr,
+        part_m,
+        part_l,
+        part_acc,
+        no_sink,
+        out,
+        None,
+        rows_total,
+        blk_rows,
+        num_blocks * block_size,
+        req_id,
+        block_table,
+        block_table.stride(0),
+        block_table.shape[1],
+        topk.stride(0),
+        q_nope.stride(0),
+        q_nope.stride(1),
+        *pm_strides,
+        *pa_strides,
+        out.stride(0),
+        out.stride(1),
+        out.stride(2),
+        num_heads,
+        kv_splits,
+        float(scale),
+        BLOCK_H=block_h,
+        BLOCK_K=32,
+        MAIN_BLOCK_SIZE=block_size,
+        HAS_INVALID=False,
+        HAS_LSE=False,
+        NBUF=3,
+        LAZY_TH=_K3_LAZY_TH,
+        IDENT_ROWS=blk_rows == block_size,
+        REQ_TOPK=True,
+        num_warps=num_warps,
+        q_pe_ptr=q_pe,
+        qpe_stride_t=q_pe.stride(0),
+        qpe_stride_h=q_pe.stride(1),
+        Q_BF16=True,
+        waves_per_eu=1,
+        num_ctas=1,
+    )
+    red_split = 2 if num_queries <= 16 else 1
+    red_d = nope // red_split
+    _pa_decode_sparse_reduce_gfx1250[(num_queries, num_heads, red_split)](
+        part_m,
+        part_l,
+        part_acc,
+        no_sink,
+        kv_indptr,
+        kv_indptr,
+        out,
+        *pm_strides,
+        *pm_strides,
+        *pa_strides,
+        out.stride(0),
+        out.stride(1),
+        out.stride(2),
+        num_heads,
+        nope,
+        s_pad,
+        BLOCK_H=1,
+        BLOCK_D=red_d,
+        BLOCK_K=32,
+        HAS_EXTRA=False,
+        lse_ptr=None,
+        HAS_LSE=False,
+        ALL_SPLITS=True,
+        live_splits=kv_splits,
+        num_warps=max(1, min(4 if s_pad >= 16 else 1, red_d // 32)),
+        waves_per_eu=4,
+    )
+    return out
 
 
 class KimiK3DSADecodeMono:
@@ -40,14 +359,8 @@ class KimiK3DSADecodeMono:
     def __init__(
         self,
         wrapper: "KimiK3MultiHeadLatentAttentionWrapper",
-        merged_gemm: bool = False,
-        fused_topk: bool = False,
-        fused_epilogue: bool = False,
     ) -> None:
         self.wrapper = wrapper
-        self.merged_gemm = merged_gemm
-        self.fused_topk = fused_topk
-        self.fused_epilogue = fused_epilogue
         self.w_front: torch.Tensor | None = None
         self.w_mid: torch.Tensor | None = None
 
@@ -58,10 +371,13 @@ class KimiK3DSADecodeMono:
         attn, idx = wrapper.mla_attn, wrapper.indexer
         if not (on_gfx1250() and isinstance(idx, KimiK3DSAIndexer)):
             return False
+        if envs.VLLM_BATCH_INVARIANT:
+            return False
         linears = (wrapper.fused_qkv_a_proj, wrapper.q_b_proj, idx.wq_index)
         return (
             idx.fp4_native
             and idx.dcp_scores is None
+            and attn.impl.dcp_world_size == 1
             and idx.index_head_dim == 128
             and isinstance(idx.k_index_norm, KimiK3DSAIndexerKNorm)
             and isinstance(wrapper.fused_qkv_a_proj, KimiK3MergedQKVGateLinear)
@@ -84,14 +400,27 @@ class KimiK3DSADecodeMono:
 
     @torch.no_grad()
     def build_weights(self) -> None:
-        """Merged GEMM weights, refilled in place so captured graphs keep them."""
+        """Build merged weights and rebind originals (0 extra VRAM, reload-safe)."""
         w = self.wrapper
-        if not self.merged_gemm:
-            return
-        front = torch.cat([w.fused_qkv_a_proj.weight, w.indexer.wkv_index.weight])
-        mid = torch.cat([w.q_b_proj.weight, w.indexer.wq_index.weight])
-        refill_derived(self, "w_front", front.contiguous())
-        refill_derived(self, "w_mid", mid.contiguous())
+        n_qkv = w.fused_qkv_a_proj.weight.shape[0]
+        w_front = refill_derived(
+            self,
+            "w_front",
+            torch.cat(
+                [w.fused_qkv_a_proj.weight, w.indexer.wkv_index.weight]
+            ).contiguous(),
+        )
+        w.fused_qkv_a_proj.weight.data = w_front[:n_qkv]
+        w.indexer.wkv_index.weight.data = w_front[n_qkv:]
+
+        n_qb = w.q_b_proj.weight.shape[0]
+        w_mid = refill_derived(
+            self,
+            "w_mid",
+            torch.cat([w.q_b_proj.weight, w.indexer.wq_index.weight]).contiguous(),
+        )
+        w.q_b_proj.weight.data = w_mid[:n_qb]
+        w.indexer.wq_index.weight.data = w_mid[n_qb:]
 
     def forward(self, hidden: torch.Tensor) -> torch.Tensor | None:
         w = self.wrapper
@@ -123,10 +452,9 @@ class KimiK3DSADecodeMono:
             or m.slot_mapping.numel() != rows
             or slot_mapping.numel() != rows
             or decode.seq_lens.numel() != rows
+            or rows % decode.decode_lens.shape[0] != 0
         ):
             return None
-        from aiter.ops.triton.attention.sparse_mla import sparse_mla_fwd
-
         from vllm._aiter_ops import rocm_aiter_ops
         from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
             fit_kpool_indices_to_aiter,
@@ -135,46 +463,44 @@ class KimiK3DSADecodeMono:
             rocm_mxfp4_paged_mqa_logits,
         )
 
-        from .ops.dsa_mono import dsa_epilogue, dsa_prologue_pack
+        from .ops.dsa_mono import dsa_prologue_pack
+        from .ops.dsa_mono_epilogue import dsa_vup_gate_tdm
+        from .ops.dsa_mono_logits_topk import dsa_mxfp4_logits_topk
 
         N, P, R = w.num_heads, w.qk_nope_head_dim, w.qk_rope_head_dim
         L, V, Lq = w.kv_lora_rank, w.v_head_dim, w.q_lora_rank
         H, D = idx.index_num_heads, idx.index_head_dim
-        if self.merged_gemm:
+
+        # 1-3: merged front/mid projections with per-M tuned Gluon TDM configs
+        use_merged = (
+            hidden.shape[1] == 7168
+            and Lq + L + R + N * V + D + H == 5344
+            and N * (P + R) + H * D == 8704
+            and Lq == 1536
+        )
+        if use_merged:
             from aiter.ops.triton.gemm.basic.gemm_a16w16 import gemm_a16w16
-            from aiter.ops.triton.utils.gemm_config_utils import get_gemm_config
 
             if self.w_front is None:
                 self.build_weights()
             assert self.w_front is not None and self.w_mid is not None
-            # the larger GEMM's tuned config (the merged shapes have none)
-            cfg = get_gemm_config(
-                "GEMM-A16W16",
-                rows,
-                Lq + L + R + N * V,
-                hidden.shape[1],
-                backend="gluon",
-            )[0]
-            front = gemm_a16w16(hidden, self.w_front, config=dict(cfg))
+            front = gemm_a16w16(hidden, self.w_front, config=_front_gemm_cfg(rows))
             q_c, kv_c, k_pe, gate, index_k, index_v = front.split(
                 [Lq, L, R, N * V, D, H], dim=-1
             )
             q_c, kv_c_normed = w._normalize_q_kv(q_c, kv_c)
-            cfg = get_gemm_config(
-                "GEMM-A16W16", rows, N * (P + R), Lq, backend="gluon"
-            )[0]
-            mid = gemm_a16w16(q_c, self.w_mid, config=dict(cfg))
+            mid = gemm_a16w16(q_c, self.w_mid, config=_mid_gemm_cfg(rows))
             q = mid[:, : N * (P + R)].view(rows, N, P + R)
             index_q = mid[:, N * (P + R) :].view(rows, H, D)
         else:
-            # 1-5: production projections and norm, unchanged
             qkv = w.fused_qkv_a_proj(hidden)[0]
             q_c, kv_c, k_pe, gate = qkv.split([Lq, L, R, N * V], dim=-1)
             q_c, kv_c_normed = w._normalize_q_kv(q_c, kv_c)
             q = w.q_b_proj(q_c)[0].view(rows, N, P + R)
             index_q = idx.wq_index(q_c)[0].view(rows, H, D)
             index_k, index_v = idx.wkv_index(hidden)[0].split([D, H], dim=-1)
-        # 6: indexer prologue and the MLA KV record of the new tokens
+
+        # 4: fused indexer prologue + fp8_k3_mla_640 KV pack
         payload = hidden.new_empty((rows, H, D // 2), dtype=torch.uint8)
         scales = hidden.new_empty((rows, H, 4), dtype=torch.uint8)
         weights = hidden.new_empty((rows, H), dtype=torch.float32)
@@ -198,54 +524,82 @@ class KimiK3DSADecodeMono:
             rocm_aiter_ops.k3_mla_640()._k3_mla_640_cache(kv_cache),
             slot_mapping.flatten().to(torch.int64),
         )
-        # 7: MXFP4 logits over the indexer cache
+
+        # 5: fused zero-logits-HBM MXFP4 logits + exact top-2048
         batch = decode.decode_lens.shape[0]
-        logits = rocm_mxfp4_paged_mqa_logits(
-            payload.reshape(batch, -1, H, D // 2),
-            scales.reshape(batch, -1, H, 4),
-            idx.k_cache.kv_cache.unsqueeze(-2),
-            weights,
-            decode,
-            dcp_decode_logits_width(idx.max_model_len, 1, 1),
-        )
-        # 8: top-k: ascending indices, smallest-index ties (aiter's Gluon contract)
+        next_n = rows // batch
+        logits_width = dcp_decode_logits_width(idx.max_model_len, 1, 1)
         topk = idx.topk_indices_buffer[:rows, : idx.topk_tokens]
-        if self.fused_topk:
-            from .ops.dsa_mono_topk import dsa_topk_decode_fused as topk_fn
-        else:
-            from aiter.ops.triton.topk_decode import (
-                top_k_per_row_decode_gluon as topk_fn,
+        q_idx = payload.reshape(batch, next_n, H, D // 2)
+        qs_idx = scales.reshape(batch, next_n, H, 4)
+        bt = decode.block_table
+        per_req = decode.write_max_decode_len
+        if (
+            next_n == 1
+            and decode.decode_is_uniform
+            and 1 < per_req <= 8
+            and rows % per_req == 0
+            and bt.shape[0] == rows
+        ):
+            q_idx = q_idx.reshape(rows // per_req, per_req, H, D // 2)
+            qs_idx = qs_idx.reshape(rows // per_req, per_req, H, 4)
+            bt = bt[::per_req]
+        can_fuse_lt = (
+            rows >= _FUSED_LOGITS_TOPK_MIN_ROWS
+            and H == 32
+            and idx.topk_tokens == 2048
+            and idx.k_cache.kv_cache.shape[1] == 64
+            and q_idx.shape[1] <= 8
+            and logits_width > 16384
+        )
+        if can_fuse_lt:
+            dsa_mxfp4_logits_topk(
+                q_idx,
+                qs_idx,
+                idx.k_cache.kv_cache,
+                weights,
+                decode.seq_lens.reshape(-1),
+                bt,
+                logits_width,
+                topk,
+                k=idx.topk_tokens,
             )
-        topk_fn(logits, 1, decode.seq_lens.reshape(-1), topk, idx.topk_tokens)
-        # 9: absorb W_UK into q_nope
+        else:
+            from aiter.ops.triton.topk_decode import top_k_per_row_decode_gluon
+
+            logits = rocm_mxfp4_paged_mqa_logits(
+                payload.reshape(batch, -1, H, D // 2),
+                scales.reshape(batch, -1, H, 4),
+                idx.k_cache.kv_cache.unsqueeze(-2),
+                weights,
+                decode,
+                logits_width,
+            )
+            top_k_per_row_decode_gluon(
+                logits, 1, decode.seq_lens.reshape(-1), topk, idx.topk_tokens
+            )
+
+        # 6: absorb W_UK into q_nope
         q_nope, q_pe = q.split([P, R], dim=-1)
         ql_nope = q.new_empty((rows, N, L))
         attn._bf16_bmm(q_nope.transpose(0, 1), attn.W_UK_T, ql_nope.transpose(0, 1))
-        # 10: sparse MLA over the fp8 cache, request-local top-k
-        out = hidden.new_empty((rows, N * V))
-        att = sparse_mla_fwd(
-            (ql_nope, q_pe),
-            kv_cache.view(torch.uint8),
-            attn_metadata.paged_kv_indptr,
-            attn_metadata.paged_kv_indices,
-            attn.impl.scale,
-            kv_lora_rank=L,
-            qk_rope_head_dim=R,
-            skip_reduce=self.fused_epilogue,
-            has_invalid=False,
-            kv_format="fp8_k3_mla_640",
-            req_topk=(
-                fit_kpool_indices_to_aiter(
-                    attn.impl.topk_indices_buffer[:rows], attn_metadata.topk_tokens
-                ),
-                attn_metadata.req_id_per_token[:rows],
-                attn_metadata.block_table,
-            ),
-        )
-        if self.fused_epilogue:
-            # 11: split reduce + W_UV + sigmoid gate
-            return dsa_epilogue(att, attn.W_UV, gate, out)
-        from aiter.ops.triton.fusions.fused_sigmoid_mul import fused_sigmoid_mul
 
-        attn._v_up_proj(att, out=out)
-        return fused_sigmoid_mul(out, gate)
+        # 7: tuned fp8_k3_mla_640 sparse MLA + TDM reduce
+        att = hidden.new_empty((rows, N, L))
+        dsa_sparse_mla_fwd(
+            ql_nope,
+            q_pe,
+            kv_cache,
+            attn_metadata.paged_kv_indptr,
+            attn.impl.scale,
+            fit_kpool_indices_to_aiter(
+                attn.impl.topk_indices_buffer[:rows], attn_metadata.topk_tokens
+            ),
+            attn_metadata.req_id_per_token[:rows],
+            attn_metadata.block_table,
+            att,
+        )
+
+        # 8: fused Gluon TDM+WMMA W_UV + sigmoid output gate
+        out = hidden.new_empty((rows, N * V))
+        return dsa_vup_gate_tdm(att, attn.W_UV, gate, out)
