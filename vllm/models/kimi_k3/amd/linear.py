@@ -537,8 +537,109 @@ class KimiMoE(nn.Module):
                     param.data.zero_()
         self.merged_front_weight: torch.Tensor | None = None
         self._merged_front_gluon = False
+        self._mono_max_tokens = 0
+
+    def _maybe_init_monokernel(self) -> None:
+        from vllm.platforms.rocm import on_gfx1250
+
+        kcfg = get_current_vllm_config().kernel_config
+        runner, shared = self.experts, self.shared_experts
+        if (
+            not (on_gfx1250() and kcfg.rocm_latent_moe_monokernel)
+            or envs.VLLM_BATCH_INVARIANT
+            or not isinstance(runner, ROCmLatentMoERunner)
+            or shared is None
+            or self.routed_expert_down_proj is None
+            or self.routed_expert_norm is None
+            or self.routed_expert_up_proj is None
+            or not isinstance(shared.act_fn, SituAndMul)
+            or shared.act_fn.beta != 4.0
+            or shared.act_fn.linear_beta != 25.0
+            or runner.moe_config.is_lora_enabled
+            or runner.moe_config.is_sequence_parallel
+            or runner.moe_config.dp_size > 1
+            or runner.moe_config.pcp_size > 1
+            or runner.moe_config.ep_size > 1
+            or runner._fused_output_is_reduced
+        ):
+            return
+        linears = (
+            shared.gate_up_proj,
+            shared.down_proj,
+            self.gate,
+            self.routed_expert_down_proj,
+            self.routed_expert_up_proj,
+        )
+        if not all(
+            isinstance(ly.quant_method, UnquantizedLinearMethod)
+            and ly.weight.dtype == torch.bfloat16
+            and ly.weight.is_contiguous()
+            for ly in linears
+        ):
+            return
+        up_w = self.routed_expert_up_proj.weight
+        if not runner._up_proj_preshard:
+            if up_w.shape[0] < 1792:
+                return
+            up_w = up_w.narrow(0, 0, 1792)
+        if [
+            tuple(shared.gate_up_proj.weight.shape),
+            tuple(shared.down_proj.weight.shape),
+            tuple(self.gate.weight.shape),
+            tuple(self.routed_expert_down_proj.weight.shape),
+            tuple(up_w.shape),
+        ] != [
+            (3072, 7168),
+            (7168, 1536),
+            (896, 7168),
+            (3584, 7168),
+            (1792, 3584),
+        ]:
+            return
+        rexp = runner.routed_experts
+        w13 = getattr(rexp, "w13_weight", None)
+        w13_s = getattr(rexp, "w13_weight_scale", None)
+        w2 = getattr(rexp, "w2_weight", None)
+        w2_s = getattr(rexp, "w2_weight_scale", None)
+        if any(x is None for x in (w13, w13_s, w2, w2_s)):
+            return
+        from aiter.ops.triton.utils.shuffle import moe_weight_decode_view
+
+        gluon_weights = getattr(runner._quant_method.moe_kernel, "gluon_weights", None)
+        if gluon_weights is None:
+            gluon_weights = {
+                "w13": moe_weight_decode_view(w13),
+                "w13_scale": w13_s.view(torch.uint8).transpose(-1, -2),
+                "w2": moe_weight_decode_view(w2),
+                "w2_scale": w2_s.view(torch.uint8).transpose(-1, -2),
+            }
+        runner._mono_state = {
+            "w_sgu": shared.gate_up_proj.weight,
+            "w_sdown": shared.down_proj.weight,
+            "w_gate": self.gate.weight,
+            "b_gate": self.gate.e_score_correction_bias,
+            "w_down": self.routed_expert_down_proj.weight,
+            "w13": w13,
+            "s13": w13_s,
+            "w2": w2,
+            "s2": w2_s,
+            "gluon_weights": gluon_weights,
+            "w_lnorm": self.routed_expert_norm.weight,
+            "w_up": up_w,
+            "norm_eps": float(self.routed_expert_norm.variance_epsilon),
+            "mode": kcfg.rocm_latent_moe_monokernel_mode,
+            "full_max_m": kcfg.rocm_latent_moe_monokernel_full_max_tokens,
+            "split_norm": kcfg.rocm_latent_moe_monokernel_split_norm,
+        }
+        self._mono_max_tokens = kcfg.rocm_latent_moe_monokernel_max_tokens
+        init_logger(__name__).info_once(
+            "Kimi-K3.1 latent MoE monokernel enabled on gfx1250 (mode=%s, max_m=%d)",
+            kcfg.rocm_latent_moe_monokernel_mode,
+            self._mono_max_tokens,
+        )
 
     def process_weights_after_loading(self) -> None:
+        self._maybe_init_monokernel()
         from vllm.platforms.rocm import on_gfx950, on_gfx1250
 
         runner, shared = self.experts, self.shared_experts
@@ -649,6 +750,15 @@ class KimiMoE(nn.Module):
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         num_tokens, hidden_size = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_size)
+        if (
+            self._mono_max_tokens > 0
+            and 1 <= hidden_states.shape[0] <= self._mono_max_tokens
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.is_contiguous()
+        ):
+            runner = cast(ROCmLatentMoERunner, self.experts)
+            final_hidden_states = runner.forward_monokernel(hidden_states)
+            return final_hidden_states.view(num_tokens, hidden_size)
         if self.merged_front_weight is not None:
             runner = cast(ROCmLatentMoERunner, self.experts)
             final_hidden_states = runner.forward_merged_front(hidden_states)

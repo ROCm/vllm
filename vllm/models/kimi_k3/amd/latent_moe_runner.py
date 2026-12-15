@@ -87,6 +87,7 @@ class ROCmLatentMoERunner(MoERunner):
             )
         self._logged_sharded_tail = False
         self._quantized_routed_input: bool | None = None
+        self._mono_state: dict | None = None
         from vllm.platforms.rocm import on_gfx1250
 
         kernel_config = get_current_vllm_config().kernel_config
@@ -224,6 +225,14 @@ class ROCmLatentMoERunner(MoERunner):
             hidden_states, self._encode_layer_name(), self.moe_config.hidden_dim
         )
         result = self._shard_up_proj_tail(fused_output, shared_output, None)
+        return self._maybe_add_zero_expert_output(result)
+
+    def forward_monokernel(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        import vllm.models.kimi_k3.amd.ops.latent_moe_mono_gfx1250  # noqa: F401
+
+        result = torch.ops.vllm.kimi_k3_latent_moe_mono(
+            hidden_states, self._encode_layer_name()
+        )
         return self._maybe_add_zero_expert_output(result)
 
 
