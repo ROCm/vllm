@@ -80,6 +80,19 @@ class KimiK3MultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             and self.indexer is None
         )
         self._w_fold: torch.Tensor | None = None
+        # gfx1250 Kimi-K3.1 DSA decode chain of fused launches (opt-in)
+        self._dsa_mono = None
+        kcfg = get_current_vllm_config().kernel_config
+        if self.indexer is not None and kcfg.rocm_dsa_decode_monokernel:
+            from .dsa_mono import KimiK3DSADecodeMono
+
+            if KimiK3DSADecodeMono.supported(self):
+                self._dsa_mono = KimiK3DSADecodeMono(
+                    self,
+                    kcfg.rocm_dsa_decode_monokernel_merged_gemm,
+                    kcfg.rocm_dsa_decode_monokernel_fused_topk,
+                    kcfg.rocm_dsa_decode_monokernel_fused_epilogue,
+                )
 
     def _fused_qk_prep_supported(self) -> bool:
         attn = self.mla_attn
@@ -198,6 +211,8 @@ class KimiK3MultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
     def process_weights_after_loading(self) -> None:
         if self._fold_qb_uk:
             self._build_w_fold()
+        if self._dsa_mono is not None:
+            self._dsa_mono.build_weights()
 
     def _fused_decode(
         self,
@@ -329,6 +344,15 @@ class KimiK3MultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             else hidden_states.shape[0]
         )
         gate = None
+
+        if (
+            self._dsa_mono is not None
+            and llama_4_scaling is None
+            and isinstance(hidden_states, torch.Tensor)
+        ):
+            mono_out = self._dsa_mono.forward(hidden_states)
+            if mono_out is not None:  # decode-only step: gate already applied
+                return mono_out if skip_o_proj else self.o_proj(mono_out)[0]
 
         if self.q_lora_rank is not None:
             assert self.fused_qkv_a_proj is not None, (

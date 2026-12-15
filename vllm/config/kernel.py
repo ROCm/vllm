@@ -404,6 +404,28 @@ class KernelConfig:
     at DCP1, and on the paged MXFP4 indexer's dense decode, the indices come
     back in ascending order with smallest-index ties."""
 
+    rocm_dsa_decode_monokernel: bool = False
+    """If True, on gfx1250 a Kimi-K3.1 DSA layer runs decode-only steps of up to
+    64 rows with the indexer prologue and the MLA KV-cache write as one launch
+    (same bytes) and the request-local top-k mapped inside the sparse attention
+    kernel. Outputs are unchanged. Any other step keeps the production path."""
+
+    rocm_dsa_decode_monokernel_fused_topk: bool = False
+    """With rocm_dsa_decode_monokernel, run the decode top-k as one Gluon launch
+    (same indices as rocm_gluon_decode_topk). Measured slower than aiter's two
+    launches at 8 rows: for experiments only."""
+
+    rocm_dsa_decode_monokernel_fused_epilogue: bool = False
+    """With rocm_dsa_decode_monokernel, run the sparse-attention split reduce,
+    the W_UV up-projection and the output gate as one launch. Outputs differ at
+    bf16 rounding level. Not yet measured faster: for experiments only."""
+
+    rocm_dsa_decode_monokernel_merged_gemm: bool = False
+    """With rocm_dsa_decode_monokernel, also run the DSA projections as two
+    merged GEMMs ([qkv_a + gate | wkv_index], [q_b | wq_index]). Their fp32
+    accumulation order differs from the separately tuned GEMMs, which changes
+    cache bytes and top-k picks near the k-th score: for experiments only."""
+
     rocm_fused_ar_attn_res: bool = False
     """If True, on gfx1250 the Kimi-K3 attention o_proj and routed-MoE TP
     all-reduces run fused with the AttnRes that consumes them (aiter's Lamport
