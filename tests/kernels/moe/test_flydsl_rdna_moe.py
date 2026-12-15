@@ -42,9 +42,7 @@ from vllm.v1.worker.workspace import init_workspace_manager
 AITER_RDNA = WNA16MoEBackend.AITER_RDNA
 
 
-def _select(
-    hidden: int, group_size: int, has_bias: bool = False
-) -> WNA16MoEBackend:
+def _select(hidden: int, group_size: int, has_bias: bool = False) -> WNA16MoEBackend:
     args = QuantizationArgs(
         num_bits=4, type="int", symmetric=True, strategy="group", group_size=group_size
     )
@@ -245,7 +243,7 @@ def test_aiter_rdna_experts(
     AiterRdnaWNA16Experts match dequantize-then-matmul, on the path for up to
     5 tokens and on the grouped path above.
 
-    ``pad`` rows follow the real ones like CUDA-graph padding with
+    `pad` rows follow the real ones like CUDA-graph padding with
     VLLM_MOE_SKIP_PADDING: expert ids -1, weights 0 and NaN activations. They
     must not change the real rows and come out as zeros."""
     _check_experts(m, group_size, make_weights, pad, dtype=dtype)
@@ -273,7 +271,7 @@ def test_aiter_rdna_experts_top1_and_chunks(
     chunk: int | None,
 ):
     """Routing weights applied to the input (Llama 4), and batches split into
-    chunks of ``chunk`` tokens to keep AITER's intermediates below 2 GiB."""
+    chunks of `chunk` tokens to keep AITER's intermediates below 2 GiB."""
     if chunk is not None:
         # Bytes of one token's widest intermediate: top_k rows of 2 N = 256.
         per_token = topk * 256 * 2

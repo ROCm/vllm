@@ -1736,10 +1736,10 @@ def _process_weights_aiter_rdna(
 ) -> tuple:
     """Repack N-first int4 weights for AITER's FlyDSL RDNA kernel.
 
-    Weights are ``[E, N, K // 2]`` uint8 or ``[E, N, K // 8]`` int32 with the
+    Weights are `[E, N, K // 2]` uint8 or `[E, N, K // 8]` int32 with the
     nibbles of a row in little-endian order, zero points are uint8
-    ``[E, N // 2, K // gs]`` (symmetric when absent), and scales are
-    ``[E, N, K // gs]``. The zero points are folded into the returned scale
+    `[E, N // 2, K // gs]` (symmetric when absent), and scales are
+    `[E, N, K // gs]`. The zero points are folded into the returned scale
     coefficients. When the kernel applies the activation, the w13 outputs are
     reordered so that a tile holds gate columns and their up columns.
     """

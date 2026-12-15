@@ -39,7 +39,7 @@ _MAX_SPAN_BYTES = 2**31
 
 @functools.cache
 def aiter_rdna_moe() -> ModuleType | None:
-    """``aiter.ops.flydsl.moe_w4a16_rdna``, or None when it is not importable."""
+    """`aiter.ops.flydsl.moe_w4a16_rdna`, or None when it is not importable."""
     try:
         from aiter.ops.flydsl import moe_w4a16_rdna
     except Exception as e:
@@ -53,10 +53,10 @@ def aiter_rdna_moe() -> ModuleType | None:
 def _flydsl_moe_scope(
     x: torch.Tensor, ids: torch.Tensor, N: int, E: int, group_size: int, block_m: int
 ) -> AbstractContextManager:
-    """Profiler scope around one ``flydsl_rdna_moe`` call, with the routing the
-    roofline tool cannot get from the trace: ``valid_blocks`` (blocks of
-    ``block_m`` rows the grouped kernel computes), ``n_routed`` (routes with an
-    expert) and ``experts`` (distinct experts read). They cost a device->host
+    """Profiler scope around one `flydsl_rdna_moe` call, with the routing the
+    roofline tool cannot get from the trace: `valid_blocks` (blocks of
+    `block_m` rows the grouped kernel computes), `n_routed` (routes with an
+    expert) and `experts` (distinct experts read). They cost a device->host
     sync, so only when profiler scopes are enabled and not during CUDA-graph
     capture, which cannot sync."""
     if not v1_utils.profiler_scopes_enabled() or (
@@ -95,17 +95,17 @@ def rdna_moe() -> ModuleType:
 
 
 def fuses_silu_mul(moe_config: FusedMoEConfig) -> bool:
-    """Whether GEMM1 applies the activation itself; ``w1`` is then packed in
-    ``gate_up_tile_order``."""
+    """Whether GEMM1 applies the activation itself; `w1` is then packed in
+    `gate_up_tile_order`."""
     return moe_config.activation == MoEActivation.SILU and (
         moe_config.swiglu_limit is None
     )
 
 
 class AiterRdnaWNA16Experts(mk.FusedMoEExpertsModular):
-    """W4A16 experts backed by AITER's ``flydsl_rdna_moe`` (gfx115x).
+    """W4A16 experts backed by AITER's `flydsl_rdna_moe` (gfx115x).
 
-    ``w1`` / ``w2`` and their scales are in the ``pack_w4a16_weights`` layout;
+    `w1` / `w2` and their scales are in the `pack_w4a16_weights` layout;
     zero points are folded into the scale coefficients.
     """
 
