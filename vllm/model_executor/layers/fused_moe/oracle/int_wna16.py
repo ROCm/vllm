@@ -309,6 +309,8 @@ def _backend_incompatibility_reason(
             return "only 4-bit weights with a group size multiple of 16 are supported"
         if moe_config.in_dtype not in (torch.bfloat16, torch.float16):
             return "only bfloat16 and float16 activations are supported"
+        if moe_config.has_bias:
+            return "expert bias is not supported"
         if moe_config.moe_parallel_config.use_ep:
             return "expert parallelism is not supported"
         if moe_config.num_experts > 1024:

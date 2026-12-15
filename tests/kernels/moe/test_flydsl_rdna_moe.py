@@ -4,6 +4,7 @@
 checkpoint weights through the repacking and the experts. The kernels
 themselves are tested in AITER."""
 
+import dataclasses
 import types
 
 import pytest
@@ -41,7 +42,9 @@ from vllm.v1.worker.workspace import init_workspace_manager
 AITER_RDNA = WNA16MoEBackend.AITER_RDNA
 
 
-def _select(hidden: int, group_size: int) -> WNA16MoEBackend:
+def _select(
+    hidden: int, group_size: int, has_bias: bool = False
+) -> WNA16MoEBackend:
     args = QuantizationArgs(
         num_bits=4, type="int", symmetric=True, strategy="group", group_size=group_size
     )
@@ -49,6 +52,7 @@ def _select(hidden: int, group_size: int) -> WNA16MoEBackend:
     moe = make_dummy_moe_config(
         num_experts=8, experts_per_token=2, hidden_dim=hidden, intermediate_size=256
     )
+    moe = dataclasses.replace(moe, has_bias=has_bias)
     return select_wna16_moe_backend(moe, key, args, False, False)[0]
 
 
@@ -77,6 +81,8 @@ def test_aiter_rdna_is_the_default(group_size: int):
     if group_size == 32:
         # Not a multiple of the 64-column tile.
         assert _select(544, group_size) != AITER_RDNA
+    # The kernels have no bias input.
+    assert _select(512, group_size, has_bias=True) != AITER_RDNA
 
 
 @pytest.mark.skipif(not _on_gfx115x(), reason="needs gfx115x")
