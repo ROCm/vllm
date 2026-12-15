@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, cast
 import torch
 
 from vllm import envs
+from vllm.distributed import get_dcp_group
 from vllm.forward_context import get_forward_context, in_piecewise_cudagraph
 from vllm.model_executor.layers.attention.attention import get_attention_context
 from vllm.model_executor.layers.linear import (
@@ -191,21 +192,37 @@ def _mid_gemm_cfg(M: int) -> dict:
     )
 
 
-def _smla_k3_plan(num_queries: int, num_heads: int) -> tuple[int, int, int] | None:
-    """Tuned (BLOCK_H, kv_splits, num_warps) for K3.1 24-head fp8_k3_mla_640."""
-    if num_heads != 24:
-        return None
-    if num_queries <= 4:
-        return (16, 32, 2)
-    if num_queries <= 16:
-        return (16, 16, 2)
-    if num_queries <= 24:
-        return (16, 16, 1)
-    if num_queries <= 32:
-        return (16, 8, 2)
-    if num_queries <= 64:
-        return (16, 8, 1)
-    return (16, 4, 1)
+def _smla_k3_plan(
+    num_queries: int, num_heads: int, keys_per_row: int = 2048
+) -> tuple[int, int, int] | None:
+    """Tuned (BLOCK_H, kv_splits, num_warps) for K3.1 fp8_k3_mla_640."""
+    if num_heads == 24 and keys_per_row >= 512:
+        if num_queries <= 4:
+            return (16, 32, 2)
+        if num_queries <= 16:
+            return (16, 16, 2)
+        if num_queries <= 24:
+            return (16, 16, 1)
+        if num_queries <= 32:
+            return (16, 8, 2)
+        if num_queries <= 64:
+            return (16, 8, 1)
+        return (16, 4, 1)
+    if num_heads == 96 and keys_per_row >= 256:
+        if num_queries <= 4:
+            return (16, 8, 2)
+        if num_queries <= 8:
+            return (16, 8, 1)
+        if num_queries <= 12:
+            return (16, 4, 1)
+        if num_queries <= 16:
+            return (16, 4, 2)
+        if num_queries <= 32:
+            return (16, 2, 1)
+        if num_queries <= 64:
+            return (16, 1, 2)
+        return (32, 1, 2)
+    return None
 
 
 def dsa_sparse_mla_fwd(
@@ -218,8 +235,12 @@ def dsa_sparse_mla_fwd(
     req_id: torch.Tensor,
     block_table: torch.Tensor,
     out: torch.Tensor,
-) -> torch.Tensor:
-    """Tuned fp8_k3_mla_640 sparse MLA decode using BLOCK_H=16 and pow-2 splits."""
+    return_lse: bool = False,
+    keys_per_row: int = 2048,
+    req_topk: bool = True,
+    plan_override: tuple[int, int, int] | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Tuned fp8_k3_mla_640 sparse MLA decode (DCP1 H=24 & DCP4 H=96, optional LSE)."""
     from aiter.ops.triton._gluon_kernels.gfx1250.attention.pa_decode_sparse import (
         _pa_decode_sparse_reduce as _pa_decode_sparse_reduce_gfx1250,
     )
@@ -238,61 +259,105 @@ def dsa_sparse_mla_fwd(
     )
 
     num_queries, num_heads, nope = q_nope.shape
-    plan = _smla_k3_plan(num_queries, num_heads)
-    if plan is None or nope != K3_MLA_640_NOPE or topk.shape[1] < 512:
-        return sparse_mla_fwd(
+    plan = (
+        plan_override
+        if plan_override is not None
+        else _smla_k3_plan(num_queries, num_heads, keys_per_row)
+    )
+    if plan is None or nope != K3_MLA_640_NOPE or (req_topk and topk.shape[1] < 512):
+        kv_in = kv_cache.view(torch.uint8)
+        if not req_topk:
+            from vllm.v1.attention.backends.mla.sparse_utils import flat_kv_row_view
+
+            kv_in = flat_kv_row_view(kv_cache, kv_cache.shape[1])[0].view(torch.uint8)
+            kv_in = kv_in.unsqueeze(1)
+        res = sparse_mla_fwd(
             (q_nope, q_pe),
-            kv_cache.view(torch.uint8),
+            kv_in,
             kv_indptr,
-            kv_indptr,
+            kv_indptr if req_topk else topk,
             scale,
             kv_lora_rank=nope,
             qk_rope_head_dim=q_pe.shape[2],
             has_invalid=False,
+            return_lse=return_lse,
             kv_format="fp8_k3_mla_640",
-            req_topk=(topk, req_id, block_table),
+            keys_per_row=keys_per_row,
+            req_topk=(topk, req_id, block_table) if req_topk else None,
             out=out,
-        )[0]
+        )
+        return (res[0], res[1]) if return_lse else res[0]
 
     block_h, kv_splits, num_warps = plan
-    cache = _k3_mla_640_cache(kv_cache.view(torch.uint8), "kv_buffer")
-    num_blocks, block_size, _ = cache.shape
-    blk_rows = cache.stride(0) // K3_MLA_640_REC
-    rows_total = (num_blocks - 1) * blk_rows + block_size
+    if req_topk:
+        cache = _k3_mla_640_cache(kv_cache.view(torch.uint8), "kv_buffer")
+        num_blocks, block_size, _ = cache.shape
+        blk_rows = cache.stride(0) // K3_MLA_640_REC
+        rows_total = (num_blocks - 1) * blk_rows + block_size
+        kv_indices_arg = topk
+        req_id_arg, bt_arg = req_id, block_table
+        bt_stride, max_blocks, topk_stride = (
+            block_table.stride(0),
+            block_table.shape[1],
+            topk.stride(0),
+        )
+    else:
+        from vllm.v1.attention.backends.mla.sparse_utils import flat_kv_row_view
+
+        flat_kv = flat_kv_row_view(kv_cache, kv_cache.shape[1])[0].view(torch.uint8)
+        cache = _k3_mla_640_cache(flat_kv.unsqueeze(1), "kv_buffer")
+        num_blocks, block_size, _ = cache.shape
+        blk_rows = cache.stride(0) // K3_MLA_640_REC
+        rows_total = (num_blocks - 1) * blk_rows + block_size
+        kv_indices_arg = topk
+        req_id_arg = bt_arg = kv_indptr
+        bt_stride = max_blocks = topk_stride = 0
+
     kv_nope = cache[..., :nope].view(torch.float8_e4m3fn)
     no_sink = _k3_no_sink(num_heads, q_nope.device)
+    lse = (
+        torch.empty((num_queries, num_heads), dtype=torch.float32, device=q_nope.device)
+        if return_lse
+        else None
+    )
 
     heads_blocks = -(-num_heads // block_h)
     h_padded = heads_blocks * block_h
-    s_pad = 1 << (kv_splits - 1).bit_length()
-    part_m = torch.empty(
-        (num_queries, s_pad, h_padded), dtype=torch.float32, device=q_nope.device
-    )
-    part_l = torch.empty_like(part_m)
-    part_acc = torch.empty(
-        (num_queries, s_pad, h_padded, nope), dtype=torch.float32, device=q_nope.device
-    )
-    pm_strides, pa_strides = part_m.stride(), part_acc.stride()
+    if kv_splits == 1:
+        part_m = part_l = part_acc = out
+        pm_strides, pa_strides = (0, 0, 0), (0, 0, 0, 0)
+    else:
+        s_pad = 1 << (kv_splits - 1).bit_length()
+        part_m = torch.empty(
+            (num_queries, s_pad, h_padded), dtype=torch.float32, device=q_nope.device
+        )
+        part_l = torch.empty_like(part_m)
+        part_acc = torch.empty(
+            (num_queries, s_pad, h_padded, nope),
+            dtype=torch.float32,
+            device=q_nope.device,
+        )
+        pm_strides, pa_strides = part_m.stride(), part_acc.stride()
 
     _pa_decode_sparse_fp8_gfx1250[(num_queries, heads_blocks, kv_splits)](
         q_nope,
         kv_nope,
-        topk,
+        kv_indices_arg,
         kv_indptr,
         part_m,
         part_l,
         part_acc,
         no_sink,
         out,
-        None,
+        lse if kv_splits == 1 else None,
         rows_total,
         blk_rows,
         num_blocks * block_size,
-        req_id,
-        block_table,
-        block_table.stride(0),
-        block_table.shape[1],
-        topk.stride(0),
+        req_id_arg,
+        bt_arg,
+        bt_stride,
+        max_blocks,
+        topk_stride,
         q_nope.stride(0),
         q_nope.stride(1),
         *pm_strides,
@@ -307,11 +372,11 @@ def dsa_sparse_mla_fwd(
         BLOCK_K=32,
         MAIN_BLOCK_SIZE=block_size,
         HAS_INVALID=False,
-        HAS_LSE=False,
+        HAS_LSE=return_lse and kv_splits == 1,
         NBUF=3,
         LAZY_TH=_K3_LAZY_TH,
         IDENT_ROWS=blk_rows == block_size,
-        REQ_TOPK=True,
+        REQ_TOPK=req_topk,
         num_warps=num_warps,
         q_pe_ptr=q_pe,
         qpe_stride_t=q_pe.stride(0),
@@ -320,6 +385,9 @@ def dsa_sparse_mla_fwd(
         waves_per_eu=1,
         num_ctas=1,
     )
+    if kv_splits == 1:
+        return (out, lse) if return_lse else out
+
     red_split = 2 if num_queries <= 16 else 1
     red_d = nope // red_split
     _pa_decode_sparse_reduce_gfx1250[(num_queries, num_heads, red_split)](
@@ -343,14 +411,14 @@ def dsa_sparse_mla_fwd(
         BLOCK_D=red_d,
         BLOCK_K=32,
         HAS_EXTRA=False,
-        lse_ptr=None,
-        HAS_LSE=False,
+        lse_ptr=lse,
+        HAS_LSE=return_lse,
         ALL_SPLITS=True,
         live_splits=kv_splits,
         num_warps=max(1, min(4 if s_pad >= 16 else 1, red_d // 32)),
         waves_per_eu=4,
     )
-    return out
+    return (out, lse) if return_lse else out
 
 
 class KimiK3DSADecodeMono:
@@ -373,11 +441,19 @@ class KimiK3DSADecodeMono:
             return False
         if envs.VLLM_BATCH_INVARIANT:
             return False
+        dcp_ws = attn.impl.dcp_world_size
+        dcp_ok = (
+            dcp_ws == 1 and idx.dcp_scores is None and attn.impl.fuse_req_topk
+        ) or (
+            dcp_ws in (2, 4, 8)
+            and idx.dcp_scores is not None
+            and attn.dcp_manager is not None
+            and attn.impl.can_return_lse_for_decode
+        )
         linears = (wrapper.fused_qkv_a_proj, wrapper.q_b_proj, idx.wq_index)
         return (
             idx.fp4_native
-            and idx.dcp_scores is None
-            and attn.impl.dcp_world_size == 1
+            and dcp_ok
             and idx.index_head_dim == 128
             and isinstance(idx.k_index_norm, KimiK3DSAIndexerKNorm)
             and isinstance(wrapper.fused_qkv_a_proj, KimiK3MergedQKVGateLinear)
@@ -392,7 +468,6 @@ class KimiK3DSADecodeMono:
             and wrapper.qk_rope_head_dim == 64
             and attn.kv_cache_dtype == "fp8_k3_mla_640"
             and attn.use_aiter_bf16_bmm
-            and attn.impl.fuse_req_topk
             and attn.impl.sinks is None
             and not attn.use_pcp
             and attn.hisparse_cache is None
@@ -436,6 +511,9 @@ class KimiK3DSADecodeMono:
             or not isinstance(metadata, dict)
             or kv_cache.numel() == 0
             or attn_metadata.num_actual_tokens != attn_metadata.num_decode_tokens
+            or attn_metadata.num_actual_tokens != rows
+            or attn_metadata.num_prefills != 0
+            or getattr(attn_metadata, "shardq", None) is not None
             or attn_metadata.block_size & (attn_metadata.block_size - 1)
             or in_piecewise_cudagraph()
             or hidden.dtype != torch.bfloat16
@@ -525,11 +603,18 @@ class KimiK3DSADecodeMono:
             slot_mapping.flatten().to(torch.int64),
         )
 
-        # 5: fused zero-logits-HBM MXFP4 logits + exact top-2048
+        # 5: fused zero-logits-HBM MXFP4 logits + exact top-2048 (+ values for DCP)
+        dcp_ws = attn.impl.dcp_world_size
         batch = decode.decode_lens.shape[0]
         next_n = rows // batch
-        logits_width = dcp_decode_logits_width(idx.max_model_len, 1, 1)
+        cp_interleave = idx.cp_interleave if dcp_ws > 1 else 1
+        logits_width = dcp_decode_logits_width(idx.max_model_len, dcp_ws, cp_interleave)
         topk = idx.topk_indices_buffer[:rows, : idx.topk_tokens]
+        dcp_scores = (
+            idx.dcp_scores[:rows, : idx.topk_tokens]
+            if dcp_ws > 1 and idx.dcp_scores is not None
+            else None
+        )
         q_idx = payload.reshape(batch, next_n, H, D // 2)
         qs_idx = scales.reshape(batch, next_n, H, 4)
         bt = decode.block_table
@@ -550,7 +635,7 @@ class KimiK3DSADecodeMono:
             and idx.topk_tokens == 2048
             and idx.k_cache.kv_cache.shape[1] == 64
             and q_idx.shape[1] <= 8
-            and logits_width > 16384
+            and (logits_width > 0 if dcp_ws > 1 else logits_width > 16384)
         )
         if can_fuse_lt:
             dsa_mxfp4_logits_topk(
@@ -563,6 +648,7 @@ class KimiK3DSADecodeMono:
                 logits_width,
                 topk,
                 k=idx.topk_tokens,
+                out_values=dcp_scores,
             )
         else:
             from aiter.ops.triton.topk_decode import top_k_per_row_decode_gluon
@@ -576,29 +662,134 @@ class KimiK3DSADecodeMono:
                 logits_width,
             )
             top_k_per_row_decode_gluon(
-                logits, 1, decode.seq_lens.reshape(-1), topk, idx.topk_tokens
+                logits,
+                1,
+                decode.seq_lens.reshape(-1),
+                topk,
+                idx.topk_tokens,
+                values=dcp_scores,
             )
 
-        # 6: absorb W_UK into q_nope
         q_nope, q_pe = q.split([P, R], dim=-1)
-        ql_nope = q.new_empty((rows, N, L))
-        attn._bf16_bmm(q_nope.transpose(0, 1), attn.W_UK_T, ql_nope.transpose(0, 1))
+        if dcp_ws == 1:
+            # 6: absorb W_UK into q_nope
+            ql_nope = q.new_empty((rows, N, L))
+            attn._bf16_bmm(q_nope.transpose(0, 1), attn.W_UK_T, ql_nope.transpose(0, 1))
 
-        # 7: tuned fp8_k3_mla_640 sparse MLA + TDM reduce
-        att = hidden.new_empty((rows, N, L))
-        dsa_sparse_mla_fwd(
-            ql_nope,
-            q_pe,
-            kv_cache,
-            attn_metadata.paged_kv_indptr,
-            attn.impl.scale,
-            fit_kpool_indices_to_aiter(
-                attn.impl.topk_indices_buffer[:rows], attn_metadata.topk_tokens
-            ),
-            attn_metadata.req_id_per_token[:rows],
-            attn_metadata.block_table,
-            att,
-        )
+            # 7: tuned fp8_k3_mla_640 sparse MLA + TDM reduce
+            att = hidden.new_empty((rows, N, L))
+            dsa_sparse_mla_fwd(
+                ql_nope,
+                q_pe,
+                kv_cache,
+                attn_metadata.paged_kv_indptr,
+                attn.impl.scale,
+                fit_kpool_indices_to_aiter(
+                    attn.impl.topk_indices_buffer[:rows], attn_metadata.topk_tokens
+                ),
+                attn_metadata.req_id_per_token[:rows],
+                attn_metadata.block_table,
+                att,
+            )
+        else:
+            from .ops.dsa_mono_dcp import (
+                dsa_correct_attn_out_hm,
+                dsa_dcp_merge_scores,
+                dsa_mask_empty_shards_,
+                dsa_q_ag_unpack,
+            )
+
+            assert dcp_scores is not None
+            dcp_group = get_dcp_group()
+            dcp_mgr = attn.dcp_manager
+            assert dcp_mgr is not None
+
+            # 5b: DCP score dim=0 all-gather + fused Gluon owned-slot selection
+            from vllm.v1.attention.backends.mla.sparse_utils import flat_kv_row_view
+
+            scores_rm = (
+                dcp_group.all_gather(dcp_scores.view(torch.int32), dim=0)
+                .view(torch.float32)
+                .view(dcp_ws, rows, idx.topk_tokens)
+            )
+            _, blk_stride_rows = flat_kv_row_view(kv_cache, attn_metadata.block_size)
+            packed_slots, kv_indptr = dsa_dcp_merge_scores(
+                scores_rm,
+                topk,
+                attn_metadata.req_id_per_token[:rows],
+                attn_metadata.block_table,
+                attn.impl.dcp_rank,
+                attn_metadata.block_size,
+                blk_stride_rows,
+            )
+
+            # 6: in-place W_UK absorb into [M, N, L+R] + DCP query all-gather
+            mqa_q_local = q.new_empty((rows, N, L + R))
+            attn._bf16_bmm(
+                q_nope.transpose(0, 1),
+                attn.W_UK_T,
+                mqa_q_local[..., :L].transpose(0, 1),
+            )
+            mqa_q_local[..., L:].copy_(q_pe)
+            if (
+                dcp_mgr.direct_query_gather_max_tokens == 0
+                and dcp_mgr.query_storage_heads is None
+            ):
+                q_ag = dcp_group.all_gather(mqa_q_local, dim=0).view(
+                    dcp_ws, rows, N, L + R
+                )
+                mqa_q = dsa_q_ag_unpack(q_ag)
+            else:
+                assert dcp_mgr.query_gather is not None
+                mqa_q = dcp_mgr.query_gather(mqa_q_local)
+
+            # 7: tuned fp8_k3_mla_640 sparse MLA (H = dcp_ws * N, return_lse=True)
+            att_partial = hidden.new_empty((rows, dcp_ws * N, L))
+            att_partial, lse_partial = cast(
+                tuple[torch.Tensor, torch.Tensor],
+                dsa_sparse_mla_fwd(
+                    mqa_q[..., :L],
+                    mqa_q[..., L:],
+                    kv_cache,
+                    kv_indptr,
+                    attn.impl.scale,
+                    packed_slots,
+                    attn_metadata.req_id_per_token[:rows],
+                    attn_metadata.block_table,
+                    att_partial,
+                    return_lse=True,
+                    keys_per_row=-(-attn_metadata.topk_tokens // dcp_ws),
+                    req_topk=False,
+                ),
+            )
+
+            # 8a: DCP empty-shard mask + LSE combine + head reduce-scatter
+            decode_meta = attn_metadata.decode
+            seq_lens = (
+                decode_meta.seq_lens
+                if decode_meta is not None
+                else attn_metadata.seq_lens[: attn_metadata.num_decodes]
+            )
+            qsl = attn_metadata.query_start_loc[: attn_metadata.num_decodes + 1]
+            if not dcp_mgr.use_a2a:
+                dsa_mask_empty_shards_(lse_partial, seq_lens, qsl)
+                lses = dcp_group.all_gather(lse_partial, dim=0).view(
+                    dcp_ws, rows, dcp_ws * N
+                )
+                corr_hm = dsa_correct_attn_out_hm(
+                    att_partial,
+                    lses,
+                    attn.impl.dcp_rank,
+                    is_base_e=dcp_mgr.is_lse_base_on_e,
+                )
+                att = dcp_group.reduce_scatter(corr_hm, dim=0).transpose(0, 1)
+            else:
+                att = dcp_mgr.combine(
+                    att_partial,
+                    lse_partial,
+                    seq_lens=seq_lens,
+                    query_start_loc=qsl,
+                )
 
         # 8: fused Gluon TDM+WMMA W_UV + sigmoid output gate
         out = hidden.new_empty((rows, N * V))

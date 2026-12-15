@@ -299,6 +299,8 @@ def _dsa_mxfp4_logits_filter_kernel(
     q_scale_ptr,  # uint8 [B * NEXT_N, 32, 4]
     scr_ptr,  # int64 single scratch: slot_buf | ovf_buf
     tab_ptr,  # int32 [cap_rows, GMAX + 2]
+    val_ptr,  # fp32 [M, K] (only written if HAS_VALS and 0 < row_ctx <= K)
+    val_stride0: gl.int32,
     o_ovf: gl.int32,
     stride_q_b: gl.int32,
     stride_blk: gl.int32,
@@ -319,6 +321,7 @@ def _dsa_mxfp4_logits_filter_kernel(
     GMAX: gl.constexpr,
     NSL: gl.constexpr,
     OVF_CAP: gl.constexpr,
+    HAS_VALS: gl.constexpr = False,
 ):
     """Single keep_m (kx >= T) filter: 0 atomics, 0 extra LDS, 0 extra barriers."""
     H: gl.constexpr = 32
@@ -376,8 +379,12 @@ def _dsa_mxfp4_logits_filter_kernel(
     else:
         ctx = gl.load(ctx_ptr + b)
     ctx = gl.minimum(gl.maximum(ctx, 0), max_model_len)
-    if ctx <= K:
-        return
+    if HAS_VALS:
+        if ctx <= 0:
+            return
+    else:
+        if ctx <= K:
+            return
 
     n_tiles = gl.cdiv(ctx, PAGE)
     tiles_per_split = gl.cdiv(n_tiles, num_kv_splits)
@@ -427,6 +434,8 @@ def _dsa_mxfp4_logits_filter_kernel(
                 gl.maximum(ctx - NEXT_N + r_clamped + 1, 0), max_model_len
             )
         row_live_2d = (real_row & (row_ctx > K)) & (c_idx >= 0)
+        if HAS_VALS:
+            row_short_2d = (real_row & (row_ctx > 0) & (row_ctx <= K)) & (c_idx >= 0)
         row_ctx_2d = row_ctx + ones_2d
         row_t_2d = gl.load(tab_ptr + tab_off_2d + GMAX).to(gl.uint32, bitcast=True)
 
@@ -501,6 +510,10 @@ def _dsa_mxfp4_logits_filter_kernel(
                     mask=keep_m & (gp - share < OVF_CAP),
                 )
                 local_cnt = local_cnt + cnt_k
+                if HAS_VALS:
+                    short_m = row_short_2d & (kidx < row_ctx_2d)
+                    v_off = gl.where(short_m, g_row_2d * val_stride0 + kidx, 0)
+                    gl.amd.gfx1250.buffer_store(val, val_ptr, v_off, mask=short_m)
         gl.amd.gfx1250.tdm.async_wait(0)
 
     is_l0 = real_row & (c_idx == 0)
@@ -513,8 +526,10 @@ def _dsa_topk_select_splits_kernel(
     tab_ptr,  # int32 [cap_rows, GMAX + 2]
     ctx_ptr,  # int32 [B * NEXT_N] or [B]
     out_ptr,  # int32 [M, K]
+    val_ptr,  # fp32 [M, K] (used iff HAS_VALS)
     o_ovf: gl.int32,
     out_stride0: gl.int64,
+    val_stride0: gl.int64,
     max_model_len: gl.int32,
     G: gl.int32,
     ls_shift: gl.int32,
@@ -526,6 +541,7 @@ def _dsa_topk_select_splits_kernel(
     OVF_CAP: gl.constexpr,
     CAP: gl.constexpr,
     num_warps: gl.constexpr,
+    HAS_VALS: gl.constexpr = False,
 ):
     """1 CTA/row (32 warps, 0 spills): exact ascending top-K from split slots."""
     W: gl.constexpr = num_warps
@@ -546,6 +562,10 @@ def _dsa_topk_select_splits_kernel(
     if L <= K:
         i = gl.arange(0, K, layout=LK)
         gl.amd.gfx1250.buffer_store(gl.where(i < L, i, -1), out_row, i)
+        if HAS_VALS:
+            val_row = val_ptr + r.to(gl.int64) * val_stride0
+            neg_inf = gl.full([K], float("-inf"), gl.float32, LK)
+            gl.amd.gfx1250.buffer_store(neg_inf, val_row, i, mask=i >= L)
         return
 
     tab_row = tab_ptr + r.to(gl.int64) * (GMAX + 2)
@@ -595,7 +615,8 @@ def _dsa_topk_select_splits_kernel(
             es = _cand_bsearch(
                 q, vs, tp, scr_ptr, soff, o_ovf_row, ls_shift, OVF_CAP, GMAX
             )
-        _select_cands(es, vs, T, hist, sm, out_row, out_row, K, False)
+        val_row = val_ptr + r.to(gl.int64) * val_stride0 if HAS_VALS else out_row
+        _select_cands(es, vs, T, hist, sm, out_row, val_row, K, HAS_VALS)
     else:
         tid_w = gl.arange(0, ROWS, layout=L1)
         gl.store(tab_row + GMAX + 1 + tid_w * 0, tid_w * 0 + 1, mask=tid_w == 0)
@@ -669,7 +690,9 @@ def _dsa_mxfp4_fallback_select_kernel(
     block_tables_ptr,  # int32 [B, max_blocks]
     tab_ptr,  # int32 [cap_rows, GMAX + 2]
     out_ptr,  # int32 [M, K]
+    val_ptr,  # fp32 [M, K] (used iff HAS_VALS)
     out_stride0: gl.int64,
+    val_stride0: gl.int64,
     stride_q_b: gl.int32,
     stride_blk: gl.int32,
     stride_bt: gl.int32,
@@ -682,6 +705,7 @@ def _dsa_mxfp4_fallback_select_kernel(
     K: gl.constexpr,
     NUM_WARPS: gl.constexpr,
     GMAX: gl.constexpr,
+    HAS_VALS: gl.constexpr = False,
 ):
     """Exact on-device MXFP4 streaming radix fallback (2-inst exit if fb_flag==0)."""
     r = gl.program_id(0)
@@ -859,6 +883,11 @@ def _dsa_mxfp4_fallback_select_kernel(
         sel = ((c & 0xFFFF) != 0) | ((c > 0xFFFF) & (eb < neq))
         op_idx = ng + (ex & 0xFFFF) + gl.minimum(eb, neq)
         gl.amd.gfx1250.buffer_store(o, out_row, op_idx, mask=sel & (op_idx < K))
+        if HAS_VALS:
+            val_row = val_ptr + r.to(gl.int64) * val_stride0
+            gl.amd.gfx1250.buffer_store(
+                chunk_smem.load(LF), val_row, op_idx, mask=sel & (op_idx < K)
+            )
         tot = gl.sum(c, axis=0)
         ng += tot & 0xFFFF
         ne += tot >> 16
@@ -889,6 +918,7 @@ def dsa_mxfp4_logits_topk(
     k: int = 2048,
     pages_per_warp: int = 2,
     target_programs: int = 1024,
+    out_values: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Zero-atomic fused paged MXFP4 indexer logits + exact ascending top-2048."""
     batch, next_n, num_heads, head_bytes = q.shape
@@ -899,6 +929,11 @@ def dsa_mxfp4_logits_topk(
     assert indices.shape[0] >= rows and indices.shape[1] >= k and indices.stride(1) == 1
     assert q.is_cuda and q_scale.is_cuda and kv_cache.is_cuda and weights.is_cuda
     assert context_lens.is_cuda and block_tables.is_cuda and indices.is_cuda
+    has_vals = out_values is not None
+    if out_values is not None:
+        assert out_values.is_cuda and out_values.dtype == torch.float32
+        assert out_values.shape[0] >= rows and out_values.shape[1] >= k
+        assert out_values.stride(1) == 1 and rows * out_values.stride(0) < (1 << 31)
 
     cache = kv_cache.reshape(num_blocks, -1)
     ctx = context_lens.reshape(-1)
@@ -908,7 +943,9 @@ def dsa_mxfp4_logits_topk(
     ls_shift = (NSL // splits).bit_length() - 1
     scr, tab, _nr, _nb, o_ovf = _get_scratch(q.device, rows, splits)
 
-    ptrs = (q, q_scale, cache, weights, ctx, block_tables, indices, scr, tab)
+    val_arg = out_values if out_values is not None else weights
+    val_s0 = out_values.stride(0) if out_values is not None else 0
+    ptrs = (q, q_scale, cache, weights, ctx, block_tables, indices, scr, tab, val_arg)
     assert all(t.data_ptr() != 0 for t in ptrs), "null device pointer"
 
     _dsa_mxfp4_sample_thresh_kernel[(rows,)](
@@ -947,6 +984,8 @@ def dsa_mxfp4_logits_topk(
         q_scale,
         scr,
         tab,
+        val_arg,
+        val_s0,
         o_ovf,
         stride_q_b=q.stride(0),
         stride_blk=cache.stride(0),
@@ -967,6 +1006,7 @@ def dsa_mxfp4_logits_topk(
         GMAX=GMAX,
         NSL=NSL,
         OVF_CAP=OVF_CAP,
+        HAS_VALS=has_vals,
         num_warps=nw,
     )
 
@@ -975,8 +1015,10 @@ def dsa_mxfp4_logits_topk(
         tab,
         ctx,
         indices,
+        val_arg,
         o_ovf,
         indices.stride(0),
+        val_s0,
         max_model_len,
         splits,
         ls_shift,
@@ -988,6 +1030,7 @@ def dsa_mxfp4_logits_topk(
         OVF_CAP=OVF_CAP,
         CAP=CAP,
         num_warps=SEL_WARPS,
+        HAS_VALS=has_vals,
     )
 
     _dsa_mxfp4_fallback_select_kernel[(rows,)](
@@ -999,7 +1042,9 @@ def dsa_mxfp4_logits_topk(
         block_tables,
         tab,
         indices,
+        val_arg,
         out_stride0=indices.stride(0),
+        val_stride0=val_s0,
         stride_q_b=q.stride(0),
         stride_blk=cache.stride(0),
         stride_bt=block_tables.stride(0),
@@ -1012,6 +1057,7 @@ def dsa_mxfp4_logits_topk(
         K=k,
         NUM_WARPS=SAMPLE_WARPS,
         GMAX=GMAX,
+        HAS_VALS=has_vals,
         num_warps=SAMPLE_WARPS,
     )
     return indices, tab[:rows, GMAX + 1]

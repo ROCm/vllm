@@ -393,11 +393,13 @@ class KernelConfig:
 
     rocm_dsa_decode_monokernel: bool = False
     """If True, on gfx1250 a Kimi-K3.1 DSA layer runs decode-only steps of up to
-    128 rows with the fused monokernel chain: tuned merged front/mid GEMMs,
-    fused indexer prologue + fp8_k3_mla_640 KV pack, zero-logits-HBM fused
-    MXFP4 indexer logits + exact top-2048, tuned BLOCK_H=16 sparse MLA, and
-    fused Gluon TDM+WMMA W_UV + sigmoid output gate. Any other step (or
-    rows > 128) automatically falls back to the production path."""
+    128 rows (under DCP1 or DCP2/4/8) with the fused monokernel chain: tuned
+    merged front/mid GEMMs, fused indexer prologue + fp8_k3_mla_640 KV pack,
+    zero-logits-HBM fused MXFP4 indexer logits + exact top-2048 (with scores
+    under DCP and fused score-only DCP merge), tuned sparse MLA + 1-launch
+    empty-shard mask + head-major LSE combine, and fused Gluon TDM+WMMA W_UV +
+    sigmoid output gate. Any other step (or rows > 128) automatically falls back
+    to the production path."""
 
     rocm_fused_ar_attn_res: bool = False
     """If True, on gfx1250 the Kimi-K3 attention o_proj and routed-MoE TP
