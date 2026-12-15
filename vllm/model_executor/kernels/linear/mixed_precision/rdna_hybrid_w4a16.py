@@ -7,7 +7,9 @@ Routes based on the activation shape:
       HIP skinny GEMM (wvSplitK_int4_g)
   M >= MIN_DENSE_M[dtype]:  dense GEMM on a cached dequantized copy, when
       `KernelConfig.rdna_hybrid_w4a16_prefill_dequant` is "enable"
-  otherwise: Triton W4A16 fused dequant GEMM
+  otherwise: Triton W4A16 fused dequant GEMM; on gfx12, symmetric layers use a
+      variant that applies the scale and zero point once per K tile for the
+      tuned decode shapes and for M > 128
 
 Stores the weights ONCE as int8 [N, K//2] (ExLlama shuffle packed). Both
 paths read this single buffer: the HIP skinny kernel uses it directly, and
@@ -298,6 +300,172 @@ def _triton_w4a16_skinny_fmt_kernel(
     tl.store(c_ptrs, c, mask=mask_c)
 
 
+@triton.jit
+def _int4_pair_to_magic_x2(x, magic):
+    """`(x & 0x000F000F) | magic` in one `v_and_or_b32`.
+
+    Each 16-bit lane becomes the half-precision float 2^k + nibble: magic
+    0x43004300 gives bf16 128 + n, 0x64006400 gives fp16 1024 + n.
+    """
+    mask = tl.full(x.shape, 0x000F000F, tl.int32)
+    return tl.inline_asm_elementwise(
+        asm="v_and_or_b32 $0, $1, $2, $3",
+        constraints="=v,v,v,v",
+        args=[x, mask, magic],
+        dtype=tl.uint32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@triton.jit
+def _triton_w4a16_skinny_fmt_sym_kernel(
+    a_ptr,  # [M, K]  fp16/bf16 activations
+    b_ptr,  # [N, K//8]  int32 packed (ExLlama shuffle)
+    scales_ptr,  # [N, K//G]  fp16/bf16 scales
+    c_ptr,  # [M, N]
+    ws_ptr,  # [SPLIT_K, M, N] fp32 partials (split-K only)
+    cnt_ptr,  # [grid_m * grid_n] int32 arrival counters, all zero on entry/exit
+    asum_ptr,  # [M, K // BLOCK_K] fp32 per-tile activation row sums (ASUM_PRE)
+    M,
+    N,
+    K,
+    stride_sn,
+    stride_bn,
+    stride_am,
+    group_size,
+    ZP_BIAS: tl.constexpr,
+    IS_BF16: tl.constexpr,
+    EVEN_M: tl.constexpr,
+    EVEN_NK: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    ASUM_PRE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Symmetric W4A16 GEMM with the scale and zero point applied once per
+    (row, K tile) after the dot instead of per weight element.
+
+    The nibble pair (val[2p], val[2p+1]) of an ExLlama word is moved to bits
+    [0, 4) and [16, 20) by a shift and turned into two half-precision floats
+    `2^k + n` by one `v_and_or_b32`. They are exact, so the tile is
+    `sum_k a * (2^k + n)` in fp32 and its contribution is
+    `scale * (dot - (2^k + ZP_BIAS) * sum_k a)`. BLOCK_K never exceeds the
+    group size, so one scale covers the tile.
+
+    With SPLIT_K > 1 each split publishes its fp32 partial tile to ws_ptr and
+    the last split to arrive sums them and writes the output.
+    """
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    pid_k = tl.program_id(2)
+    offs_m = pid_m.to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    K8 = K // 8
+    # The host picks SPLIT_K so that it divides the K-tile count.
+    iters_per_split = tl.cdiv(K, BLOCK_K) // SPLIT_K
+    if IS_BF16:
+        magic = tl.full((BLOCK_N, BLOCK_K // 2), 0x43004300, tl.int32)
+        base = 128.0 + ZP_BIAS
+    else:
+        magic = tl.full((BLOCK_N, BLOCK_K // 2), 0x64006400, tl.int32)
+        base = 1024.0 + ZP_BIAS
+    shifts4 = (tl.arange(0, 4) * 4)[None, None, :]
+
+    accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for k_it in range(0, iters_per_split):
+        k_start = pid_k * iters_per_split + k_it
+        offs_k = k_start * BLOCK_K + tl.arange(0, BLOCK_K)
+        offs_k8 = k_start * (BLOCK_K // 8) + tl.arange(0, BLOCK_K // 8)
+        a_ptrs = a_ptr + offs_m[:, None] * stride_am + offs_k[None, :]
+        b_ptrs = b_ptr + offs_n[:, None] * stride_bn + offs_k8[None, :]
+        group_idx = (k_start * BLOCK_K) // group_size
+        s_ptrs = scales_ptr + offs_n * stride_sn + group_idx
+        if EVEN_NK:
+            scales = tl.load(s_ptrs)
+        else:
+            scales = tl.load(s_ptrs, mask=offs_n < N, other=1.0)
+        if EVEN_NK:
+            b_packed = tl.load(b_ptrs).to(tl.uint32, bitcast=True)
+        else:
+            mask_n = offs_n < N
+            b_packed = tl.load(
+                b_ptrs, mask=mask_n[:, None] & (offs_k8[None, :] < K8), other=0
+            ).to(tl.uint32, bitcast=True)
+        if EVEN_M and EVEN_NK:
+            a = tl.load(a_ptrs)
+        else:
+            a = tl.load(
+                a_ptrs,
+                mask=(offs_m[:, None] < M) & (offs_k[None, :] < K),
+                other=0.0,
+            )
+        # [BLOCK_N, BLOCK_K // 8, 4] -> one int32 per nibble pair, K order.
+        bp_shift = tl.reshape(
+            b_packed[:, :, None] >> shifts4, (BLOCK_N, BLOCK_K // 2)
+        ).to(tl.int32, bitcast=True)
+        pair = _int4_pair_to_magic_x2(bp_shift, magic)
+        if IS_BF16:
+            lo = (pair & 0xFFFF).to(tl.uint16).to(tl.bfloat16, bitcast=True)
+            hi = (pair >> 16).to(tl.uint16).to(tl.bfloat16, bitcast=True)
+        else:
+            lo = (pair & 0xFFFF).to(tl.uint16).to(tl.float16, bitcast=True)
+            hi = (pair >> 16).to(tl.uint16).to(tl.float16, bitcast=True)
+        b_raw = tl.interleave(lo, hi)
+        scales = scales.to(tl.float32)
+        t = tl.dot(a, tl.trans(b_raw), out_dtype=tl.float32)
+        if ASUM_PRE:
+            asum = tl.load(
+                asum_ptr + offs_m * (K // BLOCK_K) + k_start,
+                mask=offs_m < M,
+                other=0.0,
+            )
+        else:
+            asum = tl.sum(a.to(tl.float32), axis=1)
+        accumulator += (t - base * asum[:, None]) * scales[None, :]
+
+    if SPLIT_K == 1:
+        c = accumulator.to(c_ptr.type.element_ty)
+        c_ptrs = c_ptr + offs_m[:, None] * N + offs_n[None, :]
+        if EVEN_M and EVEN_NK:
+            tl.store(c_ptrs, c)
+        else:
+            tl.store(c_ptrs, c, mask=(offs_m[:, None] < M) & (offs_n[None, :] < N))
+    else:
+        c_off = offs_m[:, None] * N + offs_n[None, :]
+        c_mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
+        MN = M * N + tl.zeros((), dtype=tl.int64)  # M may be a constexpr 1
+        tl.store(ws_ptr + pid_k.to(tl.int64) * MN + c_off, accumulator, mask=c_mask)
+        cnt_idx = pid_m * tl.num_programs(1) + pid_n
+        prev = tl.atomic_add(cnt_ptr + cnt_idx, 1)
+        if prev == SPLIT_K - 1:
+            total = accumulator
+            for s in tl.static_range(SPLIT_K):
+                if s != pid_k:
+                    total += tl.load(ws_ptr + s * MN + c_off, mask=c_mask, other=0.0)
+            tl.store(c_ptr + c_off, total.to(c_ptr.type.element_ty), mask=c_mask)
+            # Leave the counter zeroed for the next call.
+            tl.store(cnt_ptr + cnt_idx, 0)
+
+
+@triton.jit
+def _asum_prep_kernel(
+    a_ptr,  # [M, K]
+    asum_ptr,  # [M, G] fp32 out: per-(row, K tile) sum of the activations
+    stride_am,
+    G: tl.constexpr,
+    GP: tl.constexpr,
+    GS: tl.constexpr,
+):
+    m = tl.program_id(0).to(tl.int64)
+    offs_g = tl.arange(0, GP)
+    offs_j = tl.arange(0, GS)
+    ptrs = a_ptr + m * stride_am + offs_g[:, None] * GS + offs_j[None, :]
+    a = tl.load(ptrs, mask=(offs_g[:, None] < G), other=0.0).to(tl.float32)
+    tl.store(asum_ptr + m * G + offs_g, tl.sum(a, axis=1), mask=offs_g < G)
+
+
 # Per-shape (group_size, K, N) -> (BLOCK_M, BLOCK_N, BLOCK_K, num_warps,
 # num_stages) tile-config overrides for prefill and selected decode-sized
 # batches (M <= 128). bf16 gfx1151 batches with 9 <= M <= 64 bypass these
@@ -443,6 +611,157 @@ def _select_skinny_gfx1151_config(
     return block_m, block_n, block_k, num_warps, num_stages, packed_dequant
 
 
+# Symmetric gfx12 kernel configs, (BLOCK_M, BLOCK_N, SPLIT_K, num_stages), for
+# decode-sized batches: (K, N) -> (config for M <= 16, config for 16 < M <= 32).
+# Swept on gfx1201 (Radeon AI PRO R9700) in bf16 at group size 128 over every
+# (BLOCK_M, BLOCK_N, SPLIT_K, num_stages) in {16, 32} x {16, 32, 64, 128} x
+# {1, 2, 4} x {1, 2}. An entry is kept only where it beats the generic kernel by
+# >= 5% at both M values swept per bucket (8 and 16, 24 and 32); other shapes
+# and None buckets keep the generic kernel. No single rule fits: wide tiles win
+# on some shapes and lose 1.5x on others. Re-run
+# benchmarks/kernels/benchmark_rdna_hybrid_w4a16_gemm.py after edits.
+_GFX12_SYM_DECODE_CONFIGS: dict[
+    tuple[int, int],
+    tuple[tuple[int, int, int, int] | None, tuple[int, int, int, int] | None],
+] = {
+    # Qwen3.8-27B
+    (5120, 14336): ((16, 128, 2, 2), (32, 128, 2, 2)),  # qkv_proj
+    (5120, 16384): ((16, 128, 2, 2), (32, 128, 2, 2)),  # in_proj_qkvz
+    (5120, 34816): ((16, 128, 1, 2), (32, 128, 1, 2)),  # gate_up_proj
+    (6144, 5120): ((16, 128, 2, 2), (32, 128, 2, 1)),  # o_proj, out_proj
+    (17408, 5120): ((32, 16, 1, 1), (32, 16, 1, 1)),  # down_proj
+    # Qwen3-14B
+    (5120, 7168): ((32, 16, 1, 1), (32, 16, 1, 1)),  # qkv_proj
+    (5120, 5120): ((32, 16, 1, 1), (32, 16, 1, 1)),  # o_proj
+    # Qwen3-8B, Llama-3.1-8B
+    (4096, 6144): ((16, 64, 4, 2), (32, 64, 4, 1)),  # qkv_proj
+    (4096, 4096): ((16, 64, 4, 2), (32, 64, 4, 2)),  # o_proj
+    (4096, 24576): ((16, 16, 2, 1), (32, 16, 1, 1)),  # gate_up_proj
+    (4096, 28672): ((16, 16, 2, 1), (32, 16, 1, 1)),  # gate_up_proj
+    (12288, 4096): ((16, 128, 4, 1), (32, 64, 4, 2)),  # down_proj
+    (14336, 4096): ((16, 64, 4, 2), (32, 32, 2, 2)),  # down_proj
+    # Qwen3-4B
+    (2560, 3840): (None, (32, 16, 1, 2)),  # qkv_proj
+    (2560, 2560): ((16, 32, 2, 1), (32, 32, 2, 1)),  # o_proj
+    (2560, 19456): ((32, 16, 1, 1), (32, 16, 1, 1)),  # gate_up_proj
+    (9728, 2560): ((32, 16, 1, 1), (32, 16, 1, 1)),  # down_proj
+    # Mistral-Small-24B
+    (5120, 6144): (None, (32, 16, 1, 1)),  # qkv_proj
+    (4096, 5120): ((16, 64, 4, 1), (32, 64, 4, 1)),  # o_proj
+    (5120, 65536): ((16, 128, 1, 2), (32, 128, 1, 2)),  # gate_up_proj
+    (32768, 5120): ((16, 16, 4, 1), (32, 16, 4, 1)),  # down_proj
+    # Llama-3.3-70B, tensor parallel 2
+    (8192, 5120): ((32, 16, 4, 1), (32, 16, 4, 1)),  # qkv_proj
+    (4096, 8192): ((16, 128, 4, 2), (32, 16, 2, 1)),  # o_proj
+    (8192, 28672): ((32, 32, 4, 1), (32, 32, 4, 1)),  # gate_up_proj
+    (14336, 8192): ((32, 64, 2, 2), (32, 64, 2, 2)),  # down_proj
+}
+# From this M on the symmetric kernel beats the generic one on every swept
+# shape (1.1-1.9x); between 33 and 128 rows it does not on all of them.
+_GFX12_SYM_PREFILL_MIN_M = 129
+_GFX12_SYM_PREFILL_CONFIG = (64, 128, 1, 1)
+_SPLITK_BUFS: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _gfx12_sym_config(
+    M: int, N: int, K: int, group_size: int, has_zp: bool
+) -> tuple[int, int, int, int] | None:
+    """(BLOCK_M, BLOCK_N, SPLIT_K, num_stages) of the symmetric gfx12 kernel
+    for this GEMM, or None to keep the generic kernel."""
+    if has_zp or group_size < 128 or not _on_gfx12x():
+        return None
+    if M <= 32:
+        configs = _GFX12_SYM_DECODE_CONFIGS.get((K, N))
+        return None if configs is None else configs[M > 16]
+    if M >= _GFX12_SYM_PREFILL_MIN_M:
+        return _GFX12_SYM_PREFILL_CONFIG
+    return None
+
+
+def _splitk_buffers(
+    device: torch.device, ws_elems: int, cnt_elems: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Persistent split-K scratch: the fp32 partial workspace and the arrival
+    counters. The counters start zeroed and the last split of each tile
+    zeroes its counter again, so they are never cleared on the host."""
+    ent = _SPLITK_BUFS.get(device)
+    if ent is None or ent[0].numel() < ws_elems or ent[1].numel() < cnt_elems:
+        ws_n = max(ws_elems, ent[0].numel() if ent else 0)
+        cnt_n = max(cnt_elems, ent[1].numel() if ent else 0)
+        ent = (
+            torch.empty(ws_n, dtype=torch.float32, device=device),
+            torch.zeros(cnt_n, dtype=torch.int32, device=device),
+        )
+        _SPLITK_BUFS[device] = ent
+    return ent
+
+
+def _gfx12_sym_gemm(
+    a: torch.Tensor,
+    b_q: torch.Tensor,
+    scales: torch.Tensor,
+    c: torch.Tensor,
+    group_size: int,
+    zp_bias: int,
+    config: tuple[int, int, int, int],
+) -> torch.Tensor:
+    """Symmetric W4A16 GEMM on gfx12 with the deferred scale and zero point.
+
+    Above 32 rows the activation row sums are computed once for all N tiles
+    instead of in every CTA.
+    """
+    M, K = a.shape
+    N = b_q.shape[0]
+    BLOCK_M, BLOCK_N, split_k, num_stages = config
+    BLOCK_K = 128
+    # The kernel needs SPLIT_K to divide the number of K tiles.
+    while K // BLOCK_K % split_k:
+        split_k -= 1
+    grid = (triton.cdiv(M, BLOCK_M), triton.cdiv(N, BLOCK_N))
+
+    ws = cnt = c  # dummy pointers when split-K is off
+    if split_k > 1:
+        ws, cnt = _splitk_buffers(a.device, split_k * M * N, grid[0] * grid[1])
+    asum_pre = M > 32
+    asum = c
+    if asum_pre:
+        G = K // BLOCK_K
+        asum = torch.empty((M, G), dtype=torch.float32, device=a.device)
+        _asum_prep_kernel[(M,)](
+            a, asum, a.stride(0), G=G, GP=triton.next_power_of_2(G), GS=BLOCK_K
+        )
+    extra_kwargs = {"waves_per_eu": 2} if num_stages == 1 else {}
+    _triton_w4a16_skinny_fmt_sym_kernel[grid + (split_k,)](
+        a,
+        b_q,
+        scales,
+        c,
+        ws,
+        cnt,
+        asum,
+        M,
+        N,
+        K,
+        scales.stride(0),
+        b_q.stride(0),
+        a.stride(0),
+        group_size,
+        ZP_BIAS=zp_bias,
+        IS_BF16=a.dtype == torch.bfloat16,
+        EVEN_M=M % BLOCK_M == 0,
+        EVEN_NK=N % BLOCK_N == 0 and K % BLOCK_K == 0,
+        SPLIT_K=split_k,
+        ASUM_PRE=asum_pre,
+        BLOCK_M=BLOCK_M,
+        BLOCK_N=BLOCK_N,
+        BLOCK_K=BLOCK_K,
+        num_warps=4,
+        num_stages=num_stages,
+        **extra_kwargs,
+    )
+    return c
+
+
 def triton_w4a16_skinny_fmt_gemm(
     a: torch.Tensor,  # [M, K] fp16/bf16
     b_q: torch.Tensor,  # [N, K//8] int32 (ExLlama shuffle packed)
@@ -510,6 +829,10 @@ def triton_w4a16_skinny_fmt_gemm(
         )
 
     c = torch.empty((M, N), dtype=a.dtype, device=a.device)
+
+    sym_config = _gfx12_sym_config(M, N, K, group_size, has_zp)
+    if sym_config is not None:
+        return _gfx12_sym_gemm(a, b_q, scales, c, group_size, zp_bias, sym_config)
 
     # num_stages stays None unless the tile table sets it, so the generic
     # heuristics fall back to Triton's default pipeline depth.
