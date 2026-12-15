@@ -148,6 +148,7 @@ class KimiMLP(nn.Module):
                 f"Unsupported activation: {hidden_act}. "
                 "Only silu and situ are supported."
             )
+        self._interleaved_gate_up = False
 
     def get_input_quant_key(self) -> QuantKey | None:
         return get_input_quant_key(self.gate_up_proj)
@@ -158,6 +159,12 @@ class KimiMLP(nn.Module):
             or x.shape[-1] == self.gate_up_proj.input_size
         ):
             gate_up, _ = self.gate_up_proj(x)
+            if self._interleaved_gate_up:
+                gate_up = (
+                    gate_up.view(*gate_up.shape[:-1], -1, 2, 16)
+                    .transpose(-3, -2)
+                    .reshape_as(gate_up)
+                )
             x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
         return x
@@ -540,14 +547,19 @@ class KimiMoE(nn.Module):
         self._mono_max_tokens = 0
 
     def _maybe_init_monokernel(self) -> None:
+        from vllm.model_executor.layers.fused_moe.activation import MoEActivation
         from vllm.platforms.rocm import on_gfx1250
 
         kcfg = get_current_vllm_config().kernel_config
         runner, shared = self.experts, self.shared_experts
         if (
             not (on_gfx1250() and kcfg.rocm_latent_moe_monokernel)
+            or not rocm_aiter_ops.is_enabled()
             or envs.VLLM_BATCH_INVARIANT
+            or self.tp_size != 4
             or not isinstance(runner, ROCmLatentMoERunner)
+            or not runner._tail_shardable
+            or runner._up_proj_shard_size != 1792
             or shared is None
             or self.routed_expert_down_proj is None
             or self.routed_expert_norm is None
@@ -561,6 +573,18 @@ class KimiMoE(nn.Module):
             or runner.moe_config.pcp_size > 1
             or runner.moe_config.ep_size > 1
             or runner._fused_output_is_reduced
+            or runner._quant_method.has_unpadded_output
+            or runner.moe_config.num_experts != 896
+            or runner.moe_config.experts_per_token != 16
+        ):
+            return
+        rexp = runner.routed_experts
+        if (
+            rexp.activation != MoEActivation.SITU
+            or rexp.scoring_func != "sigmoid"
+            or not rexp.renormalize
+            or (rexp.num_expert_group or 1) != 1
+            or rexp.apply_router_weight_on_input
         ):
             return
         linears = (
@@ -577,11 +601,14 @@ class KimiMoE(nn.Module):
             for ly in linears
         ):
             return
+        from vllm.distributed import get_tensor_model_parallel_rank
+
+        shard_start = get_tensor_model_parallel_rank() * runner._up_proj_shard_size
         up_w = self.routed_expert_up_proj.weight
         if not runner._up_proj_preshard:
-            if up_w.shape[0] < 1792:
+            if up_w.shape[0] < shard_start + 1792:
                 return
-            up_w = up_w.narrow(0, 0, 1792)
+            up_w = up_w.narrow(0, shard_start, 1792).contiguous()
         if [
             tuple(shared.gate_up_proj.weight.shape),
             tuple(shared.down_proj.weight.shape),
@@ -596,16 +623,25 @@ class KimiMoE(nn.Module):
             (1792, 3584),
         ]:
             return
-        rexp = runner.routed_experts
         w13 = getattr(rexp, "w13_weight", None)
         w13_s = getattr(rexp, "w13_weight_scale", None)
         w2 = getattr(rexp, "w2_weight", None)
         w2_s = getattr(rexp, "w2_weight_scale", None)
-        if any(x is None for x in (w13, w13_s, w2, w2_s)):
+        if any(x is None for x in (w13, w13_s, w2, w2_s)) or (
+            w13.dtype != torch.float4_e2m1fn_x2 or w2.dtype != torch.float4_e2m1fn_x2
+        ):
             return
         from aiter.ops.triton.utils.shuffle import moe_weight_decode_view
 
-        gluon_weights = getattr(runner._quant_method.moe_kernel, "gluon_weights", None)
+        from vllm.models.kimi_k3.amd.ops.latent_moe_mono_gfx1250 import (
+            make_folded_up_weight,
+            make_interleaved_front_weight,
+        )
+
+        moe_k = runner._quant_method.moe_kernel
+        gluon_weights = getattr(moe_k, "gluon_weights", None) or getattr(
+            getattr(moe_k, "fused_experts", None), "gluon_weights", None
+        )
         if gluon_weights is None:
             gluon_weights = {
                 "w13": moe_weight_decode_view(w13),
@@ -613,33 +649,46 @@ class KimiMoE(nn.Module):
                 "w2": moe_weight_decode_view(w2),
                 "w2_scale": w2_s.view(torch.uint8).transpose(-1, -2),
             }
+        # Rebind all 3 front weights into w_front_ilv (0 extra front VRAM).
+        w_front_ilv = refill_derived(
+            self,
+            "_mono_w_front_ilv",
+            make_interleaved_front_weight(
+                shared.gate_up_proj.weight,
+                self.gate.weight,
+                self.routed_expert_down_proj.weight,
+            ),
+        )
+        shared.gate_up_proj.weight.data = w_front_ilv[:3072]
+        self.gate.weight.data = w_front_ilv[3072:3968]
+        self.routed_expert_down_proj.weight.data = w_front_ilv[3968:7552]
+        shared._interleaved_gate_up = True
+        w_up_eff = refill_derived(
+            self,
+            "_mono_w_up_eff",
+            make_folded_up_weight(up_w, self.routed_expert_norm.weight),
+        )
         runner._mono_state = {
-            "w_sgu": shared.gate_up_proj.weight,
-            "w_sdown": shared.down_proj.weight,
-            "w_gate": self.gate.weight,
+            "w_front_ilv": w_front_ilv,
             "b_gate": self.gate.e_score_correction_bias,
-            "w_down": self.routed_expert_down_proj.weight,
-            "w13": w13,
-            "s13": w13_s,
-            "w2": w2,
-            "s2": w2_s,
+            "w_sdown": shared.down_proj.weight,
             "gluon_weights": gluon_weights,
             "w_lnorm": self.routed_expert_norm.weight,
             "w_up": up_w,
+            "w_up_eff": w_up_eff,
             "norm_eps": float(self.routed_expert_norm.variance_epsilon),
-            "mode": kcfg.rocm_latent_moe_monokernel_mode,
-            "full_max_m": kcfg.rocm_latent_moe_monokernel_full_max_tokens,
-            "split_norm": kcfg.rocm_latent_moe_monokernel_split_norm,
+            "routed_scaling_factor": float(self.routed_scaling_factor),
         }
         self._mono_max_tokens = kcfg.rocm_latent_moe_monokernel_max_tokens
         init_logger(__name__).info_once(
-            "Kimi-K3.1 latent MoE monokernel enabled on gfx1250 (mode=%s, max_m=%d)",
-            kcfg.rocm_latent_moe_monokernel_mode,
+            "Kimi-K3.1 latent MoE Gluon TDM monokernel enabled on gfx1250 (max_m=%d)",
             self._mono_max_tokens,
         )
 
     def process_weights_after_loading(self) -> None:
         self._maybe_init_monokernel()
+        if self._mono_max_tokens > 0:
+            return
         from vllm.platforms.rocm import on_gfx950, on_gfx1250
 
         runner, shared = self.experts, self.shared_experts

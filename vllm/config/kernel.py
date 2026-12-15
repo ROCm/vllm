@@ -361,24 +361,11 @@ class KernelConfig:
 
     rocm_latent_moe_monokernel: bool = False
     """If True, on gfx1250 the Kimi-K3.1 TP4 latent-MoE decode layer runs on the
-    spin-free FlyDSL wave32 kernels for batches up to
-    rocm_latent_moe_monokernel_max_tokens."""
+    Gluon/Triton hardware-TDM monokernels for batches up to
+    rocm_latent_moe_monokernel_max_tokens (auto-falling back above M*)."""
 
-    rocm_latent_moe_monokernel_mode: Literal["auto", "full", "hybrid"] = "auto"
-    """Dispatch mode for rocm_latent_moe_monokernel ('auto' picks the 4-launch
-    full path up to rocm_latent_moe_monokernel_full_max_tokens and the hybrid
-    front + aiter routed experts + tail above it; 'full' and 'hybrid' force one,
-    but batches above 32 tokens always take the hybrid path)."""
-
-    rocm_latent_moe_monokernel_full_max_tokens: int = Field(default=32, ge=1)
-    """Largest decode batch size routed to the 4-launch full path in 'auto' mode."""
-
-    rocm_latent_moe_monokernel_split_norm: bool = False
-    """If True, the monokernel tail applies the latent RMSNorm scale after the
-    up-projection GEMM instead of before it (bf16-level output differences)."""
-
-    rocm_latent_moe_monokernel_max_tokens: int = Field(default=128, ge=1, le=128)
-    """Largest decode batch size routed to rocm_latent_moe_monokernel."""
+    rocm_latent_moe_monokernel_max_tokens: int = Field(default=64, ge=1, le=128)
+    """Largest decode batch size routed to rocm_latent_moe_monokernel (M* = 64)."""
 
     rocm_latent_moe_routed_first: bool = False
     """If True, the Kimi-K3 ROCm latent MoE captures its routed experts before the
@@ -671,7 +658,6 @@ class KernelConfig:
             "enable_rocm_segmented_attn_autotune",
             "enable_rocm_aiter_gemm_warmup",
             "aiter_gluon_moe_min_tokens",
-            "rocm_latent_moe_monokernel_full_max_tokens",
             "rocm_latent_moe_monokernel_max_tokens",
         }
         if self.linear_backend_per_quant is None:
