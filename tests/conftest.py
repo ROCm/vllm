@@ -1759,13 +1759,6 @@ def pytest_addoption(parser):
     )
 
 
-def pytest_report_header(config):
-    seed = config.getoption("--random-seed")
-    worker_id = os.environ.get("PYTEST_XDIST_WORKER")
-    worker_suffix = f" ({worker_id})" if worker_id else ""
-    return f"random seed{worker_suffix}: {seed}"
-
-
 def pytest_collection_modifyitems(config, items):
     if config.getoption("--optional"):
         # --optional given in cli: do not skip optional tests
@@ -1777,10 +1770,14 @@ def pytest_collection_modifyitems(config, items):
 
 
 def pytest_report_header(config):
-    return (
+    seed = config.getoption("--random-seed")
+    worker_id = os.environ.get("PYTEST_XDIST_WORKER")
+    worker_suffix = f" ({worker_id})" if worker_id else ""
+    return [
         f"CPUs: cpu_count {os.cpu_count()}, usable {available_cpu_count()}, "
-        f"cgroup quota {_cgroup_cpu_limit()}, torch threads {torch.get_num_threads()}"
-    )
+        f"cgroup quota {_cgroup_cpu_limit()}, torch threads {torch.get_num_threads()}",
+        f"random seed{worker_suffix}: {seed}",
+    ]
 
 
 @pytest.fixture(scope="session")
