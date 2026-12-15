@@ -61,7 +61,7 @@ def _pack_zp_rows_for_kernel(zp_nkg: torch.Tensor) -> torch.Tensor:
     """Pack raw uint4 zero points along N: [N, G] int32 -> [N//8, G] int32.
 
     Mirrors the layout the HIP skinny kernel reads (and that
-    ``process_weights_after_loading`` produces): row n's nibble lives in
+    `process_weights_after_loading` produces): row n's nibble lives in
     word[n//8] at bits 4*(n%8).
     """
     assert zp_nkg.dtype == torch.int32
@@ -508,7 +508,7 @@ def test_rdna_hybrid_w4a16_dense_dispatch(
 ):
     """Memory-bound batches stay on int4 even when a dense copy exists.
 
-    ``dense_offset`` is M relative to the dtype's dense threshold; None is a
+    `dense_offset` is M relative to the dtype's dense threshold; None is a
     decode batch.
     """
     import vllm._custom_ops as ops
@@ -717,8 +717,7 @@ def test_rdna_hybrid_w4a16_prefill_dequant_reserves_min_kv(
     # the activation headroom: enough for the layer unless KV claims 8 GiB.
     _stub_memory_snapshot(monkeypatch, free_gib=60)
     monkeypatch.setattr(
-        "vllm.v1.core.kv_cache_planning.max_memory_usage_bytes",
-        lambda vllm_config, specs: min_kv_gib * 2**30,
+        hybrid_module, "_min_kv_cache_bytes", lambda vllm_config: min_kv_gib * 2**30
     )
     set_random_seed(0)
     layer, kernel, *_ = _build_prefill_dequant_case(256, 128, 128, has_zp=False)
@@ -827,7 +826,7 @@ def _hip_skinny_reference(
 
     group_size=-1 (per-channel) resolves to a single group of size K, i.e.
     scales_nkg is [N, 1] and every column of w_int4_nk shares one scale.
-    ``zp_nkg`` is [N, K//G] int32 raw zero points for the asymmetric case, or
+    `zp_nkg` is [N, K//G] int32 raw zero points for the asymmetric case, or
     None for symmetric uint4b8, where the kernel subtracts a constant 8.
     """
     K = a_mk.shape[1]
@@ -1221,7 +1220,7 @@ def test_act_pad_bytes_only_moves_strides_on_the_cliff():
 
 
 def _row_padded_copy(t: torch.Tensor, pad_cols: int) -> torch.Tensor:
-    """Copy of ``t`` whose stride(0) is ``t.shape[1] + pad_cols``."""
+    """Copy of `t` whose stride(0) is `t.shape[1] + pad_cols`."""
     rows, cols = t.shape
     buf = torch.empty((rows, cols + pad_cols), dtype=t.dtype, device=t.device)
     buf[:, :cols].copy_(t)

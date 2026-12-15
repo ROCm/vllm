@@ -15,6 +15,7 @@ Usage:
 
 import argparse
 import csv
+import functools
 import itertools
 import json
 import pathlib
@@ -170,7 +171,7 @@ def run_sweep(shapes, batch_sizes, warmup, rep, csv_path, medium_only=False):
 
     for M, K, label in shapes:
         if K % GROUP_SIZE != 0:
-            for N in batch_sizes:
+            for _ in batch_sizes:
                 skipped += len(YTILES) * len(UNRLS) * len(ACHUNKS) * len(WVPRGRPS)
             continue
 
@@ -216,27 +217,17 @@ def run_sweep(shapes, batch_sizes, warmup, rep, csv_path, medium_only=False):
                     continue
 
                 try:
-                    fn = (
-                        lambda yt=ytile,
-                        ur=unrl,
-                        ac=achunk,
-                        wv=wvprgrp,
-                        w=weight_packed,
-                        a=activation,
-                        s=scale,
-                        _sf=sweep_fn: (
-                            _sf(
-                                w,
-                                a,
-                                s,
-                                cu_count,
-                                GROUP_SIZE,
-                                yt,
-                                ur,
-                                ac,
-                                wv,
-                            )
-                        )
+                    fn = functools.partial(
+                        sweep_fn,
+                        weight_packed,
+                        activation,
+                        scale,
+                        cu_count,
+                        GROUP_SIZE,
+                        ytile,
+                        unrl,
+                        achunk,
+                        wvprgrp,
                     )
                     ms = triton.testing.do_bench(
                         fn, warmup=warmup, rep=rep, return_mode="median"

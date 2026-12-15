@@ -11,9 +11,9 @@ def dflash_config_from_dflare(
 ) -> dict[str, Any]:
     """Build the DFlash scheduling alias consumed by shared draft runtime.
 
-    DFlare fusion reads ``dflare_config``. Parallel-query scheduling, mask
-    tokens, and aux-hidden collection still look at ``dflash_config``. The
-    alias copies DFlare metadata and forces ``use_aux_hidden_state=False``
+    DFlare fusion reads `dflare_config`. Parallel-query scheduling, mask
+    tokens, and aux-hidden collection still look at `dflash_config`. The
+    alias copies DFlare metadata and forces `use_aux_hidden_state=False`
     because DFlare concatenates target layers itself.
     """
     aliased = dict(dflare_config)
@@ -22,7 +22,7 @@ def dflash_config_from_dflare(
 
 
 def apply_dflare_scheduling_alias(config: Any) -> Any:
-    """Attach ``dflash_config`` from ``dflare_config`` when the alias is missing."""
+    """Attach `dflash_config` from `dflare_config` when the alias is missing."""
     if isinstance(config, MutableMapping):
         dflare_config = config.get("dflare_config")
         if dflare_config is None:

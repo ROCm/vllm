@@ -3,13 +3,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Kernel-only sweep for the hybrid_w4a16 MoE prefill Triton kernel.
 
-Calls ``invoke_fused_moe_kernel_hybrid_triton`` directly (skipping the
+Calls `invoke_fused_moe_kernel_hybrid_triton` directly (skipping the
 HybridW4A16MoEExperts.apply host setup so kernel time is not drowned
 out, unlike benchmarks/kernels/bench_hybrid_w4a16_moe.py).  Launches
 mimic HybridW4A16MoEExperts.apply: tokens are aligned with
-``moe_align_block_size(topk_ids, ALIGN, ...)`` and, when a tile's
-BLOCK_SIZE_M is smaller than ALIGN, ``expert_ids`` is repeat-interleaved
-by ALIGN // BLOCK_SIZE_M and ALIGN is passed as ``align_block_size_m``
+`moe_align_block_size(topk_ids, ALIGN, ...)` and, when a tile's
+BLOCK_SIZE_M is smaller than ALIGN, `expert_ids` is repeat-interleaved
+by ALIGN // BLOCK_SIZE_M and ALIGN is passed as `align_block_size_m`
 (EM cap).  The alignment is therefore decoupled from BLOCK_SIZE_M;
 configs whose BLOCK_SIZE_M does not divide ALIGN are skipped.
 
@@ -32,14 +32,14 @@ Modes
                joint-us table with the best alignment per row, plus the
                num_tokens_post_padded (npp) and routed rows per point.
 
-Routing models (--routing): ``random`` (fused_topk on randn scores),
-``uniform`` (token t takes experts (t*topk + j) % E: perfectly even) and
-``captured:<file>`` (output of capture_moe_routing.py; the captured
+Routing models (--routing): `random` (fused_topk on randn scores),
+`uniform` (token t takes experts (t*topk + j) % E: perfectly even) and
+`captured:<file>` (output of capture_moe_routing.py; the captured
 topk_ids for each M, timings averaged over captured layers).  M values
 absent from a captured file are skipped for that routing.
 
-Align values: integers, ``prod`` (production _select_block_size_m for
-that M) or ``tied`` (alignment == the tile's BLOCK_SIZE_M, the legacy
+Align values: integers, `prod` (production _select_block_size_m for
+that M) or `tied` (alignment == the tile's BLOCK_SIZE_M, the legacy
 behaviour; tiles mode only).
 
 Usage (how the group_size <= SMALL_GROUP_SIZE_THRESHOLD alignments and

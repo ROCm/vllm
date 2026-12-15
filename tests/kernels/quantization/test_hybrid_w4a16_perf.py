@@ -3,7 +3,7 @@
 """Performance regression tests for the hybrid W4A16 GEMM kernel.
 
 Compares measured TFLOP/s against golden baselines stored in per-GPU JSON
-files under ``golden/``.  A two-sided tolerance band catches both regressions
+files under `golden/`.  A two-sided tolerance band catches both regressions
 and unexpected improvements.
 
 Usage::
@@ -20,7 +20,7 @@ Usage::
     .venv/bin/python -m pytest tests/kernels/quantization/test_hybrid_w4a16_perf.py \\
         --intermittent -v -s
 
-Golden JSON schema is documented in ``golden/README.md``.
+Golden JSON schema is documented in `golden/README.md`.
 """
 
 from __future__ import annotations
@@ -428,7 +428,7 @@ def _get_gcn_arch() -> str:
 def _load_golden(gcn_arch: str) -> tuple[str | None, dict[str, Any] | None]:
     """Find and load the golden JSON for *gcn_arch*.
 
-    Returns ``(filename, data)`` or ``(None, None)`` when no match.
+    Returns `(filename, data)` or `(None, None)` when no match.
     """
     for path in sorted(_GOLDEN_DIR.glob("hybrid_w4a16_*.json")):
         data = json.loads(path.read_text())
@@ -527,9 +527,9 @@ def _compute_packed_scale_zp(
     dtype: torch.dtype,
 ) -> torch.Tensor | None:
     """Pack the per-group packed scale/zp carrier into one fp32, matching the load-time
-    carrier built in ``RDNAHybridW4A16LinearKernel.process_weights_after_loading``.
+    carrier built in `RDNAHybridW4A16LinearKernel.process_weights_after_loading`.
 
-    Built ONLY for asymmetric layers (``w_zp`` given); returns None for symmetric
+    Built ONLY for asymmetric layers (`w_zp` given); returns None for symmetric
     (the kernel uses the constant -8 offset there, no carrier). Low 16 bits =
     scale; high 16 bits are dtype-specific:
       fp16: bias_eff = -(8*scale + (zp-8)*scale) — magic-constant fp16 FMA dequant.

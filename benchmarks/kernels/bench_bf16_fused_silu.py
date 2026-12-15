@@ -4,12 +4,12 @@
 """A/B bench for the META3-2 wvSplitK_fused_silu_{mul,gate_mul} fast path
 exercised from Qwen2MoeMLP.forward at the shared-expert decode shape (N=1).
 
-Times the production ``Qwen2MoeMLP.forward`` call:
+Times the production `Qwen2MoeMLP.forward` call:
   - Baseline (eager chain): silu_and_mul -> down_proj wvSplitK -> sigmoid*out
   - This PR (fused, gate=1): wvSplitK_fused_silu_gate_mul (single launch)
   - This PR (fused, no gate): wvSplitK_fused_silu_mul + post-mul sigmoid
 
-A/B by toggling ``VLLM_BF16_WVSPLITK_FUSED_SILU`` in-process (the env var
+A/B by toggling `VLLM_BF16_WVSPLITK_FUSED_SILU` in-process (the env var
 is read every forward call via os.environ.get inside the probe).
 
 Usage:

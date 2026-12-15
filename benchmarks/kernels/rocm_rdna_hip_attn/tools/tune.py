@@ -628,7 +628,7 @@ def tune(a) -> None:
     # ranked against the roofline and none is accepted over it.
     base_ok = base is None or any(map(math.isfinite, base))
     results = []
-    for (v, k, tags), us, t in zip(runs, med, times):
+    for (_v, k, tags), us, t in zip(runs, med, times):
         if "current" in tags:
             continue
         # Against the row, or roof without one.
@@ -1366,8 +1366,10 @@ def tune_prefill_non_causal(a) -> None:
         fastest = {c: min(t[c] for t in ok.values()) for c in sc}
         ranked = sorted(
             ok,
-            key=lambda k: -weighted_speedup(
-                [weight[c] for c in sc], [fastest[c] / ok[k][c] for c in sc]
+            key=lambda k: (
+                -weighted_speedup(
+                    [weight[c] for c in sc], [fastest[c] / ok[k][c] for c in sc]
+                )
             ),
         )
         finalists[st] = set(ranked[: a.top])
@@ -1574,7 +1576,7 @@ def prefill_batch_cells(window, kv_bytes_per_key, causal=True):
                     specs.append((starts, lens, f"{nseq}q{length}s{length}"))
                 out.append(((m_lo, k_lo), specs))
         return out
-    for i, m_lo in enumerate(R.PREFILL_BATCH_MEAN_M):
+    for m_lo in R.PREFILL_BATCH_MEAN_M:
         m = BATCH_M[m_lo]
         for j, k_lo in enumerate(R.PREFILL_BATCH_KEYS):
             k_hi = (R.PREFILL_BATCH_KEYS + (float("inf"),))[j + 1]

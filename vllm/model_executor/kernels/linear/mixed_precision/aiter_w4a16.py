@@ -129,15 +129,19 @@ class AiterW4A16LinearKernel(MPLinearKernel):
         if not rocm_aiter_ops.is_linear_w4a16_enabled():
             return (
                 False,
-                "requires `VLLM_ROCM_USE_AITER=1`, `VLLM_ROCM_USE_AITER_LINEAR=1`, "
-                "`VLLM_ROCM_USE_AITER_LINEAR_W4A16=1` and an AITER with "
-                "aiter.hipb_w4a16_mm",
+                (
+                    "requires `VLLM_ROCM_USE_AITER=1`, `VLLM_ROCM_USE_AITER_LINEAR=1`, "
+                    "`VLLM_ROCM_USE_AITER_LINEAR_W4A16=1` and an AITER with "
+                    "aiter.hipb_w4a16_mm"
+                ),
             )
         if c.weight_type not in cls.SUPPORTED_QUANT_TYPES:
             return (
                 False,
-                f"Quant type {c.weight_type} not supported; "
-                f"supported: {cls.SUPPORTED_QUANT_TYPES}",
+                (
+                    f"Quant type {c.weight_type} not supported; "
+                    f"supported: {cls.SUPPORTED_QUANT_TYPES}"
+                ),
             )
         if c.act_type not in (torch.float16, torch.bfloat16):
             return False, "requires float16 or bfloat16 activations"
@@ -146,8 +150,10 @@ class AiterW4A16LinearKernel(MPLinearKernel):
         if c.group_size not in cls.SUPPORTED_GROUP_SIZES:
             return (
                 False,
-                f"Group size {c.group_size} not supported; "
-                f"supported: {cls.SUPPORTED_GROUP_SIZES}",
+                (
+                    f"Group size {c.group_size} not supported; "
+                    f"supported: {cls.SUPPORTED_GROUP_SIZES}"
+                ),
             )
         K, N = c.partition_weight_shape
         if K % c.group_size != 0:
@@ -155,8 +161,10 @@ class AiterW4A16LinearKernel(MPLinearKernel):
         if _caches_dense_prefill():
             return (
                 False,
-                "rdna_hybrid_w4a16_prefill_dequant=enable keeps the layer on "
-                "RDNAHybridW4A16LinearKernel",
+                (
+                    "rdna_hybrid_w4a16_prefill_dequant=enable keeps the layer on "
+                    "RDNAHybridW4A16LinearKernel"
+                ),
             )
         try:
             supported = rocm_aiter_ops.hipb_w4a16_is_supported(
@@ -179,9 +187,11 @@ class AiterW4A16LinearKernel(MPLinearKernel):
         if not supported:
             return (
                 False,
-                f"AITER has no W4A16 kernel on this GPU for N={N} K={K} "
-                f"group_size={c.group_size} zero_points={c.zero_points} "
-                f"{c.act_type}",
+                (
+                    f"AITER has no W4A16 kernel on this GPU for N={N} K={K} "
+                    f"group_size={c.group_size} zero_points={c.zero_points} "
+                    f"{c.act_type}"
+                ),
             )
         return True, None
 

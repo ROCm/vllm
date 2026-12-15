@@ -97,6 +97,10 @@ torch::Tensor wvSplitKrc(const at::Tensor& in_a, const at::Tensor& in_b,
                          const std::optional<at::Tensor>& in_bias,
                          const int64_t CuCount);
 
+torch::Tensor swmmacGEMM(const at::Tensor& in_a, const at::Tensor& in_b,
+                         const std::optional<at::Tensor>& in_bias,
+                         const int64_t logical_M, const int64_t CuCount);
+
 void wvSplitKQ(const at::Tensor& in_a, const at::Tensor& in_b,
                const std::optional<at::Tensor>& in_bias, at::Tensor& out_c,
                const at::Tensor& scale_a, const at::Tensor& scale_b,
@@ -141,6 +145,13 @@ void gdn_chunked(torch::Tensor& q, torch::Tensor& k, torch::Tensor& v,
                  std::optional<torch::Tensor> initial_state,
                  torch::Tensor& cu_seqlens, torch::Tensor& out,
                  torch::Tensor& final_state, double scale);
+
+void moe_w4a8_decode_rdna3(
+    at::Tensor& out, const at::Tensor& x, const at::Tensor& topk_ids,
+    const at::Tensor& topk_weights, const std::optional<at::Tensor>& expert_map,
+    at::Tensor& workspace, const at::Tensor& w13, const at::Tensor& w13_scale,
+    const std::optional<at::Tensor>& w13_zp, const at::Tensor& w2,
+    const at::Tensor& w2_scale, const std::optional<at::Tensor>& w2_zp);
 
 // RDNA decode and prefill attention: the fields of every build of the current
 // GPU's family (none on other GPUs), and a launch of one build by its index.

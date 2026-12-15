@@ -2,12 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections.abc import Callable, Mapping
-from enum import Enum
+from enum import StrEnum
 from types import MappingProxyType
 from typing import Any
 
 import torch
 
+import vllm.envs as envs
 from vllm.config.quantization import (
     _ONLINE_SHORTHANDS,
     QuantizationConfigArgs,
@@ -44,6 +45,10 @@ from vllm.model_executor.layers.quantization.online.fp8 import (
     Fp8PtpcOnlineMoEMethod,
     OnlineLinearBase,
 )
+from vllm.model_executor.layers.quantization.online.int4 import (
+    Int4PerGroup32AsymLMHeadMethod,
+    Int4PerGroup32OnlineMoEMethod,
+)
 from vllm.model_executor.layers.quantization.online.int8 import (
     Int8OnlineMoEMethod,
     Int8PerChannelLMHeadMethod,
@@ -51,6 +56,9 @@ from vllm.model_executor.layers.quantization.online.int8 import (
 )
 from vllm.model_executor.layers.quantization.online.lm_head import (
     OnlineLMHeadMethodBase,
+)
+from vllm.model_executor.layers.quantization.online.loading import (
+    checkpoint_method,
 )
 from vllm.model_executor.layers.quantization.online.lut_b import (
     LutBOnlineMoEMethod,
@@ -66,6 +74,7 @@ from vllm.model_executor.layers.quantization.online.mxfp8 import (
 )
 from vllm.model_executor.layers.quantization.online.nvfp4 import (
     Nvfp4OnlineMoEMethod,
+    Nvfp4WeightOnlyOnlineLinearMethod,
 )
 from vllm.model_executor.layers.quantization.utils.config_utils import (
     find_matching_patterns,
@@ -81,6 +90,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8StaticChannelSym,
     kFp8StaticTensorSym,
     kInt4Static32,
+    kInt4Static32Asym,
     kInt8Static32Sym,
     kInt8StaticChannelSym,
     kLutBStatic,
@@ -93,7 +103,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 logger = init_logger(__name__)
 
 
-class OnlineQuantizationSource(str, Enum):
+class OnlineQuantizationSource(StrEnum):
     """Supported online quantization configuration sources."""
 
     linear = "linear"  # LinearBase
@@ -108,9 +118,11 @@ _ONLINE_LINEAR_METHODS: dict[QuantKey, type] = {
     kFp8StaticChannelSym: Fp8PtpcOnlineLinearMethod,
     kMxfp8Static: Mxfp8OnlineLinearMethod,
     kMxfp4Static: Mxfp4OnlineLinearMethod,
+    kNvfp4Static: Nvfp4WeightOnlyOnlineLinearMethod,
     # lm_head only (`OnlineLMHeadMethodBase`).
     kInt8StaticChannelSym: Int8PerChannelLMHeadMethod,
     kInt8Static32Sym: Int8PerGroup32LMHeadMethod,
+    kInt4Static32Asym: Int4PerGroup32AsymLMHeadMethod,
 }
 
 # Online linear methods validated with `QuantSpec.hadamard_size`.
@@ -123,6 +135,7 @@ _ONLINE_MOE_METHODS: dict[QuantKey, type] = {
     kMxfp8Static: Mxfp8OnlineMoEMethod,
     kMxfp4Static: Mxfp4OnlineMoEMethod,
     kInt8StaticChannelSym: Int8OnlineMoEMethod,
+    kInt4Static32: Int4PerGroup32OnlineMoEMethod,
     kNvfp4Static: Nvfp4OnlineMoEMethod,
     kLutBStatic: LutBOnlineMoEMethod,
 }
@@ -298,14 +311,11 @@ class OnlineQuantizationConfig(QuantizationConfig):
             layer_cls: Type of the layer that will use the resolved method.
 
         Returns:
-            The matching method class, or None when ``spec`` has no weight
+            The matching method class, or None when `spec` has no weight
             quantization.
 
         """
         if spec is None or spec.weight is None:
-            return None
-        # Load-time gfx942 requant, not online conversion. Mxfp4MoEMethod owns it.
-        if spec.weight == kInt4Static32:
             return None
         cls = table.get(spec.weight)
         if cls is None:
@@ -314,17 +324,13 @@ class OnlineQuantizationConfig(QuantizationConfig):
                 f"weight={spec.weight} is not supported; supported weight "
                 f"keys: {sorted(str(k) for k in table)}"
             )
-        is_lm_head_method = issubclass(cls, OnlineLMHeadMethodBase)
-        if is_lm_head_method and not issubclass(layer_cls, ParallelLMHead):
+        if issubclass(cls, OnlineLMHeadMethodBase) and not issubclass(
+            layer_cls, ParallelLMHead
+        ):
             raise ValueError(
                 f"weight={spec.weight} quantizes only the lm_head: select it "
                 "with a quantization_config.targets pattern naming the "
                 f"lm_head, not for {layer_cls.__name__} layers."
-            )
-        if issubclass(layer_cls, ParallelLMHead) and not is_lm_head_method:
-            raise NotImplementedError(
-                f"online {cls.__name__} does not support the lm_head; use "
-                "weight int8_per_channel_static or int8_per_group_32."
             )
         # TODO: InputHadamardLinearMethod is format-agnostic; allow the
         # remaining linear methods and MoE once validated.
@@ -390,6 +396,17 @@ class OnlineQuantizationConfig(QuantizationConfig):
             return None
         assert quant_spec is not None
         assert issubclass(quant_method_cls, (OnlineMoEMethodBase, OnlineLinearBase))
+        if issubclass(layer_cls, ParallelLMHead) and not getattr(
+            quant_method_cls, "supports_lm_head", False
+        ):
+            # Per-tensor reduces its amax across TP ranks and per-block assumes
+            # 128-aligned shards, neither validated on a padded, sharded vocab.
+            raise NotImplementedError(
+                f"{prefix}: {quant_method_cls.__name__} does not support the "
+                "lm_head, use `fp8_per_channel` (or `fp8_per_channel_static` "
+                "with `activation: null`), `int4_per_group_32_asym`, "
+                "`int8_per_channel_static` or `int8_per_group_32`."
+            )
         explicit = "activation" in quant_spec.fields_set
         quant_spec = QuantSpec(
             weight=quant_spec.weight,
@@ -504,6 +521,15 @@ class OnlineQuantizationConfig(QuantizationConfig):
                 target_pattern,
             )
             assert issubclass(quant_method_cls, (OnlineMoEMethodBase, OnlineLinearBase))
+            default = getattr(quant_method_cls, "activation_quant_key", None)
+            if envs.VLLM_RELOAD_MODE == "direct":
+                method = checkpoint_method(layer, quant_spec, default)
+                if method is None:
+                    raise NotImplementedError(
+                        f"{prefix}: online {quant_key_str} does not support "
+                        "VLLM_RELOAD_MODE=direct"
+                    )
+                return method
             kwargs = {}
             if quant_method_cls.accepts_activation_override:
                 kwargs["activation_quant_key"] = quant_spec.activation

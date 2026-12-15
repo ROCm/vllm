@@ -3,12 +3,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Sweep tuning parameters for the bf16/fp16 wvSplitK skinny GEMM kernel.
 
-Mirrors ``sweep_int4g_kernel.py`` / ``sweep_w8a8_kernel.py`` for the plain
+Mirrors `sweep_int4g_kernel.py` / `sweep_w8a8_kernel.py` for the plain
 (unquantized) wvSplitK path used by every Linear that hasn't been replaced
 by an int4/int8/AWQ wrapper.
 
-The in-tree ``wvSplitK_sweep`` op (csrc/rocm/skinny_gemms.cu, built with
-``VLLM_SKINNY_GEMM_SWEEP_BF16=1``) takes every launch knob of the dispatcher:
+The in-tree `wvSplitK_sweep` op (csrc/rocm/skinny_gemms_wvsplitk.cu, built with
+`VLLM_SKINNY_GEMM_SWEEP_BF16=1`) takes every launch knob of the dispatcher:
 YTILE x UNRL x A_CHUNK x WvPrGrp, for N = 1..5. Combinations that spill on
 the current arch are worth excluding from any conclusion (their speed depends
 on the process's scratch history), and A_CHUNK > 8 needs K % A_CHUNK == 0.
@@ -16,7 +16,7 @@ Weights are padded as vLLM pads them at load on gfx11 (a row stride that is a
 multiple of 2048 B gets one more 128 B line); unpadded, a weight that lands on
 an aliasing address can run 2x slower.
 
-For each (M, K, N) cell the script also calls the production ``wvSplitK``
+For each (M, K, N) cell the script also calls the production `wvSplitK`
 op once to record the dispatcher's chosen wall-clock — useful both as a
 baseline for the sweep and as the verification anchor any external rig
 (microbench, custom harness) should match.
@@ -165,12 +165,9 @@ def run_sweep(shapes, batch_sizes, warmup, rep, dtype, csv_path):
                     continue
                 try:
                     us = time_us(
-                        lambda yt=ytile,
-                        ur=unrl,
-                        ac=ac,
-                        w=w,
-                        a=A,
-                        b=B: ops.wvSplitK_sweep(a, b, cu_count, yt, ur, ac, w),
+                        lambda yt=ytile, ur=unrl, ac=ac, w=w, a=A, b=B: (
+                            ops.wvSplitK_sweep(a, b, cu_count, yt, ur, ac, w)
+                        ),
                         warmup=warmup,
                         rep=rep,
                     )

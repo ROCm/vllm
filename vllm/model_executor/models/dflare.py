@@ -47,7 +47,7 @@ def _apply_qwen_mrope(
     mrope_section: list[int],
     partial_rotary_factor: float,
 ) -> torch.Tensor:
-    """Interleaved Qwen M-RoPE; ``positions`` is ``(3, tokens)`` (t, h, w)."""
+    """Interleaved Qwen M-RoPE; `positions` is `(3, tokens)` (t, h, w)."""
     head_dim = hidden_states.shape[-1]
     rotary_dim = int(head_dim * partial_rotary_factor)
     rotary_dim -= rotary_dim % 2

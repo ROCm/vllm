@@ -110,7 +110,7 @@ def _fused_moe_wvsplitk_scope(
 ):
     """record_function scope around a fused_moe_wvSplitK_int4_gemm launch.
 
-    Adds ``experts=``: the number of *distinct* experts this launch reads.  The
+    Adds `experts=`: the number of *distinct* experts this launch reads.  The
     kernel walks expert_ids and loads one expert's weight slab per block, and
     those slabs dominate the traffic, so the roofline needs the count to turn
     the trace into a bandwidth number.  It cannot be recovered downstream: a
@@ -874,7 +874,7 @@ def pack_hybrid_w4a16_moe_weight(
     w: torch.Tensor, unpack: Callable[[torch.Tensor], torch.Tensor]
 ) -> torch.Tensor:
     """Repack int4 expert weights into the hybrid [E, N, K//8] int32 layout
-    (ExLlama shuffle). ``unpack`` maps one expert's packed weight to [N, K]
+    (ExLlama shuffle). `unpack` maps one expert's packed weight to [N, K]
     uint4 values.
     """
     from vllm.model_executor.kernels.linear.mixed_precision.rdna_hybrid_w4a16 import (  # noqa: E501

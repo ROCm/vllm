@@ -25,7 +25,10 @@ else:
     aggregate = TritonLanguagePlaceholder()
 
 from vllm.triton_utils.ptr_range import install_view_ptr_range
-from vllm.triton_utils.tensor_descriptor import use_tensor_descriptor
+from vllm.triton_utils.tensor_descriptor import (
+    tensor_descriptor_compatible,
+    use_tensor_descriptor,
+)
 
 if HAS_TRITON:
     install_view_ptr_range()
@@ -54,5 +57,6 @@ __all__ = [
     "gluon",
     "gl",
     "aggregate",
+    "tensor_descriptor_compatible",
     "use_tensor_descriptor",
 ]

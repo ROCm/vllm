@@ -3,14 +3,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Sweep tuning parameters for the fused-MoE int4 skinny GEMM kernel.
 
-Counterpart to ``sweep_int4g_kernel.py`` / ``sweep_w8a8_kernel.py`` /
-``sweep_bf16_kernel.py`` but for the MoE-routed int4 path:
-``fused_moe_wvSplitK_int4_gemm``.  Uses the 4-axis sweep op
-``fused_moe_wvSplitK_int4_gemm_sweep`` (gated behind
-``VLLM_SKINNY_GEMM_SWEEP=1``; build with that flag to expose it).
+Counterpart to `sweep_int4g_kernel.py` / `sweep_w8a8_kernel.py` /
+`sweep_bf16_kernel.py` but for the MoE-routed int4 path:
+`fused_moe_wvSplitK_int4_gemm`.  Uses the 4-axis sweep op
+`fused_moe_wvSplitK_int4_gemm_sweep` (gated behind
+`VLLM_SKINNY_GEMM_SWEEP=1`; build with that flag to expose it).
 
-Each cell sweeps ``YTILE x UNRL x A_CHUNK x WvPrGrp`` and anchors the
-result with one call to the production ``fused_moe_wvSplitK_int4_gemm``
+Each cell sweeps `YTILE x UNRL x A_CHUNK x WvPrGrp` and anchors the
+result with one call to the production `fused_moe_wvSplitK_int4_gemm`
 op — that anchor is the dispatcher's pick at the same shape, useful both
 as a baseline and as the verification number any external rig should
 match.
@@ -28,6 +28,7 @@ Usage:
 
 import argparse
 import csv
+import functools
 import itertools
 import time
 
@@ -175,13 +176,10 @@ def run_sweep(shapes, block_sizes, warmup, rep, dtype, csv_path):
 
             # Production anchor — dispatcher chooses ytile/unrl
             prod_us = time_us(
-                lambda a=a,
-                w=w,
-                scales=scales,
-                c=c,
-                expert_ids=expert_ids,
-                bsm=bsm: ops.fused_moe_wvSplitK_int4_gemm(
-                    a, w, scales, c, expert_ids, bsm, cu_count, GROUP_SIZE
+                lambda a=a, w=w, scales=scales, c=c, expert_ids=expert_ids, bsm=bsm: (
+                    ops.fused_moe_wvSplitK_int4_gemm(
+                        a, w, scales, c, expert_ids, bsm, cu_count, GROUP_SIZE
+                    )
                 ),
                 warmup=warmup,
                 rep=rep,
@@ -196,16 +194,8 @@ def run_sweep(shapes, block_sizes, warmup, rep, dtype, csv_path):
                     continue
                 try:
                     us = time_us(
-                        lambda yt=yt,
-                        un=un,
-                        ac=ac,
-                        wv=wv,
-                        a=a,
-                        w=w,
-                        scales=scales,
-                        c=c,
-                        expert_ids=expert_ids,
-                        bsm=bsm: ops.fused_moe_wvSplitK_int4_gemm_sweep(
+                        functools.partial(
+                            ops.fused_moe_wvSplitK_int4_gemm_sweep,
                             a,
                             w,
                             scales,

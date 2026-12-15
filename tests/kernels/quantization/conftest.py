@@ -3,7 +3,7 @@
 """conftest for quantization kernel tests.
 
 Adds session-finish hook that updates golden baseline JSON files in place
-when ``--write-golden`` is set.  Existing entries are retained, and
+when `--write-golden` is set.  Existing entries are retained, and
 re-measured entries overwrite their old values.
 """
 

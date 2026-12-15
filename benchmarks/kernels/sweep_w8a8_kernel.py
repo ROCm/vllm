@@ -18,6 +18,7 @@ Usage:
 
 import argparse
 import csv
+import functools
 import itertools
 import os
 import time
@@ -201,27 +202,17 @@ def run_sweep(shapes, batch_sizes, warmup, rep, dtype):
                     continue
 
                 try:
-                    fn = (
-                        lambda yt=ytile,
-                        ur=unrl,
-                        ac=achunk,
-                        wv=wvprgrp,
-                        w=W_int8,
-                        a=A_typed,
-                        ws=w_scale_typed,
-                        as_=a_scale: (
-                            ops.wvSplitK_w8a8_sweep(
-                                w,
-                                a,
-                                ws,
-                                as_,
-                                cu_count,
-                                yt,
-                                ur,
-                                ac,
-                                wv,
-                            )
-                        )
+                    fn = functools.partial(
+                        ops.wvSplitK_w8a8_sweep,
+                        W_int8,
+                        A_typed,
+                        w_scale_typed,
+                        a_scale,
+                        cu_count,
+                        ytile,
+                        unrl,
+                        achunk,
+                        wvprgrp,
                     )
                     ms = triton.testing.do_bench(
                         fn, warmup=warmup, rep=rep, return_mode="median"
@@ -273,11 +264,8 @@ def run_sweep(shapes, batch_sizes, warmup, rep, dtype):
             # in Python; the source of truth stays in C++.
             heur_time_us = float("inf")
             try:
-                heur_fn = (
-                    lambda w=W_int8,
-                    a=A_typed,
-                    ws=w_scale_typed,
-                    as_=a_scale: ops.wvSplitK_w8a8(w, a, ws, as_, cu_count)
+                heur_fn = lambda w=W_int8, a=A_typed, ws=w_scale_typed, as_=a_scale: (
+                    ops.wvSplitK_w8a8(w, a, ws, as_, cu_count)
                 )
                 heur_ms = triton.testing.do_bench(
                     heur_fn, warmup=warmup, rep=rep, return_mode="median"

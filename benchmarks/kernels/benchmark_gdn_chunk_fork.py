@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Correctness and timing harness for the gated delta net prefill op.
+r"""Correctness and timing harness for the gated delta net prefill op.
 
-Exercises ``chunk_gated_delta_rule`` at delta-net prefill shapes and reports
+Exercises `chunk_gated_delta_rule` at delta-net prefill shapes and reports
 the whole-op time alongside a per-kernel breakdown of the Triton path.
 
 Examples::
@@ -197,9 +197,9 @@ def board_warmup(fn, seconds: float) -> None:
 
 
 def _time(fn, warmup: int = 5, iters: int = 20, flush: bool | None = None) -> float:
-    """Median GPU time of ``fn`` in milliseconds.
+    """Median GPU time of `fn` in milliseconds.
 
-    With ``flush``, the last-level cache is evicted before each iteration.  It
+    With `flush`, the last-level cache is evicted before each iteration.  It
     matters asymmetrically: the Triton path rereads its state from memory and a
     warm cache flatters it, while the single kernel rereads nothing.  In the
     model these caches are contended, so the flushed number is representative.
@@ -358,7 +358,7 @@ def hip(inp: Inputs, **kw):
 
 
 def _report(name: str, got: torch.Tensor, ref: torch.Tensor) -> float:
-    """Print the error of ``got`` against ``ref`` and return its relative RMS."""
+    """Print the error of `got` against `ref` and return its relative RMS."""
     got32, ref32 = got.float(), ref.float()
     adiff = (got32 - ref32).abs()
     peak = ref32.abs().max().item()
