@@ -345,18 +345,26 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             and on_gfx1250()
             and self.use_aiter_decode
             and self.use_safe_gate
-            and self.kda_replay_records is None
+            and self.conv1d.bias is None
+            and self.decode_conv1d_weight is not None
+            and self.f_b_proj.bias is None
             and self.hidden_size == 7168
             and self.head_dim == 128
             and self.conv_size == 4
             and conv_state_dtype == torch.bfloat16
             and vllm_config.model_config.dtype == torch.bfloat16
         ):
-            from vllm.models.kimi_k3.amd.kda_mono import load_kda_mono
+            from vllm.models.kimi_k3.amd.kda_mono import (
+                MAX_DECODE_TOKENS,
+                MAX_TOKENS_PER_SEQ,
+                load_kda_mono,
+            )
 
             self._kda_mono = load_kda_mono()
-            # Empty tensor = "no cu_seqlens / num_accepted" for the plain decode launch
+            self._kda_mono_max_m = MAX_DECODE_TOKENS
+            self._kda_mono_max_t = MAX_TOKENS_PER_SEQ
             self._kda_mono_none = torch.empty(0, dtype=torch.int32)
+            self._kda_mono_none_f32 = torch.empty(0, dtype=torch.float32)
             logger.info_once("Kimi-K3.1 KDA decode monokernel (gfx1250) is enabled.")
 
         compilation_config = vllm_config.compilation_config
@@ -445,10 +453,29 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         n = m.num_actual_tokens
         spec = m.spec_sequence_masks is not None
         if (
-            m.num_prefills != 0
-            or (not spec and m.num_decodes == 0)
+            n <= 0
+            or n > self._kda_mono_max_m
+            or m.num_prefills != 0
+            or (spec and (m.num_decodes != 0 or m.num_spec_decodes <= 0))
+            or (not spec and m.num_decodes <= 0)
+            or projected.dtype != torch.bfloat16
+            or projected.shape[0] < n
+            or projected.stride(1) != 1
+            or (projected.stride(0) & 3) != 0
+            or core_attn_out.shape[1] < n
+            or not core_attn_out.is_contiguous()
+            or self.f_b_proj.weight.dtype != torch.bfloat16
+            or not self.f_b_proj.weight.is_contiguous()
+            or self.f_b_proj.weight.shape != (self.local_projection_size, self.head_dim)
+            or conv_state.dtype != torch.bfloat16
+            or conv_state.dim() != 3
+            or conv_state.shape[1] != 3 * self.local_projection_size
             or recurrent_state.dtype != torch.float32
+            or recurrent_state.stride(1) != self.head_dim * self.head_dim
+            or recurrent_state.stride(2) != self.head_dim
+            or recurrent_state.stride(3) != 1
             or self.o_norm.weight.dtype != torch.bfloat16
+            or not self.o_norm.weight.is_contiguous()
         ):
             return False
         none = self._kda_mono_none
@@ -458,18 +485,62 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                 m.spec_query_start_loc,
                 m.num_accepted_tokens,
             )
-            if idx is None or cu is None or acc is None or idx.shape[-1] > 8:
+            if (
+                idx is None
+                or idx.dim() != 2
+                or idx.stride(1) != 1
+                or idx.shape[0] < m.num_spec_decodes
+                or idx.shape[-1] < 1
+                or idx.shape[-1] > self._kda_mono_max_t
+                or cu is None
+                or not cu.is_contiguous()
+                or cu.numel() < m.num_spec_decodes + 1
+                or acc is None
+                or not acc.is_contiguous()
+                or acc.numel() < m.num_spec_decodes
+                or conv_state.shape[-1] < 2 + idx.shape[-1]
+            ):
                 return False
-            num_seqs, cu = m.num_spec_decodes, cu[: m.num_spec_decodes + 1]
+            num_seqs, num_slots, cu = (
+                m.num_spec_decodes,
+                idx.shape[-1],
+                cu[: m.num_spec_decodes + 1],
+            )
         else:
             idx = m.non_spec_state_indices_tensor
-            if idx is None:
+            if (
+                idx is None
+                or idx.dim() != 1
+                or idx.shape[0] < n
+                or conv_state.shape[-1] < 3
+            ):
                 return False
-            idx, cu, acc, num_seqs = idx[:n], none, none, n
+            idx, cu, acc, num_seqs, num_slots = idx[:n], none, none, n, 1
         if idx.dtype != torch.int32 or any(
             t.numel() and t.dtype != torch.int32 for t in (cu, acc)
         ):
             return False
+        cache_updates = spec and self.use_kda_replay
+        rec = self._kda_mono_none_f32
+        rec_rows = none
+        if cache_updates and self.kda_replay_records is not None:
+            r = self.kda_replay_records
+            rr = m.spec_record_rows
+            if (
+                rr is None
+                or rr.dtype != torch.int32
+                or not rr.is_contiguous()
+                or rr.numel() < num_seqs
+                or r.dtype != torch.float32
+                or r.dim() != 4
+                or r.stride(-1) != 1
+                or r.shape[0] < 1
+                or r.shape[1] != self.local_num_heads
+                or r.shape[2] < num_slots - 1
+                or r.shape[3] != 3 * self.head_dim
+            ):
+                return False
+            rec, rec_rows = r, rr
         self._kda_mono.kda_mono_core(
             projected[:n],
             self.f_b_proj.weight,
@@ -484,10 +555,12 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             self.o_norm.weight,
             core_attn_out.view(core_attn_out.shape[1], -1)[:n],
             num_seqs,
-            1,
+            num_slots,
             self.gate_lower_bound,
             self.o_norm.eps,
-            spec and self.use_kda_replay,
+            cache_updates,
+            rec,
+            rec_rows,
         )
         return True
 
