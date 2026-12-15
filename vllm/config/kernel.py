@@ -440,6 +440,15 @@ class KernelConfig:
     under VLLM_BATCH_INVARIANT or when the query heads are not a multiple of
     the KV heads."""
 
+    rocm_dspark_draft_monokernel: bool = False
+    """If True, on gfx1250 Kimi-K3.1's GQA DSpark drafter runs its decode steps
+    on the HIP monokernels in vllm/models/kimi_k3/amd/dspark_mono (per layer:
+    norm + qkv + q/k norm + RoPE + KV insert, attention, o_proj, norm + gate_up
+    + SiLU, down; one launch per Markov position; one for the context K/V) for
+    up to 128 draft rows, built with hipcc at load. Same BF16 rounding points as
+    the stock kernels; FP32 summation orders differ, so outputs can differ in
+    the last BF16 bit. Other shapes and models keep the stock path."""
+
     rocm_sparse_mla_fused_q: bool = False
     """If True, on gfx1250 the Kimi-K3 sparse MLA (fp8_k3_mla_640 cache) passes
     the bf16 (q_nope, q_pe) pair to aiter's sparse_mla_fwd, which quantizes q

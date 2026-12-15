@@ -133,6 +133,17 @@ class KimiK3ForConditionalGeneration(
             )
 
         self.quant_config = quant_config
+        if (
+            vllm_config.kernel_config.rocm_dspark_draft_monokernel
+            and current_platform.is_rocm()
+        ):
+            from vllm.platforms.rocm import on_gfx1250
+
+            if on_gfx1250():
+                # The speculator loads the drafter after this model is built.
+                from .dspark_mono import register
+
+                register()
         with self._mark_language_model(vllm_config):
             self.language_model = init_vllm_registered_model(
                 vllm_config=vllm_config,
