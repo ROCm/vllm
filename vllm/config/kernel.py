@@ -365,6 +365,11 @@ class KernelConfig:
     keeps the routed chain on the launch queue and the cross-queue fork/join hops
     land on the shorter shared branch instead of the critical path."""
 
+    rocm_kda_decode_monokernel: bool = False
+    """If True, on gfx1250 the Kimi-K3.1 KDA decode layer runs f_b_proj, the short
+    conv, the FP32 recurrence (ReplaySSM records included) and the gated RMSNorm as
+    one HIP launch instead of the f_b_proj GEMM plus AITER's Gluon KDA kernel."""
+
     rocm_fused_dsa_prologue: bool = False
     """If True, on gfx1250 the Kimi-K3 MXFP4 DSA indexer runs its key LayerNorm,
     key quant + cache write, query quant and head weights as one Triton launch

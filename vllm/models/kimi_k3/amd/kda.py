@@ -65,6 +65,7 @@ from vllm.models.kimi_k3.amd.ops.third_party.kda import (
     fused_recurrent_kda,
     fused_recurrent_kda_packed_decode,
 )
+from vllm.platforms.rocm import on_gfx1250
 from vllm.third_party.flash_linear_attention.ops.kda import FusedRMSNormGated
 from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 from vllm.v1.attention.backend import AttentionBackend
@@ -337,6 +338,27 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             prefix=f"{prefix}.o_proj",
         )
 
+        # Opt-in gfx1250 K3.1 decode monokernel (f_b_proj + conv + recurrence + norm)
+        self._kda_mono = None
+        if (
+            vllm_config.kernel_config.rocm_kda_decode_monokernel
+            and on_gfx1250()
+            and self.use_aiter_decode
+            and self.use_safe_gate
+            and self.kda_replay_records is None
+            and self.hidden_size == 7168
+            and self.head_dim == 128
+            and self.conv_size == 4
+            and conv_state_dtype == torch.bfloat16
+            and vllm_config.model_config.dtype == torch.bfloat16
+        ):
+            from vllm.models.kimi_k3.amd.kda_mono import load_kda_mono
+
+            self._kda_mono = load_kda_mono()
+            # Empty tensor = "no cu_seqlens / num_accepted" for the plain decode launch
+            self._kda_mono_none = torch.empty(0, dtype=torch.int32)
+            logger.info_once("Kimi-K3.1 KDA decode monokernel (gfx1250) is enabled.")
+
         compilation_config = vllm_config.compilation_config
         if prefix in compilation_config.static_forward_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
@@ -385,9 +407,12 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         projected = projected_qkvgfab.split(split_sizes, dim=-1)
         mixed_qkv, g_proj_states, f_a, beta = projected[:4]
 
-        g1 = self.f_b_proj(f_a)[0]
+        # With the monokernel on, f_b_proj runs inside it (or in _forward's fallback)
+        g1 = None
+        if self._kda_mono is None:
+            g1 = self.f_b_proj(f_a)[0]
+            g1 = rearrange(g1, "n (h d) -> 1 n h d", d=self.head_dim)
         beta = beta.unsqueeze(0)
-        g1 = rearrange(g1, "n (h d) -> 1 n h d", d=self.head_dim)
         g2 = rearrange(g_proj_states, "... (h d) -> ... h d", d=self.head_dim)
 
         core_attn_out = torch.empty(
@@ -402,18 +427,79 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             g2=g2,
             beta=beta,
             core_attn_out=core_attn_out,
+            projected=projected_qkvgfab if g1 is None else None,
         )
         core_attn_out = rearrange(core_attn_out, "1 n h d -> n (h d)")
         return self.o_proj(core_attn_out)[0]
+
+    def _forward_mono(
+        self,
+        m: GDNAttentionMetadata,
+        projected: torch.Tensor,
+        core_attn_out: torch.Tensor,
+    ) -> bool:
+        """Run the decode monokernel; False leaves the batch to the production path."""
+        conv_state, recurrent_state = self.kv_cache
+        if not is_conv_state_dim_first():
+            conv_state = conv_state.transpose(-1, -2)
+        n = m.num_actual_tokens
+        spec = m.spec_sequence_masks is not None
+        if (
+            m.num_prefills != 0
+            or (not spec and m.num_decodes == 0)
+            or recurrent_state.dtype != torch.float32
+            or self.o_norm.weight.dtype != torch.bfloat16
+        ):
+            return False
+        none = self._kda_mono_none
+        if spec:
+            idx, cu, acc = (
+                m.spec_state_indices_tensor,
+                m.spec_query_start_loc,
+                m.num_accepted_tokens,
+            )
+            if idx is None or cu is None or acc is None or idx.shape[-1] > 8:
+                return False
+            num_seqs, cu = m.num_spec_decodes, cu[: m.num_spec_decodes + 1]
+        else:
+            idx = m.non_spec_state_indices_tensor
+            if idx is None:
+                return False
+            idx, cu, acc, num_seqs = idx[:n], none, none, n
+        if idx.dtype != torch.int32 or any(
+            t.numel() and t.dtype != torch.int32 for t in (cu, acc)
+        ):
+            return False
+        self._kda_mono.kda_mono_core(
+            projected[:n],
+            self.f_b_proj.weight,
+            self.A_log,
+            self.dt_bias,
+            self.decode_conv1d_weight,
+            conv_state,
+            recurrent_state,
+            idx,
+            cu,
+            acc,
+            self.o_norm.weight,
+            core_attn_out.view(core_attn_out.shape[1], -1)[:n],
+            num_seqs,
+            1,
+            self.gate_lower_bound,
+            self.o_norm.eps,
+            spec and self.use_kda_replay,
+        )
+        return True
 
     @eager_break_during_capture
     def _forward(
         self,
         mixed_qkv: torch.Tensor,
-        g1: torch.Tensor,
+        g1: torch.Tensor | None,
         g2: torch.Tensor,
         beta: torch.Tensor,
         core_attn_out: torch.Tensor,
+        projected: torch.Tensor | None = None,
     ) -> None:
         forward_context = get_forward_context()
         attn_metadata_raw = forward_context.attn_metadata
@@ -438,6 +524,14 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         spec_query_start_loc = m.spec_query_start_loc
         num_accepted_tokens = m.num_accepted_tokens
         num_actual_tokens = m.num_actual_tokens
+        if g1 is None:
+            # Monokernel on: it takes the in_proj rows directly, else f_b_proj here
+            assert projected is not None
+            if self._forward_mono(m, projected, core_attn_out):
+                return
+            f_a_start = 4 * self.local_projection_size
+            g1 = self.f_b_proj(projected[:, f_a_start : f_a_start + self.head_dim])[0]
+            g1 = rearrange(g1, "n (h d) -> 1 n h d", d=self.head_dim)
         mixed_qkv = mixed_qkv[:num_actual_tokens]
         g1 = g1[:, :num_actual_tokens]
         beta = beta[:, :num_actual_tokens]
