@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The stock Qwen3 DSpark drafter with its decode steps on the gfx1250 monokernels.
+"""Qwen3 DSpark drafter running decode steps on gfx1250 Gluon TDM monokernels.
 
-Same weights and names as `Qwen3DSparkForCausalLM`. Each hook serves only the
-shapes the kernels are built for (one TP4 rank of Kimi-K3.1's draft, BF16, causal
-sliding window, at most 8 query tokens per request) and otherwise runs the stock
-path. Numerics: the same rounding points as production; only FP32 summation
-orders differ (see csrc/dspark_mono_gfx1250.cu).
+Preserves exact weights and names of `Qwen3DSparkForCausalLM`. Each hook serves
+only the Kimi-K3.1 TP4 BF16 causal sliding-window shapes within the verified
+crossover range (`mono_max_rows = 128`) and falls back to the stock path otherwise.
 """
+
+from __future__ import annotations
 
 import torch
 
@@ -19,24 +19,22 @@ from vllm.model_executor.models.qwen3_dspark import (
     Qwen3DSparkForCausalLM,
     Qwen3DSparkModel,
 )
+from vllm.v1.attention.backends.utils import set_triton_ptr_range
 
 from . import runtime as rt
 
 logger = init_logger(__name__)
 
 MAX_ROWS = 128
-MAX_CONTEXT_ROWS = 16
+MAX_CONTEXT_ROWS = 128
 
 
 class MonoQwen3DSparkModel(Qwen3DSparkModel):
-    """`Qwen3DSparkModel` whose forward and context K/V run the monokernels."""
+    """`Qwen3DSparkModel` whose forward and context K/V run Gluon TDM monokernels."""
 
     mono: rt.DSparkMono | None = None
-    # Stages on the monokernels; the others measured slower than the stock kernels.
-    mono_stages = frozenset({"qkv", "ctx_kv", "final_norm"})
-    # Largest draft step (rows = requests x query tokens) on the monokernels:
-    # measured faster than the stock kernels up to 12 rows, slower from 16.
-    mono_max_rows = 12
+    mono_stages = frozenset({"qkv", "gate_up", "ctx_kv", "final_norm", "markov"})
+    mono_max_rows = MAX_ROWS
 
     def _mono_attention(self, rows: int) -> list[dict] | None:
         """Per-layer cache views and metadata, or None for a batch the kernels skip."""
@@ -50,21 +48,44 @@ class MonoQwen3DSparkModel(Qwen3DSparkModel):
             md, _, kv_cache, slots = get_attention_context(attn.attn.layer_name)
             if md is None or kv_cache is None or slots is None or kv_cache.dim() != 4:
                 return None
-            qsl, seq_lens, table = md.query_start_loc, md.seq_lens, md.block_table
+            qsl = getattr(md, "query_start_loc", None)
+            seq_lens = getattr(md, "seq_lens", None)
+            table = getattr(md, "block_table", None)
+            max_q = getattr(md, "max_query_len", None)
+            max_k = getattr(md, "max_seq_len", None)
+            n_act = getattr(md, "num_actual_tokens", rows)
+            if (
+                qsl is None
+                or seq_lens is None
+                or table is None
+                or max_q is None
+                or max_k is None
+            ):
+                return None
             num_seqs = seq_lens.shape[0]
             ok = (
                 getattr(md, "causal", None) is True
+                and getattr(md, "rswa_window", None) is None
+                and getattr(md, "mm_prefix_range_tensor", None) is None
                 and kv_cache.dtype == torch.bfloat16
+                and kv_cache.shape[1] == rt.KV_HEADS
+                and kv_cache.shape[3] == 2 * rt.HEAD_DIM
                 and attn.sliding_window is not None
-                and md.max_query_len <= rt.MAX_QUERY_LEN
+                and attn.sliding_window >= 1
+                and 1 <= max_q <= rt.MAX_QUERY_LEN
                 and 1 <= num_seqs <= self.mono.max_seqs
+                and 1 <= n_act <= rows
                 and qsl.dtype == seq_lens.dtype == table.dtype == torch.int32
+                and qsl.shape[0] >= num_seqs + 1
+                and table.shape[0] >= num_seqs
                 and slots.dtype == torch.int64
+                and slots.is_contiguous()
                 and slots.shape[0] >= rows
             )
             if not ok:
                 return None
             key_cache, value_cache = kv_cache.transpose(1, 2).split(rt.HEAD_DIM, dim=-1)
+            set_triton_ptr_range(kv_cache, key_cache, value_cache)
             metas.append(
                 {
                     "key_cache": key_cache,
@@ -74,8 +95,10 @@ class MonoQwen3DSparkModel(Qwen3DSparkModel):
                     "query_start_loc": qsl,
                     "seq_lens": seq_lens,
                     "num_seqs": num_seqs,
-                    "max_query_len": md.max_query_len,
-                    "max_seq_len": md.max_seq_len,
+                    "num_actual_tokens": n_act,
+                    "max_query_len": max_q,
+                    "max_seq_len": max_k,
+                    "sliding_window": attn.sliding_window,
                 }
             )
         return metas
@@ -83,22 +106,29 @@ class MonoQwen3DSparkModel(Qwen3DSparkModel):
     def _mono_attention_stock(
         self, q: torch.Tensor, meta: dict, out: torch.Tensor
     ) -> None:
-        """The aiter swa_split attention the Triton backend runs for this drafter."""
-        from aiter.ops.triton.attention.swa_split_attention import swa_split_attention
+        """Stock aiter swa_split_attention for causal sliding-window draft decode."""
+        fn = getattr(self, "_mono_swa_split_fn", None)
+        if fn is None:
+            from aiter.ops.triton.attention.swa_split_attention import (
+                swa_split_attention,
+            )
 
-        window = self.layers[0].self_attn.sliding_window
-        swa_split_attention(
-            q,
+            fn = swa_split_attention
+            self._mono_swa_split_fn = fn
+
+        n_act = meta["num_actual_tokens"]
+        fn(
+            q[:n_act],
             meta["key_cache"],
             meta["value_cache"],
-            out,
+            out[:n_act],
             meta["query_start_loc"],
             meta["max_query_len"],
             meta["seq_lens"],
             meta["max_seq_len"],
             rt.HEAD_DIM**-0.5,
             True,
-            (window - 1, 0),
+            (meta["sliding_window"] - 1, 0),
             meta["block_table"],
         )
 
@@ -118,18 +148,17 @@ class MonoQwen3DSparkModel(Qwen3DSparkModel):
             and input_embeds.dtype == torch.bfloat16
             and input_embeds.is_contiguous()
             and positions.dtype == torch.int64
+            and positions.is_contiguous()
+            and positions.shape[0] >= rows
         )
         metas = self._mono_attention(rows) if ok else None
         if metas is None:
             return super().forward(input_ids, positions, input_embeds)
-        # Default hybrid: the fused qkv launch per layer; stock attention, o_proj
-        # (+ all-reduce), post norm, MLP and final norm, which measured faster.
+
         mono, res, h = self.mono, input_embeds, None
+        flip = 0
         for i, (layer, meta) in enumerate(zip(self.layers, metas, strict=True)):
-            kv = mono._kv_view(
-                meta["key_cache"], meta["value_cache"], meta["slot_mapping"]
-            )
-            res_out = mono.res[i & 1][:rows] if h is not None else None
+            res_out = mono.res[flip][:rows] if h is not None else None
             mono.qkv(
                 self._mono_layers[i],
                 self._mono_cos_sin,
@@ -137,10 +166,14 @@ class MonoQwen3DSparkModel(Qwen3DSparkModel):
                 h,
                 res_out,
                 positions,
-                kv,
+                meta["key_cache"],
+                meta["value_cache"],
+                meta["slot_mapping"],
                 self._rms_norm_eps,
             )
-            res = res if res_out is None else res_out
+            if res_out is not None:
+                res, flip = res_out, flip ^ 1
+
             attn_out = mono.attn_out[:rows]
             self._mono_attention_stock(
                 mono.q[:rows].view(rows, rt.Q_HEADS, rt.HEAD_DIM),
@@ -148,11 +181,22 @@ class MonoQwen3DSparkModel(Qwen3DSparkModel):
                 attn_out.view(rows, rt.Q_HEADS, rt.HEAD_DIM),
             )
             h, _ = layer.self_attn.o_proj(attn_out)
-            hidden, res = layer.post_attention_layernorm(h, res)
-            h = layer.mlp(hidden)
+
+            if "gate_up" in self.mono_stages:
+                res_out = mono.res[flip][:rows]
+                act = mono.gate_up(
+                    self._mono_layers[i], res, h, res_out, self._rms_norm_eps
+                )
+                res, flip = res_out, flip ^ 1
+                h, _ = layer.mlp.down_proj(act)
+            else:
+                hidden, res = layer.post_attention_layernorm(h, res)
+                h = layer.mlp(hidden)
+
         if "final_norm" in self.mono_stages:
-            # A copy: the kernel's output buffer is reused by the next step.
-            return mono.final_norm(res, h, self.norm.weight, self._rms_norm_eps).clone()
+            return mono.final_norm(
+                res, h, self.norm.weight, self._rms_norm_eps, out=torch.empty_like(h)
+            )
         out, _ = self.norm(h, res)
         return out
 
@@ -168,18 +212,41 @@ class MonoQwen3DSparkModel(Qwen3DSparkModel):
             if isinstance(context_slot_mapping, (list, tuple))
             else [context_slot_mapping] * len(self.layers)
         )
+        kv0 = self._attn_layers[0].kv_cache if self._attn_layers else None
         ok = (
             self.mono is not None
             and "ctx_kv" in self.mono_stages
             and self._fused_kv_weight is not None
             and self._fused_kv_bias is None
+            and self._fused_kv_weight.dtype == torch.bfloat16
+            and self._fused_kv_weight.is_contiguous()
+            and tuple(self._fused_kv_weight.shape) == (rt.CTX_ROWS, rt.HIDDEN)
+            and self._k_norm_weights.is_contiguous()
+            and tuple(self._k_norm_weights.shape) == (rt.NUM_LAYERS, rt.HEAD_DIM)
             and 1 <= rows <= MAX_CONTEXT_ROWS
             and context_states.dtype == torch.bfloat16
             and context_states.is_contiguous()
             and context_positions.dtype == torch.int64
-            and all(s is not None and s.dtype == torch.int64 for s in per_layer)
+            and context_positions.is_contiguous()
+            and context_positions.shape[0] >= rows
+            and len(per_layer) == rt.NUM_LAYERS
             and all(
-                a.kv_cache is not None and a.kv_cache.dim() == 4
+                s is not None
+                and s.dtype == torch.int64
+                and s.is_contiguous()
+                and s.shape[0] >= rows
+                for s in per_layer
+            )
+            and kv0 is not None
+            and kv0.dtype == torch.bfloat16
+            and kv0.dim() == 4
+            and kv0.shape[1] == rt.KV_HEADS
+            and kv0.shape[3] == 2 * rt.HEAD_DIM
+            and all(
+                a.kv_cache is not None
+                and a.kv_cache.dtype == torch.bfloat16
+                and a.kv_cache.shape == kv0.shape
+                and a.kv_cache.stride() == kv0.stride()
                 for a in self._attn_layers
             )
         )
@@ -193,6 +260,7 @@ class MonoQwen3DSparkModel(Qwen3DSparkModel):
             key_cache, value_cache = attn.kv_cache.transpose(1, 2).split(
                 rt.HEAD_DIM, dim=-1
             )
+            set_triton_ptr_range(attn.kv_cache, key_cache, value_cache)
             caches.append((key_cache, value_cache, slots))
         self.mono.context_kv(
             context_states,
@@ -231,7 +299,6 @@ class MonoQwen3DSparkForCausalLM(Qwen3DSparkForCausalLM):
             }
             for layer in model.layers
         ]
-        attn0 = model.layers[0].self_attn
         shapes = {
             "qkv": (rt.QKV_ROWS, rt.HIDDEN),
             "o_proj": (rt.HIDDEN, rt.Q_SIZE),
@@ -246,52 +313,90 @@ class MonoQwen3DSparkForCausalLM(Qwen3DSparkForCausalLM):
                 for w in layers
                 for t in w.values()
             )
-            and attn0.qkv_proj.bias is None
-            and attn0.o_proj.bias is None
-            and attn0.v_scale is None
-            and attn0.attention_sink_bias is None
+            and model.norm.weight.dtype == torch.bfloat16
+            and model.norm.weight.is_contiguous()
+            and tuple(model.norm.weight.shape) == (rt.HIDDEN,)
+            and model.hidden_norm.weight.dtype == torch.bfloat16
+            and model.hidden_norm.weight.is_contiguous()
+            and tuple(model.hidden_norm.weight.shape) == (rt.HIDDEN,)
+            and all(
+                layer.self_attn.qkv_proj.bias is None
+                and layer.self_attn.o_proj.bias is None
+                and layer.self_attn.v_scale is None
+                and layer.self_attn.attention_sink_bias is None
+                and layer.self_attn.sliding_window is not None
+                and layer.self_attn.causal
+                and layer.mlp.gate_up_proj.bias is None
+                and layer.mlp.down_proj.bias is None
+                for layer in model.layers
+            )
             and model._rope_is_neox
             and model._rope_head_size == rt.HEAD_DIM
             and model._rope_cos_sin_cache.shape[1] == rt.HEAD_DIM
-            and all(layer.self_attn.causal for layer in model.layers)
         )
         if not ok:
             logger.warning(
                 "DSpark draft monokernel off: not Kimi-K3.1's TP4 draft shapes."
             )
             return
+        for w in layers:
+            w["gate_up_ilv"] = rt.make_interleaved_gate_up_weight(w["gate_up"])
         device = layers[0]["qkv"].device
         model._mono_layers = layers
         model._mono_cos_sin = model._rope_cos_sin_cache.to(torch.bfloat16).contiguous()
         model.mono = rt.DSparkMono(
-            rt.build_library(), device, MAX_ROWS, self._mono_max_seqs, MAX_CONTEXT_ROWS
+            device, MAX_ROWS, max(self._mono_max_seqs, 16), MAX_CONTEXT_ROWS
         )
-        # The monokernel path launches through ctypes, which torch.compile cannot trace.
         model.do_not_compile = True
-        logger.info("DSpark draft monokernel enabled (gfx1250, %d-row cap).", MAX_ROWS)
+        logger.info(
+            "DSpark draft Gluon TDM monokernel enabled (gfx1250, %d-row cap).", MAX_ROWS
+        )
 
     def sample_sequential(
         self, speculator, num_reqs: int, head_hidden: torch.Tensor
     ) -> bool:
-        """The Markov loop as one launch per draft position; False = stock loop."""
+        """Fused Gluon TDM Markov loop (1 launch/position); False = stock fallback."""
         mono, head = self.model.mono, self.model.markov_head
         cache = speculator.draft_logits
         n_spec = speculator.num_speculative_steps
+        w1, w2 = head.markov_w1.weight, head.markov_w2.weight
+        vocab = w2.shape[0]
         ok = (
             mono is not None
             and "markov" in self.model.mono_stages
             and 1 <= num_reqs <= rt.MAX_MARKOV_REQS
+            and n_spec >= 1
             and self.draft_id_to_target_id is None
             and self.logits_processor.scale == 1.0
             and not speculator.use_confidence_head
             and speculator.draft_watermarker is None
             and speculator.acceptance_estimator is None
             and not speculator.use_fp64_gumbel
-            and head.markov_w1.weight.dtype == torch.bfloat16
-            and head.markov_w2.weight.dtype == torch.bfloat16
+            and w1.dtype == torch.bfloat16
+            and w2.dtype == torch.bfloat16
+            and w1.is_contiguous()
+            and w2.is_contiguous()
+            and w2.shape == (vocab, rt.MARKOV_RANK)
+            and w1.shape[1] == rt.MARKOV_RANK
+            and w1.shape[0] >= vocab
+            and vocab % 16 == 0
+            and speculator.draft_tokens.dtype == torch.int64
+            and speculator.draft_tokens.shape[1] >= n_spec
+            and speculator.input_buffers.input_ids.is_contiguous()
+            and speculator._anchor_idx.is_contiguous()
+            and speculator.sample_idx_mapping.is_contiguous()
+            and speculator.sample_pos.is_contiguous()
+            and speculator.seeds.is_contiguous()
             and (
                 cache is None
-                or (cache.row_mapping is None and cache.values.dtype == torch.bfloat16)
+                or (
+                    cache.row_mapping is None
+                    and cache.values.dtype == torch.bfloat16
+                    and cache.values.stride(-1) == 1
+                    and cache.values.shape[1] >= n_spec
+                    and cache.values.shape[2] >= vocab
+                    and speculator.temperature.is_contiguous()
+                )
             )
         )
         if not ok:
@@ -299,11 +404,11 @@ class MonoQwen3DSparkForCausalLM(Qwen3DSparkForCausalLM):
         num_sample = num_reqs * n_spec
         hidden = head_hidden[speculator.sample_indices[:num_sample]]
         base_logits = self.compute_draft_logits(hidden)
-        if (
-            base_logits.dtype != torch.bfloat16
-            or base_logits.shape[1] != head.markov_w2.weight.shape[0]
+        if base_logits.dtype != torch.bfloat16 or base_logits.shape != (
+            num_sample,
+            vocab,
         ):
-            raise RuntimeError("dspark monokernel: unexpected draft logits")
+            return False
         mono.markov(
             head.markov_w1.weight,
             head.markov_w2.weight,
