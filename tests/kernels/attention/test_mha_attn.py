@@ -19,7 +19,7 @@ from vllm.platforms import current_platform
 from vllm.platforms.cpu import CpuPlatform
 from vllm.platforms.cuda import CudaPlatform
 from vllm.platforms.interface import DeviceCapability
-from vllm.platforms.rocm import RocmPlatform, on_mi3xx
+from vllm.platforms.rocm import RocmPlatform, on_cdna, on_mi3xx
 from vllm.utils.torch_utils import set_default_torch_dtype, set_random_seed
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.selector import _cached_get_attn_backend
@@ -47,32 +47,23 @@ if current_platform.is_rocm():
 
 
 @pytest.mark.parametrize("varlen_importable", [True, False])
-def test_rocm_vit_flash_attn_needs_importable_varlen_func(
-    varlen_importable, monkeypatch
-):
-    """With the Triton-AMD kernels installed (e.g. inside AITER) but no
-    importable flash_attn_varlen_func, RDNA ViTs stay on TRITON_ATTN rather
-    than select FLASH_ATTN and fail at its first call."""
+def test_rocm_vit_flash_attn_needs_importable_varlen_func(varlen_importable):
+    """With flash_attn installed but no importable flash_attn_varlen_func,
+    RDNA ViTs stay on TRITON_ATTN rather than select FLASH_ATTN and fail at
+    its first call."""
     from vllm._aiter_ops import rocm_aiter_ops
-    from vllm.platforms import rocm
 
-    monkeypatch.setenv("FLASH_ATTENTION_TRITON_AMD_ENABLE", "TRUE")
-    rocm.flash_attn_triton_available.cache_clear()
-    try:
-        with (
-            patch.object(rocm_aiter_ops, "is_mha_enabled", return_value=False),
-            patch("vllm.platforms.rocm.on_cdna", return_value=False),
-            patch("vllm.platforms.rocm.on_gfx1x", return_value=True),
-            patch("importlib.util.find_spec", return_value=object()),
-            patch(
-                "vllm.v1.attention.backends.fa_utils."
-                "is_flash_attn_varlen_func_available",
-                return_value=varlen_importable,
-            ),
-        ):
-            backend = RocmPlatform.get_vit_attn_backend(64, torch.bfloat16)
-    finally:
-        rocm.flash_attn_triton_available.cache_clear()
+    with (
+        patch.object(rocm_aiter_ops, "is_mha_enabled", return_value=False),
+        patch("vllm.platforms.rocm.on_cdna", return_value=False),
+        patch("vllm.platforms.rocm.on_gfx1x", return_value=True),
+        patch("importlib.util.find_spec", return_value=object()),
+        patch(
+            "vllm.v1.attention.backends.fa_utils.is_flash_attn_varlen_func_available",
+            return_value=varlen_importable,
+        ),
+    ):
+        backend = RocmPlatform.get_vit_attn_backend(64, torch.bfloat16)
     assert backend == (
         AttentionBackendEnum.FLASH_ATTN
         if varlen_importable
@@ -92,15 +83,28 @@ def test_mha_attn_platform(default_vllm_config, device: str):
             attn = MMEncoderAttention(16, 64, scale=1)
             assert attn.attn_backend == AttentionBackendEnum.TORCH_SDPA
     elif device == "hip":
-        with (
-            patch("vllm.model_executor.models.vision.current_platform", RocmPlatform()),
-        ):
-            attn = MMEncoderAttention(16, 64, scale=1)
-            # On RDNA, uses FLASH_ATTN if triton backend available, else TRITON_ATTN
-            assert attn.attn_backend in {
-                AttentionBackendEnum.FLASH_ATTN,
-                AttentionBackendEnum.TRITON_ATTN,
-            }
+        # Without AITER: FLASH_ATTN, or TRITON_ATTN on RDNA without flash_attn.
+        cases: list[tuple[bool, set[AttentionBackendEnum]]] = [
+            (
+                False,
+                {AttentionBackendEnum.FLASH_ATTN, AttentionBackendEnum.TRITON_ATTN},
+            )
+        ]
+        if on_cdna():
+            cases.append((True, {AttentionBackendEnum.ROCM_AITER_FA}))
+        for aiter_mha_enabled, expected_backends in cases:
+            with (
+                patch(
+                    "vllm.model_executor.models.vision.current_platform",
+                    RocmPlatform(),
+                ),
+                patch(
+                    "vllm._aiter_ops.rocm_aiter_ops.is_mha_enabled",
+                    return_value=aiter_mha_enabled,
+                ),
+            ):
+                attn = MMEncoderAttention(16, 64, scale=1)
+                assert attn.attn_backend in expected_backends
     else:
         # Test CUDA with head_size=64 (divisible by 32)
         # - should use vLLM's FlashAttention

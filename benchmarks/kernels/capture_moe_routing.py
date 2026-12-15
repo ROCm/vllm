@@ -3,24 +3,24 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Capture real MoE routing (topk_ids) from live prefills of a W4A16 MoE model.
 
-Feeds the ``captured:<file>`` routing model of
+Feeds the `captured:<file>` routing model of
 benchmarks/kernels/sweep_hybrid_w4a16_moe_triton.py.
 
-Hook point: ``HybridW4A16MoEExperts.apply`` is wrapped in-process (class
-attribute replaced before the engine is built).  ``topk_ids`` is the
+Hook point: `HybridW4A16MoEExperts.apply` is wrapped in-process (class
+attribute replaced before the engine is built).  `topk_ids` is the
 exact tensor the hybrid W4A16 experts see, i.e. after the router, top-k
 selection and renormalisation, so no model code is touched.  The engine
 runs in-process (VLLM_ENABLE_V1_MULTIPROCESSING=0), eager, with prefix
 caching off.  One prompt of exactly N tokens is generated with
-max_tokens=1 per N, so the first ``--layers`` apply() calls of that
+max_tokens=1 per N, so the first `--layers` apply() calls of that
 generate() are layers 0..L-1 of the prefill step (assumes every layer is
 an MoE layer, true for Qwen3-30B-A3B).
 
-Prompts are natural English prose (repo docs by default, ``--text-file``
+Prompts are natural English prose (repo docs by default, `--text-file`
 to override), tokenized and cut to the exact length, with a different
 offset per length.
 
-Output: torch file ``{"meta": {...}, "routing": {num_tokens: [ids_l0, ...]}}``
+Output: torch file `{"meta": {...}, "routing": {num_tokens: [ids_l0, ...]}}`
 with each ids a CPU int32 tensor [num_tokens, top_k].
 
 Usage:

@@ -3,14 +3,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Sweep tuning parameters for the fused-MoE int4 skinny GEMM kernel.
 
-Counterpart to ``sweep_int4g_kernel.py`` / ``sweep_w8a8_kernel.py`` /
-``sweep_bf16_kernel.py`` but for the MoE-routed int4 path:
-``fused_moe_wvSplitK_int4_gemm``.  Uses the 4-axis sweep op
-``fused_moe_wvSplitK_int4_gemm_sweep`` (gated behind
-``VLLM_SKINNY_GEMM_SWEEP=1``; build with that flag to expose it).
+Counterpart to `sweep_int4g_kernel.py` / `sweep_w8a8_kernel.py` /
+`sweep_bf16_kernel.py` but for the MoE-routed int4 path:
+`fused_moe_wvSplitK_int4_gemm`.  Uses the 4-axis sweep op
+`fused_moe_wvSplitK_int4_gemm_sweep` (gated behind
+`VLLM_SKINNY_GEMM_SWEEP=1`; build with that flag to expose it).
 
-Each cell sweeps ``YTILE x UNRL x A_CHUNK x WvPrGrp`` and anchors the
-result with one call to the production ``fused_moe_wvSplitK_int4_gemm``
+Each cell sweeps `YTILE x UNRL x A_CHUNK x WvPrGrp` and anchors the
+result with one call to the production `fused_moe_wvSplitK_int4_gemm`
 op — that anchor is the dispatcher's pick at the same shape, useful both
 as a baseline and as the verification number any external rig should
 match.

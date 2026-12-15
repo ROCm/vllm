@@ -17,7 +17,7 @@ from vllm.config import (
     VllmConfig,
     set_current_vllm_config,
 )
-from vllm.models.muse_spark.common.dspark import MuseSparkDSparkForCausalLM
+from vllm.models.muse_spark import MuseSparkDSparkForCausalLM
 from vllm.transformers_utils.config import get_config
 from vllm.transformers_utils.configs.muse_spark import (
     GatedDeltaNetArgs,
@@ -121,7 +121,7 @@ def _dspark_speculative_config(tmp_path, **draft) -> SpeculativeConfig:
 
 def test_dspark_speculative_config_preserves_architecture(tmp_path):
     config = _dspark_speculative_config(tmp_path)
-    assert config.parallel_drafting
+    assert config.speculator_config.parallel_drafting
     assert config.draft_model_config.architectures == ["MuseSparkDSparkModel"]
     assert isinstance(config.draft_model_config.hf_config, MuseSparkDSparkConfig)
 

@@ -7,7 +7,7 @@ def _view_ptr_range(self: torch.Tensor) -> int:
     """Upper bound on the extent of the view in bytes.
 
     Triton's AMD backend uses more efficient 32-bit buffer ops when
-    ``ptr_range()`` returns < 2 GiB.  When no ``ptr_range()`` is
+    `ptr_range()` returns < 2 GiB.  When no `ptr_range()` is
     defined, it judges from the full size of the underlying
     allocation, which can exceed 2 GiB for things like the KV cache.
     """

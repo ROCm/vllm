@@ -3,15 +3,15 @@
 """Dispatch for the rdna_moe_gemm W4A16 MoE prefill GEMM (gfx11 / RDNA3).
 
 Enabled by default on gfx11 builds (where the kernel is compiled); set
-``VLLM_MOE_HIP=0`` to force the Triton path or ``VLLM_MOE_HIP=1`` to force-enable.
+`VLLM_MOE_HIP=0` to force the Triton path or `VLLM_MOE_HIP=1` to force-enable.
 When active and the routed problem matches one of the tuned Qwen3.6-35B-A3B
 prefill MoE shapes, the producer/consumer WMMA kernel replaces the Triton
-``fused_moe_kernel_gptq_awq`` for that GEMM.  Any other shape, arch, or an
+`fused_moe_kernel_gptq_awq` for that GEMM.  Any other shape, arch, or an
 explicit disable falls through to Triton unchanged, so the path is A/B-able.
 
-The kernel itself is compiled into ``_rocm_C``
-(``csrc/rocm/moe_gemm_w4a16_wmma.cu``; the WMMA body is gfx11-only, a stub
-elsewhere) and exposed as ``torch.ops._rocm_C.moe_gemm_w4a16``.  This module just
+The kernel itself is compiled into `_rocm_C`
+(`csrc/rocm/moe_gemm_w4a16_wmma.cu`; the WMMA body is gfx11-only, a stub
+elsewhere) and exposed as `torch.ops._rocm_C.moe_gemm_w4a16`.  This module just
 makes the dispatch decision host-side (env + shape predicate) and wraps the call
 as a registered vLLM custom op with a no-op fake, so the path is graph-safe under
 torch.compile.
@@ -89,7 +89,7 @@ def _moe_gemm_w4a16_impl(
 ) -> None:
     """Run the rdna_moe_gemm WMMA W4A16 MoE GEMM, writing into C in place.
 
-    Callers MUST gate on ``prefill_uses_rdna_moe_gemm`` first (shape+dtype, so the
+    Callers MUST gate on `prefill_uses_rdna_moe_gemm` first (shape+dtype, so the
     block_m choice and this dispatch agree). The kernel validates shape and dtype
     with TORCH_CHECK, so a mismatch raises rather than silently falling back.
 

@@ -5,13 +5,13 @@
 Routes based on batch size M:
   M <= MAX_SKINNY_BATCH_SIZE: HIP skinny GEMM (wvSplitK_int4_g)
   M >= MIN_DENSE_M[dtype]: dense GEMM on a cached dequantized copy, when
-      ``KernelConfig.rdna_hybrid_w4a16_prefill_dequant`` is "enable"
+      `KernelConfig.rdna_hybrid_w4a16_prefill_dequant` is "enable"
   otherwise: Triton W4A16 fused dequant GEMM
 
 Stores weights ONCE in skinny layout [N, K//8] int32 (ExLlama shuffle).
 Both the HIP skinny kernel and the triton kernel read from this single
 weight copy. The triton kernel transposes tiles in-register. An optional
-dense copy is cached when ``rdna_hybrid_w4a16_prefill_dequant`` is enabled.
+dense copy is cached when `rdna_hybrid_w4a16_prefill_dequant` is enabled.
 """
 
 from contextlib import AbstractContextManager, nullcontext
@@ -95,18 +95,23 @@ def _on_gfx115x() -> bool:
     return on_gfx115x()
 
 
+def _min_kv_cache_bytes(vllm_config) -> int:
+    """KV cache bytes of one max_model_len request."""
+    from vllm.v1.worker.gpu.attn_utils import get_kv_cache_layer_configs
+
+    return sum(
+        layer.max_memory_usage_bytes(vllm_config)
+        for layer in get_kv_cache_layer_configs(vllm_config).values()
+    )
+
+
 def _fits_in_memory_budget(nbytes: int, device: torch.device) -> bool:
     # Same budget the KV cache is later sized from. Keep room for the
     # activation peak and for KV of one max_model_len request (the floor the
     # engine enforces), else startup fails later with a generic KV-cache error.
-    from vllm.v1.core.kv_cache_planning import max_memory_usage_bytes
-    from vllm.v1.worker.gpu.attn_utils import get_kv_cache_spec
-
     vllm_config = get_current_vllm_config()
     util = vllm_config.cache_config.resolved_gpu_memory_utilization
-    min_kv_bytes = max_memory_usage_bytes(
-        vllm_config, get_kv_cache_spec(vllm_config).values()
-    )
+    min_kv_bytes = _min_kv_cache_bytes(vllm_config)
     # Peak activation + CUDA graph pool measured on gfx1151 at max_model_len
     # 4096: 0.85 GiB (Qwen3-4B) to 3.27 GiB (Gemma-4-31B, MTP-3).
     activation_headroom_bytes = 4 * GiB_bytes
@@ -169,8 +174,8 @@ def _target_is_gfx1x() -> bool:
 @triton.jit
 def _int4_pair_to_fp16x2(x):
     """Unpack two packed int4 nibbles into a uint32 holding two fp16 lanes,
-    each equal to 1024 + nibble, with one ``v_and_or_b32``
-    (``(x & 0x000F000F) | 0x64006400``).
+    each equal to 1024 + nibble, with one `v_and_or_b32`
+    (`(x & 0x000F000F) | 0x64006400`).
 
     OR-ing a 4-bit nibble into the low mantissa of fp16 1024.0 (0x6400)
     bitcasts to exactly 1024+n (CK's i4_to_half trick). Doing it on a full
@@ -193,7 +198,7 @@ _TRITON_GE_3_9 = tl.constexpr(Version(triton.__version__).release[:2] >= (3, 9))
 
 @triton.jit
 def _layout_barrier(x):
-    """Return ``x`` unchanged through an opaque, non-pure op.
+    """Return `x` unchanged through an opaque, non-pure op.
 
     Emits no instructions (empty asm, output tied to input), but Triton does not
     rematerialize the op (triton-lang/triton#11001), so layout conversions are
@@ -244,14 +249,14 @@ def _triton_w4a16_skinny_fmt_kernel(
                | (val[1]<<16) | (val[3]<<20) | (val[5]<<24) | (val[7]<<28)
 
     Two dequant paths, chosen at the layer's sym/asym nature:
-      - HAS_ZP=True (asymmetric): read the carrier ``packed_scale_zp_ptr``
+      - HAS_ZP=True (asymmetric): read the carrier `packed_scale_zp_ptr`
         [N, K//G] (one fp32 per (n, group)) — it folds the per-group scale AND
         the zero-point offset into a single load, replacing the separate scale +
         zp loads. Layout: fp16 = scale | bias_eff (= -8*scale - scaled_zp),
         dequant (nibble-1024)*scale + bias_eff via the magic-const fp16 unpack;
         bf16 = scale | zp_int, dequant (nibble - zp_int)*scale.
       - HAS_ZP=False (symmetric): the -8 offset is a constant, so there is
-        no second load to fold — read ``scales_ptr`` directly and subtract the
+        no second load to fold — read `scales_ptr` directly and subtract the
         constant 8. fp16: (nibble - 1032)*scale via the magic unpack; bf16:
         (nibble - 8)*scale. (No carrier overhead for the sym fast path.)
     """
@@ -537,9 +542,9 @@ def triton_w4a16_skinny_fmt_gemm(
 ) -> torch.Tensor:
     """Fused W4A16 GEMM reading skinny weights [N, K//8].
 
-    Asymmetric layers pass ``packed_scale_zp`` (the carrier that folds scale +
+    Asymmetric layers pass `packed_scale_zp` (the carrier that folds scale +
     zero-point into one load); symmetric layers leave it None and the kernel
-    reads ``scales`` directly with a constant -8 offset (no carrier overhead —
+    reads `scales` directly with a constant -8 offset (no carrier overhead —
     sym has no second load to fold).
 
     Args:
@@ -726,7 +731,7 @@ _STRIDE_PAD_BYTES = 128  # one cache line
 
 
 def padded_row_stride_bytes(row_bytes: int) -> int:
-    """Smallest row stride >= ``row_bytes`` that is an odd multiple of 128 B.
+    """Smallest row stride >= `row_bytes` that is an odd multiple of 128 B.
 
     The gfx115x W4A16 GEMMs have no per-workgroup K offset (StaggerU), so
     weight rows whose stride is a multiple of 256 B -- and above all of 1 KiB
@@ -765,7 +770,7 @@ def _group_stride_pad(num_groups: int, elem_bytes: int) -> int:
 
 
 def _pad_group_rows(t: torch.Tensor, pad_groups: int) -> torch.Tensor:
-    """Re-lay-out ``t`` so each row is ``pad_groups`` columns further apart."""
+    """Re-lay-out `t` so each row is `pad_groups` columns further apart."""
     if not pad_groups:
         # is_contiguous() ignores a size-1 dim's stride, so a per-channel
         # scale (a transposed [1, N] view, i.e. [N, 1] with stride(1) == N)
@@ -789,7 +794,7 @@ def pack_skinny_int4(unpacked: torch.Tensor) -> torch.Tensor:
     """Pack [N, K] uint4 into the skinny weight layout the kernels consume.
 
     ExLlama shuffle to [N, K//8] int32, viewed as int8 [N, K//2]. On gfx115x
-    each row is padded to ``padded_row_stride_bytes``.
+    each row is padded to `padded_row_stride_bytes`.
     """
     shuffled = pack_int4_exllama_shuffle(unpacked)
     n_rows, k8 = shuffled.shape
@@ -813,8 +818,8 @@ def dequantize_w4a16(
 ) -> torch.Tensor:
     """Dequantize [N, K] int32 uint4 values (natural K order) to [N, K] dtype.
 
-    ``scales`` and ``zp`` are [N, K//G]; without ``zp`` the constant
-    ``zp_bias`` is subtracted.
+    `scales` and `zp` are [N, K//G]; without `zp` the constant
+    `zp_bias` is subtracted.
     """
     N_dim, K_dim = unpacked.shape
     w = unpacked.view(N_dim, K_dim // group_size, group_size).to(dtype)
@@ -860,7 +865,7 @@ def pack_scale_zp_carrier(
 
 
 def _pad_activation_rows(x_2d: torch.Tensor) -> torch.Tensor:
-    """Copy ``x_2d`` into a row-padded buffer when its row stride is on the cliff.
+    """Copy `x_2d` into a row-padded buffer when its row stride is on the cliff.
 
     The packed weight is padded once at load time, but activations are produced
     fresh every step, so this materialises a padded copy.
@@ -989,7 +994,7 @@ class RDNAHybridW4A16LinearKernel(MPLinearKernel):
     Stores weights once in skinny layout [N, K//8] (ExLlama shuffle packed).
     Both the HIP skinny kernel and the triton kernel read from this single
     weight copy, with an optional dense prefill copy when
-    ``rdna_hybrid_w4a16_prefill_dequant`` is enabled.
+    `rdna_hybrid_w4a16_prefill_dequant` is enabled.
     """
 
     SUPPORTED_QUANT_TYPES = [

@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""A/B bench for the tiny-dot scalar projection in ``rocm_unquantized_gemm``.
+"""A/B bench for the tiny-dot scalar projection in `rocm_unquantized_gemm`.
 
 Times three implementations at the shared_expert_gate shape (1x1xK)
 by calling each backend directly:
 
-  - BLAS path: ``torch.nn.functional.linear`` (hipBLASLt on ROCm).  This
-    is what the dispatcher in ``vllm/model_executor/layers/utils.py``
-    would route to for any tiny ``Linear(hidden, 1)`` before the
+  - BLAS path: `torch.nn.functional.linear` (hipBLASLt on ROCm).  This
+    is what the dispatcher in `vllm/model_executor/layers/utils.py`
+    would route to for any tiny `Linear(hidden, 1)` before the
     SEED-6 / Triton fast paths were added.
-  - SEED-6 eager fused: ``(x*w).sum(dtype=x.dtype)`` -- the 2-launch
+  - SEED-6 eager fused: `(x*w).sum(dtype=x.dtype)` -- the 2-launch
     Triton-free fast path that SEED-6 wired into the dispatcher.
-  - Triton: ``_tiny_dot_triton`` -- the single-block Triton kernel added
+  - Triton: `_tiny_dot_triton` -- the single-block Triton kernel added
     by this PR (production pick for K <= 4096 + bias=None).
 
 Usage:

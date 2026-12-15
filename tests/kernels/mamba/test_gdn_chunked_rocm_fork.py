@@ -46,7 +46,7 @@ def test_op_is_registered():
 
 @contextlib.contextmanager
 def _accelerated_paths_disabled():
-    """Force ``chunk_gated_delta_rule`` onto the Triton kernels."""
+    """Force `chunk_gated_delta_rule` onto the Triton kernels."""
     saved_hip = envs.VLLM_GDN_HIP
     envs.VLLM_GDN_HIP = False
     chunk_rocm._available.cache_clear()
@@ -203,7 +203,7 @@ def test_initial_state_dtypes(state_dtype):
 
 @torch.inference_mode()
 def test_core_attn_out_aliasing():
-    """``out`` is a view into a caller-owned buffer; it must not overrun it."""
+    """`out` is a view into a caller-owned buffer; it must not overrun it."""
     from vllm.third_party.flash_linear_attention.ops.chunk_rocm import chunk_gdn_hip_fwd
 
     q, k, v, g, beta, initial_state, cu_seqlens = _make_inputs(
