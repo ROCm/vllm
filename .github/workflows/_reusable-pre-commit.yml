@@ -53,10 +53,10 @@ jobs:
     needs: pre-run-check
     if: >-
       ${{ !cancelled() &&
-      github.repository == 'vllm-project/vllm' &&
+      github.repository == 'ROCm/vllm' &&
       (github.event_name == 'pull_request' || github.event_name == 'push') &&
       (needs.pre-run-check.result == 'success' || needs.pre-run-check.result == 'skipped') }}
-    runs-on: [self-hosted, linux, x64, vllm-runners]
+    runs-on: ubuntu-latest
     outputs:
       result: ${{ steps.record-result.outputs.result }}
     steps:
