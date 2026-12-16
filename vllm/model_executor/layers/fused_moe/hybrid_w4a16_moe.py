@@ -19,11 +19,6 @@ import torch
 import vllm.envs as envs
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.logger import init_logger
-
-if TYPE_CHECKING:
-    from vllm.model_executor.layers.fused_moe.oracle.int_wna16 import (
-        WNA16MoEBackend,
-    )
 from vllm.model_executor.layers.fused_moe.activation import (
     MoEActivation,
     apply_moe_activation,
@@ -49,6 +44,11 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
 from vllm.v1.utils import record_function_or_nullcontext
+
+if TYPE_CHECKING:
+    from vllm.model_executor.layers.fused_moe.oracle.int_wna16 import (
+        WNA16MoEBackend,
+    )
 
 logger = init_logger(__name__)
 
@@ -830,7 +830,7 @@ class HybridW4A16MoEExperts(mk.FusedMoEExpertsModular):
 def hybrid_w4a16_moe_enabled(moe: FusedMoEConfig, backend: "WNA16MoEBackend") -> bool:
     """Whether a 4-bit MoE layer should use HybridW4A16MoEExperts: gfx11/gfx12
     with the HIP op built, VLLM_MOE_HYBRID_W4A16 set, no explicit
-    --moe-backend, and the oracle did not pick the FlyDSL kernels.
+    --moe-backend, and the oracle did not pick AITER's kernels.
     """
     from vllm.model_executor.layers.fused_moe.oracle.int_wna16 import (
         WNA16MoEBackend,
@@ -839,7 +839,7 @@ def hybrid_w4a16_moe_enabled(moe: FusedMoEConfig, backend: "WNA16MoEBackend") ->
     if not (
         envs.VLLM_MOE_HYBRID_W4A16
         and moe.moe_backend == "auto"
-        and backend != WNA16MoEBackend.AITER_RDNA
+        and backend != WNA16MoEBackend.AITER
         and current_platform.is_rocm()
     ):
         return False

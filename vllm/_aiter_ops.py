@@ -2463,7 +2463,6 @@ class rocm_aiter_ops:
     _MOE_DISPATCH_POLICY: int | None = None
 
     @classmethod
-    @if_aiter_supported
     def get_moe_dispatch_policy(cls) -> int:
         """Cached MoE sorting dispatch policy."""
         if cls._MOE_DISPATCH_POLICY is None:
@@ -2596,6 +2595,14 @@ class rocm_aiter_ops:
     def is_rdna_linear_enabled(cls) -> bool:
         """RDNA analog of is_linear_enabled() (aiter Triton blockscale)."""
         return cls.is_rdna_aiter_enabled() and cls._LINEAR_ENABLED
+
+    @classmethod
+    def is_rdna_fused_moe_enabled(cls) -> bool:
+        """AITER's fused MoE on RDNA: on by default with AITER installed, off
+        with VLLM_ROCM_USE_AITER_MOE=0. Unlike `is_fused_moe_enabled()` it
+        does not need VLLM_ROCM_USE_AITER, which would turn on other AITER
+        ops."""
+        return is_aiter_found_and_supported_on_rdna() and cls._FMOE_ENABLED
 
     @classmethod
     @if_aiter_supported

@@ -85,7 +85,6 @@ class WNA16MoEBackend(Enum):
     XPU = "XPU"
     EMULATION = "EMULATION"
     RDNA3 = "RDNA3"
-    AITER_RDNA = "AITER_RDNA"
     # Int8 activations per 32 values (kInt8Dynamic32Sym) for up to 64 tokens.
     RDNA3_INT4_INT8 = "RDNA3_INT4_INT8"
     AITER = "AITER"
@@ -147,12 +146,6 @@ def backend_to_kernel_cls(
         )
 
         return [Rdna3WNA16Experts]
-    elif backend == WNA16MoEBackend.AITER_RDNA:
-        from vllm.model_executor.layers.fused_moe.experts.flydsl_rdna_moe import (
-            AiterRdnaWNA16Experts,
-        )
-
-        return [AiterRdnaWNA16Experts]
     elif backend == WNA16MoEBackend.RDNA3_INT4_INT8:
         from vllm.model_executor.layers.fused_moe.experts.rdna3_int4_int8_moe import (
             Rdna3Int4Int8Experts,
@@ -177,15 +170,12 @@ def _get_priority_backends() -> list[WNA16MoEBackend]:
         return [WNA16MoEBackend.XPU]
 
     backends = [
-        # AITER's FlyDSL WMMA kernels, gated on gfx115x and an importable
-        # aiter.ops.flydsl.moe_w4a16_rdna by _supports_current_device().
-        WNA16MoEBackend.AITER_RDNA,
         # Native HIP kernels, gated on gfx11 / gfx1100 by
         # _supports_current_device(). RDNA3_INT4_INT8 is only tried for a
         # kInt8Dynamic32Sym activation request (see _filter_by_activation).
         WNA16MoEBackend.RDNA3_INT4_INT8,
         WNA16MoEBackend.RDNA3,
-        # Gated on gfx942 by _supports_current_device().
+        # Gated on gfx942 and gfx1151 by _supports_current_device().
         *([WNA16MoEBackend.AITER] if current_platform.is_rocm() else []),
         WNA16MoEBackend.FLASHINFER_TRTLLM,
         WNA16MoEBackend.MARLIN,
@@ -228,6 +218,67 @@ def _aiter_intermediate_pad(moe_config: FusedMoEConfig) -> int:
     )
 
 
+def _aiter_gfx1151_incompatibility_reason(
+    moe_config: FusedMoEConfig,
+    quant_config: QuantizationConfig | QuantizationArgs | WNA16WeightFormat,
+    may_have_zp: bool,
+    may_have_bias: bool,
+) -> str | None:
+    """What `aiter.fused_moe` does not run on gfx1151: its a16wi4 path takes
+    symmetric int4 weights in groups of 32 or 128 with SiLU-and-multiply."""
+    from vllm.model_executor.layers.quantization.moe_wna16 import MoeWNA16Config
+
+    if may_have_zp:
+        from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+            AiterInt4Experts,
+        )
+
+        if AiterInt4Experts._supports_current_device():
+            logger.info_once(
+                "AITER's int4 MoE on gfx1151 runs symmetric weights only; this "
+                "checkpoint has zero points and uses another MoE backend."
+            )
+        return "zero points are not supported"
+    if isinstance(quant_config, MoeWNA16Config):
+        w_bits, w_group = quant_config.weight_bits, quant_config.group_size
+    elif isinstance(quant_config, (QuantizationArgs, WNA16WeightFormat)):
+        if getattr(quant_config, "actorder", None) == "group":
+            return "group activation ordering is not supported"
+        w_bits, w_group = quant_config.num_bits, quant_config.group_size
+    else:
+        return (
+            "only MoeWNA16, compressed-tensors and WNA16WeightFormat "
+            "checkpoints are supported"
+        )
+    if w_bits != 4 or w_group not in (32, 128):
+        return "only 4-bit weights in groups of 32 or 128 are supported"
+    if may_have_bias or moe_config.has_bias:
+        return "expert bias is not supported"
+    if moe_config.in_dtype not in (torch.bfloat16, torch.float16):
+        return "only bfloat16 and float16 activations are supported"
+    if moe_config.activation != MoEActivation.SILU or (
+        moe_config.swiglu_limit is not None
+    ):
+        return "only SiLU-and-multiply without a limit is supported"
+    if moe_config.moe_parallel_config.use_ep:
+        return "expert parallelism is not supported"
+    if moe_config.num_experts > 1024:
+        return "at most 1024 experts are supported"
+    if _aiter_intermediate_pad(moe_config) or (
+        moe_config.hidden_dim != moe_config.hidden_dim_unpadded
+    ):
+        return "padded layers are not supported"
+    # The kernels' 64-column tiles, and whole groups along K.
+    hidden = moe_config.hidden_dim
+    inter = moe_config.intermediate_size_per_partition
+    if hidden % 64 or inter % 32 or hidden % w_group or inter % w_group:
+        return (
+            "the hidden size has to be a multiple of 64, the intermediate "
+            "size of 32, and both of the group size"
+        )
+    return None
+
+
 def _backend_incompatibility_reason(
     backend: WNA16MoEBackend,
     moe_config: FusedMoEConfig,
@@ -250,6 +301,14 @@ def _backend_incompatibility_reason(
             return "group activation ordering is not supported"
         if quant_config.strategy != QuantizationStrategy.GROUP:
             return "only group-wise scales are supported"
+
+    if backend == WNA16MoEBackend.AITER and current_platform.is_rocm():
+        from vllm.platforms.rocm import on_gfx1151
+
+        if on_gfx1151():
+            return _aiter_gfx1151_incompatibility_reason(
+                moe_config, quant_config, may_have_zp, may_have_bias
+            )
 
     if backend == WNA16MoEBackend.AITER:
         # Checkpoint formats keep the backends they were validated on.
@@ -285,44 +344,6 @@ def _backend_incompatibility_reason(
     from vllm.model_executor.layers.quantization.auto_awq import AutoAWQConfig
     from vllm.model_executor.layers.quantization.auto_gptq import AutoGPTQConfig
     from vllm.model_executor.layers.quantization.moe_wna16 import MoeWNA16Config
-
-    if backend == WNA16MoEBackend.AITER_RDNA:
-        from vllm.model_executor.layers.fused_moe.experts.flydsl_rdna_moe import (
-            AiterRdnaWNA16Experts,
-            rdna_moe,
-        )
-
-        # Checks the GPU before importing AITER.
-        if not AiterRdnaWNA16Experts._supports_current_device():
-            return "it needs gfx115x and aiter.ops.flydsl.moe_w4a16_rdna"
-        if isinstance(quant_config, MoeWNA16Config):
-            w_bits, w_group = quant_config.weight_bits, quant_config.group_size
-        elif isinstance(quant_config, QuantizationArgs):
-            if may_have_zp:
-                return "asymmetric compressed-tensors checkpoints are not supported"
-            if quant_config.actorder == "group":
-                return "group activation ordering is not supported"
-            w_bits, w_group = quant_config.num_bits, quant_config.group_size
-        else:
-            return "only MoeWNA16 and compressed-tensors checkpoints are supported"
-        if w_bits != 4 or not w_group or w_group % 16 != 0:
-            return "only 4-bit weights with a group size multiple of 16 are supported"
-        if moe_config.in_dtype not in (torch.bfloat16, torch.float16):
-            return "only bfloat16 and float16 activations are supported"
-        if moe_config.has_bias:
-            return "expert bias is not supported"
-        if moe_config.moe_parallel_config.use_ep:
-            return "expert parallelism is not supported"
-        if moe_config.num_experts > 1024:
-            return "at most 1024 experts are supported"
-        TILE_N = rdna_moe().TILE_N
-        hidden = moe_config.hidden_dim
-        inter = moe_config.intermediate_size_per_partition
-        gate_up = inter * (2 if moe_config.activation.is_gated else 1)
-        if hidden % TILE_N != 0 or gate_up % TILE_N != 0:
-            return f"layer widths have to be multiples of {TILE_N}"
-        if hidden % w_group != 0 or inter % w_group != 0:
-            return "layer widths have to be multiples of the group size"
 
     if backend == WNA16MoEBackend.ZEN_CPU:
         if not envs.VLLM_CPU_INT4_W4A8:
@@ -407,7 +428,6 @@ def map_wna16_backend(runner_backend: MoEBackend) -> WNA16MoEBackend:
         "flashinfer_trtllm": WNA16MoEBackend.FLASHINFER_TRTLLM,
         "emulation": WNA16MoEBackend.EMULATION,
         "rdna3": WNA16MoEBackend.RDNA3,
-        "aiter_rdna": WNA16MoEBackend.AITER_RDNA,
         "rdna3_int4_int8": WNA16MoEBackend.RDNA3_INT4_INT8,
         "aiter": WNA16MoEBackend.AITER,
     }
@@ -626,9 +646,6 @@ def make_wna16_moe_kernel(
     from vllm.model_executor.layers.fused_moe.experts.cpu_moe import (
         CPUExpertsInt4,
     )
-    from vllm.model_executor.layers.fused_moe.experts.flydsl_rdna_moe import (
-        AiterRdnaWNA16Experts,
-    )
     from vllm.model_executor.layers.fused_moe.experts.int4_emulation_moe import (
         Int4EmulationTritonExperts,
     )
@@ -662,7 +679,6 @@ def make_wna16_moe_kernel(
         ZentorchExpertsWNA16,
         Int4EmulationTritonExperts,
         Rdna3WNA16Experts,
-        AiterRdnaWNA16Experts,
         Rdna3Int4Int8Experts,
         AiterInt4Experts,
     )
@@ -1075,6 +1091,15 @@ def _process_weights_rdna3(
 _AITER_REPACK_CHUNK_VALUES = 1 << 27
 
 
+def _int4_values(weight: torch.Tensor) -> torch.Tensor:
+    """Signed int8 `[E, N, K]` values of `[E, N, K // 8]` int32 (or
+    `[E, N, K // 2]` uint8) uint4b8 weights. Little-endian int32 words hold
+    element 2i in the low nibble of byte i."""
+    packed = weight.contiguous().view(torch.uint8)
+    codes = torch.stack((packed & 0xF, packed >> 4), dim=-1).flatten(-2)
+    return codes.to(torch.int8) - scalar_types.uint4b8.bias
+
+
 def _aiter_int4_repack(
     weight: torch.Tensor, scale: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1102,12 +1127,7 @@ def _aiter_int4_repack(
         # reuses the cached blocks; the overlap is recomputed identically.
         lo = min(lo, num_experts - chunk)
         hi = lo + chunk
-        # Little-endian int32 words hold element 2i in the low nibble of
-        # byte i.
-        packed = weight[lo:hi].contiguous().view(torch.uint8)
-        codes = torch.stack((packed & 0xF, packed >> 4), dim=-1).view(chunk, n, k)
-        values = codes.to(torch.int8) - scalar_types.uint4b8.bias
-        del packed, codes
+        values = _int4_values(weight[lo:hi])
         out_weight[lo:hi] = pack_int8_to_packed_int4(
             shuffle_weight(values, (16, 16))
         ).view(chunk, n, k // 2)
@@ -1116,6 +1136,28 @@ def _aiter_int4_repack(
             scale[lo:hi].transpose(1, 2).contiguous(), group_size=32
         )
     return out_weight.view(aiter_dtypes.i4x2), out_scale
+
+
+def _aiter_int4_repack_gfx11(
+    weight: torch.Tensor, scale: torch.Tensor, gate_up: bool
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Repack canonical `[E, N, K // 8]` int32 weights and `[E, N, K // group]`
+    scales into AITER's gfx1151 a16wi4 layout. Both carry the
+    `a16wi4_gfx11_layout` attribute that `aiter.fused_moe` checks, which
+    `replace_parameter` copies onto the layer parameters."""
+    from aiter.ops.shuffle import shuffle_weight_a16wi4_gfx11
+
+    packed = shuffle_weight_a16wi4_gfx11(
+        _int4_values(weight), scale.transpose(1, 2), gate_up
+    )
+    # Weights load with max_split_size_mb=20 (gpu_worker.load_model): blocks
+    # above 20 MiB are not split, and a cached one up to 20 MiB
+    # (max_non_split_rounding_size) larger than a request is reused whole.
+    # Without this the packed weights, and weights processed after them, land
+    # in the blocks of the packing temporaries and keep the excess.
+    if weight.is_cuda:
+        torch.accelerator.empty_cache()
+    return packed
 
 
 def _process_weights_aiter(
@@ -1133,11 +1175,17 @@ def _process_weights_aiter(
     torch.Tensor | None,  # w13_bias
     torch.Tensor | None,  # w2_bias
 ]:
-    """AITER (gfx942 a16wi4) weight post-processing."""
+    """AITER a16wi4 weight post-processing (gfx942, gfx1151)."""
     if sys.byteorder != "little":
         raise NotImplementedError(
             "The AITER WNA16 MoE repack requires a little-endian host."
         )
+    from vllm.platforms.rocm import on_gfx1151
+
+    if on_gfx1151():
+        w13, w13_scale = _aiter_int4_repack_gfx11(w13, w13_scale, gate_up=True)
+        w2, w2_scale = _aiter_int4_repack_gfx11(w2, w2_scale, gate_up=False)
+        return w13, w2, w13_scale, w2_scale, None, None, None, None
     w13, w13_scale = _aiter_int4_repack(w13, w13_scale)
     w2, w2_scale = _aiter_int4_repack(w2, w2_scale)
     w13.is_shuffled = True
@@ -1725,84 +1773,6 @@ def _process_weights_emulation_awq(
     )
 
 
-def _process_weights_aiter_rdna(
-    layer: torch.nn.Module,
-    w13: torch.Tensor,
-    w2: torch.Tensor,
-    w13_scale: torch.Tensor,
-    w2_scale: torch.Tensor,
-    w13_qzeros: torch.Tensor | None,
-    w2_qzeros: torch.Tensor | None,
-) -> tuple:
-    """Repack N-first int4 weights for AITER's FlyDSL RDNA kernel.
-
-    Weights are `[E, N, K // 2]` uint8 or `[E, N, K // 8]` int32 with the
-    nibbles of a row in little-endian order, zero points are uint8
-    `[E, N // 2, K // gs]` (symmetric when absent), and scales are
-    `[E, N, K // gs]`. The zero points are folded into the returned scale
-    coefficients. When the kernel applies the activation, the w13 outputs are
-    reordered so that a tile holds gate columns and their up columns.
-    """
-    from vllm.model_executor.layers.fused_moe.experts.flydsl_rdna_moe import (
-        fuses_silu_mul,
-        rdna_moe,
-    )
-
-    module = rdna_moe()
-
-    def _nibbles(packed: torch.Tensor, dim: int) -> torch.Tensor:
-        packed = packed.contiguous().view(torch.uint8)
-        return torch.stack((packed & 0xF, packed >> 4), dim=dim + 1).flatten(
-            dim, dim + 1
-        )
-
-    def _pack(w, scale, qzeros, order=None):
-        # Chunked over experts to bound the unpacked intermediates (~18 bytes
-        # per weight).
-        packed = []
-        step = max(1, 2**26 // (w[0].numel() * w.element_size() * 2))
-        for i in range(0, w.size(0), step):
-            sl = slice(i, i + step)
-            parts = [_nibbles(w[sl], 2), scale[sl]]
-            if qzeros is not None:
-                parts.append(_nibbles(qzeros[sl], 1))
-            if order is not None:
-                parts = [t[:, order] for t in parts]
-            zp = parts[2] if qzeros is not None else None
-            packed.append(module.pack_w4a16_weights(parts[0], parts[1], zp))
-            del parts, zp
-        _release_cached(w)
-        return [module.pad_expert_stride(torch.cat(t)) for t in zip(*packed)]
-
-    def _release_cached(t: torch.Tensor) -> None:
-        # Weights load with max_split_size_mb=20 (gpu_worker.load_model):
-        # blocks above 20 MiB are not split, and a cached one up to 20 MiB
-        # (max_non_split_rounding_size) larger than a request is reused whole.
-        # Without this the packed weights, and weights processed after them,
-        # land in the blocks of the packing temporaries and keep the excess
-        # (0.75 GiB on Qwen3.6-35B-A3B).
-        if t.is_cuda:
-            torch.accelerator.empty_cache()
-
-    order = None
-    if fuses_silu_mul(layer.moe_config):
-        order = module.gate_up_tile_order(w13.size(1), w13.device)
-    w13_packed, w13_coef = _pack(w13, w13_scale, w13_qzeros, order)
-    w2_packed, w2_coef = _pack(w2, w2_scale, w2_qzeros)
-    _release_cached(w2)
-    # Zero points live in the coefficients; hand back empty placeholders.
-    return (
-        w13_packed,
-        w2_packed,
-        w13_coef,
-        w2_coef,
-        None if w13_qzeros is None else w13_qzeros.new_empty(0),
-        None if w2_qzeros is None else w2_qzeros.new_empty(0),
-        None,  # w13_bias
-        None,  # w2_bias
-    )
-
-
 def convert_to_wna16_moe_kernel_format(
     backend: WNA16MoEBackend,
     layer: torch.nn.Module,
@@ -1957,10 +1927,6 @@ def convert_to_wna16_moe_kernel_format(
             w13_scale,
             w2_scale,
             quant_config.group_size,
-        )
-    elif backend == WNA16MoEBackend.AITER_RDNA:
-        return _process_weights_aiter_rdna(
-            layer, w13, w2, w13_scale, w2_scale, w13_qzeros, w2_qzeros
         )
     elif backend == WNA16MoEBackend.AITER:
         return _process_weights_aiter(w13, w2, w13_scale, w2_scale)
