@@ -111,10 +111,12 @@ MIN_DENSE_M = {torch.float16: 256, torch.bfloat16: 65}
 # dense GEMM on it, as the cached copy above does without keeping the copy.
 # Swept on gfx1201 (group_size=128; Qwen3-30B-A3B, Qwen3-14B and gemma-3-12b
 # bf16, Llama-3.1-8B fp16, all linear layers, M = 512..8192): faster than the
-# Triton GEMM for every shape from M=1792 (10-30%). Below that some shapes lose:
-# by up to 28% (Qwen3-14B qkv/o, M <= 1536) and up to 41% (Qwen3-14B down_proj,
-# M=512).
-GFX12_DEQUANT_GEMM_MIN_M = 1792
+# Triton GEMM for every shape from M=1792 (10-30%), and up to 41% slower at
+# M=512 (Qwen3-14B down_proj). Swept again at M = 1280..1791 (Qwen3.8-27B,
+# Qwen3-14B, Llama-3.1-8B and gemma-3-12b, bf16 and fp16, symmetric and
+# asymmetric): no shape slower from M=1536 (median 1.11x), up to 7% slower at
+# M=1280. From 1536, three 512-token prefills batched with decode rows take it.
+GFX12_DEQUANT_GEMM_MIN_M = 1536
 
 
 # ---------------------------------------------------------------------------
