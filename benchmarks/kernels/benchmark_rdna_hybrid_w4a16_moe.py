@@ -5,7 +5,7 @@
 
 Compares the BLOCK_SIZE_M choices at the Qwen3.5-A3B prefill shape
 (E=256 experts, top_k=8, M=128 prefill batch, K=2048, intermediate N=1024)
-by mutating `HybridW4A16MoEExperts.TRITON_BLOCK_SIZE_M` in-process and
+by mutating `RDNAHybridW4A16Experts.TRITON_BLOCK_SIZE_M` in-process and
 re-running the full prefill (no kernel-internal compile cache leakage
 because each BLOCK_SIZE_M selects a distinct Triton config tuple).
 
@@ -14,8 +14,8 @@ Also prints the workspace footprint (`num_slots` in
 `E·(BLOCK_M-1)` padding-term shrink argument without running the GPU.
 
 Usage:
-    python benchmarks/kernels/bench_hybrid_w4a16_moe.py
-    python benchmarks/kernels/bench_hybrid_w4a16_moe.py --m 256 --topk 4
+    python benchmarks/kernels/benchmark_rdna_hybrid_w4a16_moe.py
+    python benchmarks/kernels/benchmark_rdna_hybrid_w4a16_moe.py --m 256 --topk 4
 
 Limitation: end-to-end timing includes weight quantization, sort, and the
 two GEMMs back-to-back — the kernel-level numbers are drowned by the
@@ -38,9 +38,9 @@ from vllm.triton_utils import triton
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT))
 
-from tests.kernels.moe.test_hybrid_w4a16_moe import _run_hybrid_moe  # noqa: E402
-from vllm.model_executor.layers.fused_moe.hybrid_w4a16_moe import (  # noqa: E402
-    HybridW4A16MoEExperts,
+from tests.kernels.moe.test_rdna_hybrid_w4a16_moe import _run_hybrid_moe  # noqa: E402
+from vllm.model_executor.layers.fused_moe.experts.rdna_hybrid_w4a16_moe import (  # noqa: E402
+    RDNAHybridW4A16Experts,
 )
 from vllm.utils.math_utils import round_up  # noqa: E402
 
@@ -91,7 +91,7 @@ def main() -> None:
 
     timings: list[tuple[int, float]] = []
     for bm in args.block_sizes:
-        HybridW4A16MoEExperts.TRITON_BLOCK_SIZE_M = bm
+        RDNAHybridW4A16Experts.TRITON_BLOCK_SIZE_M = bm
         timings.append((bm, bench(**shape)))
 
     ref_bm, ref_t = timings[0]

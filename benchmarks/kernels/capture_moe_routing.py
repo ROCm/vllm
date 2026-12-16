@@ -4,9 +4,9 @@
 """Capture real MoE routing (topk_ids) from live prefills of a W4A16 MoE model.
 
 Feeds the `captured:<file>` routing model of
-benchmarks/kernels/sweep_hybrid_w4a16_moe_triton.py.
+benchmarks/kernels/sweep_rdna_hybrid_w4a16_moe_triton.py.
 
-Hook point: `HybridW4A16MoEExperts.apply` is wrapped in-process (class
+Hook point: `RDNAHybridW4A16Experts.apply` is wrapped in-process (class
 attribute replaced before the engine is built).  `topk_ids` is the
 exact tensor the hybrid W4A16 experts see, i.e. after the router, top-k
 selection and renormalisation, so no model code is touched.  The engine
@@ -79,12 +79,12 @@ def main():
     args = p.parse_args()
 
     from vllm import LLM, SamplingParams
-    from vllm.model_executor.layers.fused_moe.hybrid_w4a16_moe import (
-        HybridW4A16MoEExperts,
+    from vllm.model_executor.layers.fused_moe.experts.rdna_hybrid_w4a16_moe import (
+        RDNAHybridW4A16Experts,
     )
 
     state = {"on": False, "calls": 0, "ids": []}
-    orig_apply = HybridW4A16MoEExperts.apply
+    orig_apply = RDNAHybridW4A16Experts.apply
 
     def hooked_apply(
         self, output, hidden_states, w1, w2, topk_weights, topk_ids, *a, **kw
@@ -97,7 +97,7 @@ def main():
             self, output, hidden_states, w1, w2, topk_weights, topk_ids, *a, **kw
         )
 
-    HybridW4A16MoEExperts.apply = hooked_apply
+    RDNAHybridW4A16Experts.apply = hooked_apply
 
     max_len = max(args.lengths)
     llm = LLM(
