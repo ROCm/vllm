@@ -201,7 +201,7 @@ def _moe_gemm_w4a16_scope(
     )
 
 
-class HybridW4A16MoEExperts(mk.FusedMoEExpertsModular):
+class RDNAHybridW4A16Experts(mk.FusedMoEExpertsModular):
     """MoE experts using fused wvSplitK_int4_g kernel.
 
     Weights are stored in skinny layout per expert:
@@ -246,7 +246,7 @@ class HybridW4A16MoEExperts(mk.FusedMoEExpertsModular):
         activation_key: QuantKey | None,
     ) -> bool:
         raise NotImplementedError(
-            "HybridW4A16MoEExperts is not yet used by an Oracle. "
+            "RDNAHybridW4A16Experts is not yet used by an Oracle. "
             "This method should not be called."
         )
 
@@ -316,14 +316,14 @@ class HybridW4A16MoEExperts(mk.FusedMoEExpertsModular):
         routed tokens per expert (see those constants). The rdna_moe_gemm WMMA
         gemm1 and the Triton gemm2 share this one alignment.
         """
-        if num_tokens > HybridW4A16MoEExperts.MAX_SKINNY_BATCH_SIZE:
-            if self._group_size <= HybridW4A16MoEExperts.SMALL_GROUP_SIZE_THRESHOLD:
-                large = HybridW4A16MoEExperts.TRITON_BLOCK_SIZE_M_SMALL_GS_LARGE
+        if num_tokens > RDNAHybridW4A16Experts.MAX_SKINNY_BATCH_SIZE:
+            if self._group_size <= RDNAHybridW4A16Experts.SMALL_GROUP_SIZE_THRESHOLD:
+                large = RDNAHybridW4A16Experts.TRITON_BLOCK_SIZE_M_SMALL_GS_LARGE
                 # Average routed rows per expert.
                 if num_tokens * topk / E >= large:
                     return large
-                return HybridW4A16MoEExperts.TRITON_BLOCK_SIZE_M_SMALL_GS
-            return HybridW4A16MoEExperts.TRITON_BLOCK_SIZE_M
+                return RDNAHybridW4A16Experts.TRITON_BLOCK_SIZE_M_SMALL_GS
+            return RDNAHybridW4A16Experts.TRITON_BLOCK_SIZE_M
         if num_tokens > 1:
             avg = num_tokens * topk / E
             return 4 if avg >= 4 else 2 if avg >= 2 else 1
@@ -417,7 +417,7 @@ class HybridW4A16MoEExperts(mk.FusedMoEExpertsModular):
         BLOCK_SIZE_K = self._group_size  # = 128 for the Qwen3.5-A3B path
         assert BLOCK_SIZE_K % 8 == 0
 
-        if self._group_size <= HybridW4A16MoEExperts.SMALL_GROUP_SIZE_THRESHOLD:
+        if self._group_size <= RDNAHybridW4A16Experts.SMALL_GROUP_SIZE_THRESHOLD:
             # Tuned on gfx1151 for Qwen3-30B-A3B AWQ (group_size=32, E=128,
             # fp16), one tile per (gemm, alignment).  BLOCK_SIZE_K spans
             # several quantization groups; the wrapper falls back to
@@ -822,7 +822,7 @@ class HybridW4A16MoEExperts(mk.FusedMoEExpertsModular):
 
 
 def hybrid_w4a16_moe_enabled(moe: FusedMoEConfig) -> bool:
-    """Whether a 4-bit MoE layer should use HybridW4A16MoEExperts: gfx11/gfx12
+    """Whether a 4-bit MoE layer should use RDNAHybridW4A16Experts: gfx11/gfx12
     with the HIP op built, VLLM_MOE_HYBRID_W4A16 set, and no explicit
     --moe-backend.
     """
@@ -840,7 +840,7 @@ def hybrid_w4a16_moe_enabled(moe: FusedMoEConfig) -> bool:
     )
 
 
-def _pad_rows_off_cliff(w: torch.Tensor) -> torch.Tensor:
+def _pad_rows_off_cache_cliff(w: torch.Tensor) -> torch.Tensor:
     """gfx1151 cache cliff: a 2048-byte weight row stride (and the per-expert
     stride N*K//8) collides in L2/MALL. Offset the row stride by one cache line
     (+128 B = +32 int32) via a padded buffer and return a view of logical shape
@@ -870,7 +870,7 @@ def pack_hybrid_w4a16_moe_weight(
         pack_int4_exllama_shuffle,
     )
 
-    return _pad_rows_off_cliff(
+    return _pad_rows_off_cache_cliff(
         torch.stack([pack_int4_exllama_shuffle(unpack(w[e])) for e in range(w.size(0))])
     )
 
@@ -897,10 +897,10 @@ def make_hybrid_w4a16_moe_kernel(
     )
     assert prepare_finalize is not None
     logger.info_once(
-        "Using HybridW4A16MoEExperts (%s)",
+        "Using RDNAHybridW4A16Experts (%s)",
         "asym" if quant_config.w1_zp is not None else "sym",
     )
     return mk.FusedMoEKernel(
         prepare_finalize,
-        HybridW4A16MoEExperts(moe_config=moe, quant_config=quant_config),
+        RDNAHybridW4A16Experts(moe_config=moe, quant_config=quant_config),
     )

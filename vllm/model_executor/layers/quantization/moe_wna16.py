@@ -275,7 +275,7 @@ def convert_awq_tensor(tensor: torch.Tensor, tensor_type: str) -> torch.Tensor:
 
 def awq_moe_weight_to_hybrid(w: torch.Tensor) -> torch.Tensor:
     """[E, N, K//2] uint8 (low nibble = even K) -> hybrid [E, N, K//8] int32."""
-    from vllm.model_executor.layers.fused_moe.hybrid_w4a16_moe import (
+    from vllm.model_executor.layers.fused_moe.experts.rdna_hybrid_w4a16_moe import (
         pack_hybrid_w4a16_moe_weight,
     )
 
@@ -493,7 +493,7 @@ class MoeWNA16Method(FusedMoEMethodBase):
         self.moe_kernel.fused_experts.process_weights_after_loading(layer)
 
     def _use_hybrid_w4a16(self, layer: RoutedExperts) -> bool:
-        from vllm.model_executor.layers.fused_moe.hybrid_w4a16_moe import (
+        from vllm.model_executor.layers.fused_moe.experts.rdna_hybrid_w4a16_moe import (
             hybrid_w4a16_moe_enabled,
         )
 
@@ -508,7 +508,7 @@ class MoeWNA16Method(FusedMoEMethodBase):
         """Repack [E, N, K//2] uint8 weights into the hybrid W4A16 MoE layout
         and [E, N//2, K//G] uint8 zero points into [E, N//8, K//G] int32.
         """
-        from vllm.model_executor.layers.fused_moe.hybrid_w4a16_moe import (
+        from vllm.model_executor.layers.fused_moe.experts.rdna_hybrid_w4a16_moe import (
             make_hybrid_w4a16_moe_kernel,
         )
 
