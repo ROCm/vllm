@@ -659,18 +659,6 @@ class Qwen2_5_VisionTransformer(nn.Module):
             dtype=torch.get_default_dtype(),
         )
 
-        if self.attn_backend not in {
-            AttentionBackendEnum.FLASH_ATTN,
-            AttentionBackendEnum.TORCH_SDPA,
-            AttentionBackendEnum.ROCM_AITER_FA,
-            AttentionBackendEnum.TRITON_ATTN,
-            AttentionBackendEnum.FLASHINFER,
-            AttentionBackendEnum.ROCM_RDNA_ATTN,
-        }:
-            raise RuntimeError(
-                f"Qwen2.5-VL does not support {self.attn_backend} backend now."
-            )
-
         self.blocks = nn.ModuleList(
             [
                 Qwen2_5_VisionBlock(
