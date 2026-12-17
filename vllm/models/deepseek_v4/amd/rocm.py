@@ -166,6 +166,23 @@ def _aiter_sparse_mla_prefill_enabled(
     )
 
 
+def _opus_fp8_prefill_enabled(has_kv_transfer: bool) -> bool:
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    if not rocm_aiter_ops.is_opus_fp8_prefill_enabled():
+        return False
+    # Same NaN-safety invariant as _aiter_sparse_mla_enabled: direct-paged
+    # FP8 OPUS reads canonical 584-byte fp8_ds_mla caches without NaN scrubbing.
+    if has_kv_transfer:
+        logger.warning_once(
+            "VLLM_ROCM_USE_AITER_OPUS_FP8_PREFILL is ignored with a KV "
+            "connector that may load non-canonical KV; keeping the existing "
+            "prefill path."
+        )
+        return False
+    return True
+
+
 def _register_plain_fp8_kv_scales(layer: torch.nn.Module, use_aiter: bool) -> None:
     """Unit q / KV scales for a per-tensor fp8 cache. Same buffer names as
     FlashInfer's, so the shared SWA insert, compressor and DSpark find them."""
@@ -839,12 +856,17 @@ class DeepseekV4ROCMAiterSparseSWAMetadataBuilder(DeepseekSparseSWAMetadataBuild
         )
         # The ragged prefill SWA indices are only read by the aiter prefill, so
         # build them under the same head-count gate the attention layer uses.
+        has_foreign_kv = kv_connector_may_load_foreign_kv(self.vllm_config)
+        plain_fp8 = self.vllm_config.cache_config.cache_dtype == "fp8_e4m3"
         self._use_aiter_sparse_mla_prefill = _aiter_sparse_mla_prefill_enabled(
             self.vllm_config.model_config.get_num_attention_heads(
                 self.vllm_config.parallel_config
             ),
-            kv_connector_may_load_foreign_kv(self.vllm_config),
-            self.vllm_config.cache_config.cache_dtype == "fp8_e4m3",
+            has_foreign_kv,
+            plain_fp8,
+        )
+        self._use_opus_fp8_prefill = (
+            not plain_fp8 and _opus_fp8_prefill_enabled(has_foreign_kv)
         )
 
     def build(
@@ -864,7 +886,7 @@ class DeepseekV4ROCMAiterSparseSWAMetadataBuilder(DeepseekSparseSWAMetadataBuild
         prefill_ragged_indices = None
         prefill_ragged_indptr = None
         if (
-            self._use_aiter_sparse_mla_prefill
+            (self._use_aiter_sparse_mla_prefill or self._use_opus_fp8_prefill)
             and base.num_prefill_tokens > 0
             and base.prefill_swa_indices is not None
             and base.prefill_swa_lens is not None
@@ -1728,6 +1750,16 @@ class DeepseekV4ROCMAiterMLAAttention(DeepseekV4Attention):
             return
         assert not inv_rope, "only the aiter prefill rotates its own rows"
 
+        if self._try_forward_prefill_opus_fp8_1flag(
+            q=q,
+            compressed_k_cache=compressed_k_cache,
+            swa_k_cache=swa_k_cache,
+            output=output,
+            attn_metadata=attn_metadata,
+            swa_metadata=swa_metadata,
+        ):
+            return
+
         swa_only = attn_metadata is None
 
         num_prefill_tokens = swa_metadata.num_prefill_tokens
@@ -1849,6 +1881,100 @@ class DeepseekV4ROCMAiterMLAAttention(DeepseekV4Attention):
                 output=output[query_start:query_end],
             )
 
+    def _prefill_topk_ragged(
+        self,
+        swa_metadata: DeepseekV4ROCMAiterSparseSWAMetadata,
+        attn_metadata: DeepseekV4ROCMAiterMLASparseMetadata,
+        compressed_k_cache: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        num_decode_tokens = swa_metadata.num_decode_tokens
+        num_prefill_tokens = swa_metadata.num_prefill_tokens
+        assert swa_metadata.token_to_req_indices is not None
+        assert swa_metadata.query_start_loc is not None
+        assert swa_metadata.seq_lens is not None
+        assert swa_metadata.is_valid_token is not None
+        if self.compress_ratio == 4:
+            assert self.topk_indices_buffer is not None
+            topk_indices = self.topk_indices_buffer[
+                num_decode_tokens : num_decode_tokens + num_prefill_tokens
+            ]
+        else:
+            topk_indices = attn_metadata.c128a_prefill_topk_indices
+        assert topk_indices is not None
+        return build_prefill_topk_ragged_indices(
+            topk_indices,
+            swa_metadata.token_to_req_indices,
+            swa_metadata.query_start_loc,
+            swa_metadata.seq_lens,
+            swa_metadata.is_valid_token,
+            attn_metadata.block_table,
+            block_size=attn_metadata.block_size // self.compress_ratio,
+            compress_ratio=self.compress_ratio,
+            num_compressed=(self.max_model_len + self.compress_ratio - 1)
+            // self.compress_ratio,
+            token_offset=num_decode_tokens,
+            num_rows=compressed_k_cache.shape[0] * compressed_k_cache.shape[1],
+        )
+
+    def _try_forward_prefill_opus_fp8_1flag(
+        self,
+        q: torch.Tensor,
+        compressed_k_cache: torch.Tensor | None,
+        swa_k_cache: torch.Tensor,
+        output: torch.Tensor,
+        attn_metadata: DeepseekV4ROCMAiterMLASparseMetadata | None,
+        swa_metadata: DeepseekV4ROCMAiterSparseSWAMetadata,
+    ) -> bool:
+        """1-flag AITER-only prefill path (VLLM_ROCM_USE_AITER=1 without
+        VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA): read fp8_ds_mla caches directly
+        with FP8 OPUS, skipping the BF16 gather workspace and copies.
+
+        Leaves output unrotated (`positions=None`) to match the gather path's
+        postcondition in `forward_mqa`.
+        """
+        if self._plain_fp8_kv or self.kv_cache_dtype != "fp8_ds_mla":
+            return False
+        if not _opus_fp8_prefill_enabled(
+            getattr(self, "_has_foreign_kv_writer", False)
+        ):
+            return False
+
+        num_prefill_tokens = swa_metadata.num_prefill_tokens
+        swa_indices = swa_metadata.prefill_swa_ragged_indices
+        swa_indptr = swa_metadata.prefill_swa_ragged_indptr
+        if swa_indices is None or swa_indptr is None:
+            if (
+                swa_metadata.prefill_swa_indices is None
+                or swa_metadata.prefill_swa_lens is None
+            ):
+                return False
+            swa_indices, swa_indptr = build_ragged_indices_from_dense(
+                swa_metadata.prefill_swa_indices.reshape(num_prefill_tokens, -1),
+                swa_metadata.prefill_swa_lens,
+            )
+
+        topk_ragged_indices = None
+        topk_ragged_indptr = None
+        if attn_metadata is None:
+            compressed_k_cache = None
+        else:
+            assert compressed_k_cache is not None
+            topk_ragged_indices, topk_ragged_indptr = self._prefill_topk_ragged(
+                swa_metadata, attn_metadata, compressed_k_cache
+            )
+
+        return self._try_forward_prefill_opus_fp8(
+            q=q[:num_prefill_tokens],
+            positions=None,
+            compressed_k_cache=compressed_k_cache,
+            topk_indices=topk_ragged_indices,
+            topk_indptr=topk_ragged_indptr,
+            swa_k_cache=swa_k_cache,
+            swa_indices=swa_indices,
+            swa_indptr=swa_indptr,
+            output=output[:num_prefill_tokens],
+        )
+
     def _forward_prefill_aiter(
         self,
         q: torch.Tensor,
@@ -1860,7 +1986,6 @@ class DeepseekV4ROCMAiterMLAAttention(DeepseekV4Attention):
         positions: torch.Tensor | None = None,
     ) -> None:
         """Prefill straight off the paged caches, with no bf16 gather."""
-        num_decode_tokens = swa_metadata.num_decode_tokens
         num_prefill_tokens = swa_metadata.num_prefill_tokens
         assert swa_metadata.prefill_swa_ragged_indices is not None
         assert swa_metadata.prefill_swa_ragged_indptr is not None
@@ -1871,31 +1996,8 @@ class DeepseekV4ROCMAiterMLAAttention(DeepseekV4Attention):
             compressed_k_cache = None
         else:
             assert compressed_k_cache is not None
-            assert swa_metadata.token_to_req_indices is not None
-            assert swa_metadata.query_start_loc is not None
-            assert swa_metadata.seq_lens is not None
-            assert swa_metadata.is_valid_token is not None
-            if self.compress_ratio == 4:
-                assert self.topk_indices_buffer is not None
-                topk_indices = self.topk_indices_buffer[
-                    num_decode_tokens : num_decode_tokens + num_prefill_tokens
-                ]
-            else:
-                topk_indices = attn_metadata.c128a_prefill_topk_indices
-            assert topk_indices is not None
-            topk_ragged_indices, topk_ragged_indptr = build_prefill_topk_ragged_indices(
-                topk_indices,
-                swa_metadata.token_to_req_indices,
-                swa_metadata.query_start_loc,
-                swa_metadata.seq_lens,
-                swa_metadata.is_valid_token,
-                attn_metadata.block_table,
-                block_size=attn_metadata.block_size // self.compress_ratio,
-                compress_ratio=self.compress_ratio,
-                num_compressed=(self.max_model_len + self.compress_ratio - 1)
-                // self.compress_ratio,
-                token_offset=num_decode_tokens,
-                num_rows=compressed_k_cache.shape[0] * compressed_k_cache.shape[1],
+            topk_ragged_indices, topk_ragged_indptr = self._prefill_topk_ragged(
+                swa_metadata, attn_metadata, compressed_k_cache
             )
 
         q_prefill = q[:num_prefill_tokens]

@@ -347,6 +347,7 @@ def test_deepseek_v41_prefill_routes_opus_and_decode_untouched(monkeypatch) -> N
     attn = dsv41_rocm.DeepseekV41ROCMAiterMLAAttention.__new__(
         dsv41_rocm.DeepseekV41ROCMAiterMLAAttention
     )
+    torch.nn.Module.__init__(attn)
     attn.scale = 512**-0.5
     attn.n_local_heads = 64
     attn.head_dim = 512
@@ -475,6 +476,7 @@ def test_deepseek_v4_prefill_routes_opus_and_decode_untouched(monkeypatch) -> No
     attn = dsv4_rocm.DeepseekV4ROCMAiterMLAAttention.__new__(
         dsv4_rocm.DeepseekV4ROCMAiterMLAAttention
     )
+    torch.nn.Module.__init__(attn)
     attn.scale = 512**-0.5
     attn.n_local_heads = 64
     attn.head_dim = 512
@@ -542,6 +544,400 @@ def test_deepseek_v4_prefill_routes_opus_and_decode_untouched(monkeypatch) -> No
         )
         assert len(opus_calls) == 2
         assert len(triton_calls) == 1
+    finally:
+        monkeypatch.undo()
+        rocm_aiter_ops.refresh_env_variables()
+
+
+def _make_v41_stub(torch, dsv41_rocm, inp, cos_sin, *, use_aiter_sparse_mla: bool):
+    attn = dsv41_rocm.DeepseekV41ROCMAiterMLAAttention.__new__(
+        dsv41_rocm.DeepseekV41ROCMAiterMLAAttention
+    )
+    torch.nn.Module.__init__(attn)
+    attn.scale = 512**-0.5
+    attn.n_local_heads = 64
+    attn.head_dim = 512
+    attn.nope_head_dim = 448
+    attn.rope_head_dim = 64
+    attn.window_size = 128
+    attn.compress_ratio = 2
+    attn.max_model_len = 1024
+    attn.max_num_batched_tokens = 16
+    attn.PREFILL_CHUNK_SIZE = 1
+    attn.attn_sink = inp["attn_sink"]
+    attn.kv_cache_dtype = "fp8_ds_mla"
+    attn._plain_fp8_kv = False
+    attn._has_foreign_kv_writer = False
+    attn._use_aiter_sparse_mla = use_aiter_sparse_mla
+    attn.akr = None
+    attn.rotary_emb = SimpleNamespace(cos_sin_cache=cos_sin)
+    attn.swa_cache_layer = SimpleNamespace(kv_cache=inp["swa_k_cache"])
+    attn.topk_indices_buffer = torch.zeros((5, 8), dtype=torch.int32)
+    return attn
+
+
+def _make_v4_stub(torch, dsv4_rocm, inp, cos_sin, *, use_aiter_sparse_mla: bool):
+    attn = dsv4_rocm.DeepseekV4ROCMAiterMLAAttention.__new__(
+        dsv4_rocm.DeepseekV4ROCMAiterMLAAttention
+    )
+    torch.nn.Module.__init__(attn)
+    attn.scale = 512**-0.5
+    attn.n_local_heads = 64
+    attn.head_dim = 512
+    attn.nope_head_dim = 448
+    attn.rope_head_dim = 64
+    attn.window_size = 128
+    attn.compress_ratio = 4
+    attn.max_model_len = 1024
+    attn.max_num_batched_tokens = 16
+    attn.max_image_tokens = 0
+    attn.PREFILL_CHUNK_SIZE = 1
+    attn.attn_sink = inp["attn_sink"]
+    attn.kv_cache_dtype = "fp8_ds_mla"
+    attn._plain_fp8_kv = False
+    attn._has_foreign_kv_writer = False
+    attn._use_aiter_sparse_mla_decode = use_aiter_sparse_mla
+    attn._use_aiter_sparse_mla_prefill = use_aiter_sparse_mla
+    attn.rotary_emb = SimpleNamespace(cos_sin_cache=cos_sin)
+    attn.swa_cache_layer = SimpleNamespace(kv_cache=inp["swa_k_cache"])
+    attn.topk_indices_buffer = torch.zeros((5, 8), dtype=torch.int32)
+    return attn
+
+
+def _make_top_level_swa_metadata(torch, inp):
+    return SimpleNamespace(
+        num_prefill_tokens=4,
+        num_decodes=1,
+        num_decode_tokens=1,
+        block_size=128,
+        prefill_seq_lens=torch.tensor([4], dtype=torch.int32),
+        prefill_seq_lens_cpu=torch.tensor([4], dtype=torch.int32),
+        prefill_gather_lens=torch.tensor([4], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 1, 5], dtype=torch.int32),
+        query_start_loc_cpu=torch.tensor([0, 1, 5], dtype=torch.int32),
+        block_table=torch.zeros((2, 2), dtype=torch.int32),
+        prefill_left_visible=None,
+        prefill_right_visible=None,
+        prefill_swa_ragged_indices=inp["swa_indices"],
+        prefill_swa_ragged_indptr=inp["swa_indptr"],
+        decode_swa_indices=torch.zeros((1, 1), dtype=torch.int32),
+        decode_swa_lens=torch.ones((1,), dtype=torch.int32),
+        decode_swa_ragged_indices=inp["swa_indices"][:1],
+        decode_swa_ragged_indptr=inp["swa_indptr"][:2],
+        get_prefill_chunk_plan=lambda **k: [(0, 1, 2, 16)],
+    )
+
+
+@pytest.mark.parametrize("flag_mode", ["1flag", "2flag"])
+def test_deepseek_v41_forward_prefill_top_level_dispatch(
+    monkeypatch, flag_mode: str
+) -> None:
+    """Top-level _forward_prefill dispatch in 1-flag, 2-flag, and kill-switch modes.
+
+    Verifies that both 1-flag (VLLM_ROCM_USE_AITER=1 only) and 2-flag
+    (+ VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA=1) route fp8_ds_mla prefill to
+    pa_sparse_prefill_fp8_opus_vllm_paged without invoking BF16 gather, that
+    kill-switch=0 restores each mode's previous fallback (gather vs Triton),
+    and that decode remains untouched.
+    """
+    torch, _ = _require_vllm_and_torch()
+    import vllm.models.deepseek_v41.amd.rocm as dsv41_rocm
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    two_flag = flag_mode == "2flag"
+    counts = {
+        "opus": 0,
+        "triton": 0,
+        "gather": 0,
+        "combine": 0,
+        "sparse_prefill": 0,
+        "sparse_decode": 0,
+        "inv_rope_bf16": 0,
+        "inv_rope_mxfp8": 0,
+    }
+
+    def fake_opus(*args, **kwargs):
+        counts["opus"] += 1
+        out = kwargs.get("out")
+        return out if out is not None else torch.empty_like(args[0])
+
+    def fake_triton(*args, **kwargs):
+        counts["triton"] += 1
+
+    def fake_gather(*args, **kwargs):
+        counts["gather"] += 1
+
+    def fake_combine(*args, **kwargs):
+        counts["combine"] += 1
+        return (
+            torch.zeros((4, 8), dtype=torch.int32),
+            torch.ones((4,), dtype=torch.int32),
+        )
+
+    def fake_sparse_prefill(*args, **kwargs):
+        counts["sparse_prefill"] += 1
+
+    def fake_sparse_decode(*args, **kwargs):
+        counts["sparse_decode"] += 1
+        return 1
+
+    def fake_inv_rope_bf16(*args, **kwargs):
+        counts["inv_rope_bf16"] += 1
+
+    def fake_inv_rope_mxfp8(*args, **kwargs):
+        counts["inv_rope_mxfp8"] += 1
+
+    class _FakeWorkspace:
+        def get_simultaneous(self, *shapes):
+            return [torch.empty(shape, dtype=dtype) for shape, dtype in shapes]
+
+    monkeypatch.setattr(rocm_aiter_ops, "triton_sparse_mla_fwd", fake_triton)
+    monkeypatch.setattr(dsv41_rocm, "dequantize_and_gather_k_cache", fake_gather)
+    monkeypatch.setattr(dsv41_rocm, "combine_topk_swa_indices", fake_combine)
+    monkeypatch.setattr(dsv41_rocm, "rocm_sparse_attn_prefill", fake_sparse_prefill)
+    monkeypatch.setattr(dsv41_rocm, "rocm_sparse_attn_decode", fake_sparse_decode)
+    monkeypatch.setattr(dsv41_rocm, "rocm_inverse_rope_rows_", fake_inv_rope_bf16)
+    monkeypatch.setattr(dsv41_rocm, "rocm_inverse_rope_mxfp8_rows", fake_inv_rope_mxfp8)
+    monkeypatch.setattr(
+        dsv41_rocm, "current_workspace_manager", lambda: _FakeWorkspace()
+    )
+
+    inp = _make_aligned_inputs(torch, num_tokens=4, num_heads=64)
+    positions = torch.arange(4, dtype=torch.int64)
+    cos_sin = torch.zeros((16, 64), dtype=torch.float32)
+    attn = _make_v41_stub(
+        torch, dsv41_rocm, inp, cos_sin, use_aiter_sparse_mla=two_flag
+    )
+    swa_md = _make_top_level_swa_metadata(torch, inp)
+    attn_md = SimpleNamespace(
+        block_table=torch.zeros((2, 2), dtype=torch.int32), block_size=128
+    )
+    monkeypatch.setattr(
+        attn,
+        "_prefill_topk_ragged",
+        lambda *a, **k: (inp["topk_indices"], inp["topk_indptr"]),
+    )
+
+    try:
+        _install_mock_aiter_op(monkeypatch, fake_opus)
+        monkeypatch.setenv(
+            "VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA", "1" if two_flag else "0"
+        )
+        monkeypatch.delenv("VLLM_ROCM_USE_AITER_OPUS_FP8_PREFILL", raising=False)
+        _enable_mock_gfx950(monkeypatch, on_gfx950=True, aiter_on=True)
+
+        # Default ON -> OPUS direct-paged prefill, zero BF16 gather.
+        attn._forward_prefill(
+            q=inp["q"],
+            positions=positions,
+            compressed_k_cache=inp["compressed_k_cache"],
+            swa_k_cache=inp["swa_k_cache"],
+            output=inp["out"],
+            attn_metadata=attn_md,
+            swa_metadata=swa_md,
+            mxfp8_out=None,
+        )
+        assert counts["opus"] == 1
+        assert counts["gather"] == 0
+        assert counts["combine"] == 0
+        assert counts["sparse_prefill"] == 0
+        assert counts["triton"] == 0
+        # 2-flag rotates BF16 in _forward_prefill_aiter; 1-flag leaves it for forward_mqa.
+        assert counts["inv_rope_bf16"] == (1 if two_flag else 0)
+
+        # MXFP8 output in both modes rotates+quantizes once via rocm_inverse_rope_mxfp8_rows.
+        mxfp8_data = torch.empty((4, 64 * 512), dtype=torch.uint8)
+        mxfp8_scale = torch.empty((4, 64 * 512 // 32), dtype=torch.uint8)
+        attn._forward_prefill(
+            q=inp["q"],
+            positions=positions,
+            compressed_k_cache=inp["compressed_k_cache"],
+            swa_k_cache=inp["swa_k_cache"],
+            output=None,
+            attn_metadata=attn_md,
+            swa_metadata=swa_md,
+            mxfp8_out=(mxfp8_data, mxfp8_scale),
+        )
+        assert counts["opus"] == 2
+        assert counts["gather"] == 0
+        assert counts["inv_rope_mxfp8"] == 1
+
+        # Decode stays untouched in both modes.
+        attn._forward_decode(
+            q=inp["q"][:1],
+            positions=positions[:1],
+            kv_cache=None,
+            swa_metadata=swa_md,
+            attn_metadata=None,
+            swa_only=True,
+            output=inp["out"][:1],
+        )
+        assert counts["opus"] == 2
+        assert counts["triton"] == (1 if two_flag else 0)
+        assert counts["sparse_decode"] == (0 if two_flag else 1)
+
+        # Kill-switch OFF -> falls back to each mode's previous prefill path.
+        monkeypatch.setenv("VLLM_ROCM_USE_AITER_OPUS_FP8_PREFILL", "0")
+        rocm_aiter_ops.refresh_env_variables()
+        attn._forward_prefill(
+            q=inp["q"],
+            positions=positions,
+            compressed_k_cache=inp["compressed_k_cache"],
+            swa_k_cache=inp["swa_k_cache"],
+            output=inp["out"],
+            attn_metadata=attn_md,
+            swa_metadata=swa_md,
+            mxfp8_out=None,
+        )
+        assert counts["opus"] == 2
+        if two_flag:
+            assert counts["triton"] == 2
+            assert counts["gather"] == 0
+            assert counts["sparse_prefill"] == 0
+        else:
+            assert counts["triton"] == 0
+            assert counts["gather"] == 2  # compressed + SWA
+            assert counts["combine"] == 1
+            assert counts["sparse_prefill"] == 1
+    finally:
+        monkeypatch.undo()
+        rocm_aiter_ops.refresh_env_variables()
+
+
+@pytest.mark.parametrize("flag_mode", ["1flag", "2flag"])
+def test_deepseek_v4_forward_prefill_top_level_dispatch(
+    monkeypatch, flag_mode: str
+) -> None:
+    """Top-level DeepSeek-V4 _forward_prefill dispatch in 1-flag, 2-flag, and kill-switch."""
+    torch, _ = _require_vllm_and_torch()
+    import vllm.models.deepseek_v4.amd.rocm as dsv4_rocm
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    two_flag = flag_mode == "2flag"
+    counts = {
+        "opus": 0,
+        "triton": 0,
+        "gather": 0,
+        "combine": 0,
+        "sparse_prefill": 0,
+        "sparse_decode": 0,
+        "inv_rope": 0,
+    }
+
+    def fake_opus(*args, **kwargs):
+        counts["opus"] += 1
+        out = kwargs.get("out")
+        return out if out is not None else torch.empty_like(args[0])
+
+    def fake_triton(*args, **kwargs):
+        counts["triton"] += 1
+
+    def fake_gather(*args, **kwargs):
+        counts["gather"] += 1
+
+    def fake_combine(*args, **kwargs):
+        counts["combine"] += 1
+        return (
+            torch.zeros((4, 8), dtype=torch.int32),
+            torch.ones((4,), dtype=torch.int32),
+        )
+
+    def fake_sparse_prefill(*args, **kwargs):
+        counts["sparse_prefill"] += 1
+
+    def fake_sparse_decode(*args, **kwargs):
+        counts["sparse_decode"] += 1
+        return 1
+
+    def fake_inv_rope(*args, **kwargs):
+        counts["inv_rope"] += 1
+
+    class _FakeWorkspace:
+        def get_simultaneous(self, *shapes):
+            return [torch.empty(shape, dtype=dtype) for shape, dtype in shapes]
+
+    monkeypatch.setattr(rocm_aiter_ops, "triton_sparse_mla_fwd", fake_triton)
+    monkeypatch.setattr(dsv4_rocm, "dequantize_and_gather_k_cache", fake_gather)
+    monkeypatch.setattr(dsv4_rocm, "combine_topk_swa_indices", fake_combine)
+    monkeypatch.setattr(dsv4_rocm, "rocm_sparse_attn_prefill", fake_sparse_prefill)
+    monkeypatch.setattr(dsv4_rocm, "rocm_sparse_attn_decode", fake_sparse_decode)
+    monkeypatch.setattr(dsv4_rocm, "rocm_inverse_rope_rows_", fake_inv_rope)
+    monkeypatch.setattr(
+        dsv4_rocm, "current_workspace_manager", lambda: _FakeWorkspace()
+    )
+
+    inp = _make_aligned_inputs(torch, num_tokens=4, num_heads=64, comp_blocks=None)
+    positions = torch.arange(4, dtype=torch.int64)
+    cos_sin = torch.zeros((16, 64), dtype=torch.float32)
+    attn = _make_v4_stub(
+        torch, dsv4_rocm, inp, cos_sin, use_aiter_sparse_mla=two_flag
+    )
+    swa_md = _make_top_level_swa_metadata(torch, inp)
+
+    try:
+        _install_mock_aiter_op(monkeypatch, fake_opus)
+        monkeypatch.setenv(
+            "VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA", "1" if two_flag else "0"
+        )
+        monkeypatch.delenv("VLLM_ROCM_USE_AITER_OPUS_FP8_PREFILL", raising=False)
+        _enable_mock_gfx950(monkeypatch, on_gfx950=True, aiter_on=True)
+
+        # Default ON -> OPUS direct-paged prefill, zero BF16 gather.
+        attn._forward_prefill(
+            q=inp["q"],
+            positions=positions,
+            compressed_k_cache=None,
+            swa_k_cache=inp["swa_k_cache"],
+            output=inp["out"],
+            attn_metadata=None,
+            swa_metadata=swa_md,
+            inv_rope=two_flag,
+        )
+        assert counts["opus"] == 1
+        assert counts["gather"] == 0
+        assert counts["combine"] == 0
+        assert counts["sparse_prefill"] == 0
+        assert counts["triton"] == 0
+        assert counts["inv_rope"] == (1 if two_flag else 0)
+
+        # Decode stays untouched in both modes.
+        attn._forward_decode(
+            q=inp["q"][:1],
+            positions=positions[:1],
+            kv_cache=None,
+            swa_metadata=swa_md,
+            attn_metadata=None,
+            swa_only=True,
+            output=inp["out"][:1],
+            adaptive_splits=False,
+        )
+        assert counts["opus"] == 1
+        assert counts["triton"] == (1 if two_flag else 0)
+        assert counts["sparse_decode"] == (0 if two_flag else 1)
+
+        # Kill-switch OFF -> falls back to each mode's previous prefill path.
+        monkeypatch.setenv("VLLM_ROCM_USE_AITER_OPUS_FP8_PREFILL", "0")
+        rocm_aiter_ops.refresh_env_variables()
+        attn._forward_prefill(
+            q=inp["q"],
+            positions=positions,
+            compressed_k_cache=None,
+            swa_k_cache=inp["swa_k_cache"],
+            output=inp["out"],
+            attn_metadata=None,
+            swa_metadata=swa_md,
+            inv_rope=two_flag,
+        )
+        assert counts["opus"] == 1
+        if two_flag:
+            assert counts["triton"] == 2
+            assert counts["gather"] == 0
+            assert counts["sparse_prefill"] == 0
+        else:
+            assert counts["triton"] == 0
+            assert counts["gather"] == 1  # SWA only
+            assert counts["combine"] == 1
+            assert counts["sparse_prefill"] == 1
     finally:
         monkeypatch.undo()
         rocm_aiter_ops.refresh_env_variables()
