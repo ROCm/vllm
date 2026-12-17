@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The AITER WNA16 MoE backend on gfx1151 (aiter.fused_moe's a16wi4 path on
+"""The AITER WNA16 MoE backend on gfx11 (aiter.fused_moe's a16wi4 path on
 AITER's FlyDSL WMMA kernels): selection, and checkpoint weights through the
 repacking and the experts. The kernels themselves are tested in AITER."""
 
@@ -73,26 +73,26 @@ def _select(
     return select_wna16_moe_backend(moe, key, args, zero_points, False)[0]
 
 
-def _on_gfx1151() -> bool:
+def _on_gfx11() -> bool:
     if not current_platform.is_rocm():
         return False
-    from vllm.platforms.rocm import on_gfx1151
+    from vllm.platforms.rocm import on_gfx11
 
-    return on_gfx1151()
+    return on_gfx11()
 
 
-needs_aiter_gfx1151 = pytest.mark.skipif(
-    not _on_gfx1151() or not rocm_aiter_moe._aiter_has_a16wi4_gfx11(),
-    reason="needs gfx1151 and an AITER whose fused_moe runs int4 there",
+needs_aiter_gfx11 = pytest.mark.skipif(
+    not _on_gfx11() or not rocm_aiter_moe._aiter_has_a16wi4_gfx11(),
+    reason="needs gfx11 and an AITER whose fused_moe runs int4 there",
 )
 
 
-@needs_aiter_gfx1151
+@needs_aiter_gfx11
 @pytest.mark.parametrize("group_size", [32, 128])
 def test_aiter_is_the_default(monkeypatch: pytest.MonkeyPatch, group_size: int):
     """Without an explicit --moe-backend, and without VLLM_ROCM_USE_AITER,
     symmetric 4-bit layers in groups of 32 or 128 select AITER; what
-    aiter.fused_moe does not run on gfx1151 falls back to another backend.
+    aiter.fused_moe does not run on gfx11 falls back to another backend.
     """
     monkeypatch.setattr(rocm_aiter_ops, "_AITER_ENABLED", False)
     assert _select(512, group_size) == AITER
@@ -105,7 +105,7 @@ def test_aiter_is_the_default(monkeypatch: pytest.MonkeyPatch, group_size: int):
     assert _select(512, 64) != AITER
 
 
-@needs_aiter_gfx1151
+@needs_aiter_gfx11
 def test_router_weight_on_input_keeps_the_previous_backend(
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -118,32 +118,56 @@ def test_router_weight_on_input_keeps_the_previous_backend(
     assert selected == _select(512, 128, router_weight_on_input=True) != AITER
 
 
-@needs_aiter_gfx1151
+@needs_aiter_gfx11
 def test_aiter_opt_out(monkeypatch: pytest.MonkeyPatch):
-    """VLLM_ROCM_USE_AITER_MOE=0 turns the backend off on gfx1151."""
+    """VLLM_ROCM_USE_AITER_MOE=0 turns the backend off on gfx11."""
     monkeypatch.setattr(rocm_aiter_ops, "_FMOE_ENABLED", False)
     assert _select(512, 128) != AITER
 
 
-@pytest.mark.skipif(not _on_gfx1151(), reason="needs gfx1151")
-def test_aiter_needs_the_gfx1151_path(monkeypatch: pytest.MonkeyPatch):
-    """An AITER without the gfx1151 a16wi4 path is not selected: its CDNA
+@pytest.mark.skipif(not _on_gfx11(), reason="needs gfx11")
+def test_aiter_needs_the_gfx11_path(monkeypatch: pytest.MonkeyPatch):
+    """An AITER without the gfx11 a16wi4 path is not selected: its CDNA
     kernels do not run there."""
     monkeypatch.setattr(rocm_aiter_moe, "_aiter_has_a16wi4_gfx11", lambda: False)
     assert _select(512, 128) != AITER
+
+
+def _no_rocminfo():
+    raise RuntimeError("rocminfo not found")
+
+
+@needs_aiter_gfx11
+@pytest.mark.parametrize(
+    "name, fake",
+    [("is_gfx11", lambda gfx: False), ("get_gfx_runtime", _no_rocminfo)],
+)
+def test_aiter_probe_follows_aiters_gfx11_list(
+    monkeypatch: pytest.MonkeyPatch, name, fake
+):
+    """A gfx11 GPU that AITER's a16wi4 dispatch does not list, or cannot
+    identify, is not selected."""
+    from aiter.jit.utils import chip_info
+
+    monkeypatch.setattr(chip_info, name, fake)
+    rocm_aiter_moe._aiter_has_a16wi4_gfx11.cache_clear()
+    try:
+        assert not rocm_aiter_moe._aiter_has_a16wi4_gfx11()
+    finally:
+        rocm_aiter_moe._aiter_has_a16wi4_gfx11.cache_clear()
 
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="needs ROCm")
 def test_aiter_checks_the_gpu_before_importing_aiter(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """On other RDNA GPUs the backend is skipped without importing AITER."""
+    """On other GPUs the backend is skipped without importing AITER."""
     import vllm.platforms.rocm as rocm
 
     def no_import():
-        raise AssertionError("aiter imported on a GPU other than gfx1151")
+        raise AssertionError("aiter imported on a GPU other than gfx11")
 
-    for name in ("gfx942", "gfx1151"):
+    for name in ("gfx942", "gfx11"):
         monkeypatch.setattr(rocm, f"on_{name}", lambda: False)
     monkeypatch.setattr(rocm_aiter_moe, "_aiter_has_a16wi4_gfx11", no_import)
     assert not rocm_aiter_moe.AiterInt4Experts._supports_current_device()
@@ -255,7 +279,7 @@ def _check_experts(
     torch.testing.assert_close(out, ref, rtol=2e-2, atol=0.1 * ref.std().item())
 
 
-@needs_aiter_gfx1151
+@needs_aiter_gfx11
 @pytest.mark.parametrize("m", [1, 5, 6, 64])
 @pytest.mark.parametrize("topk", [1, 2])
 @pytest.mark.parametrize("group_size", [32, 128])

@@ -175,7 +175,7 @@ def _get_priority_backends() -> list[WNA16MoEBackend]:
         # kInt8Dynamic32Sym activation request (see _filter_by_activation).
         WNA16MoEBackend.RDNA3_INT4_INT8,
         WNA16MoEBackend.RDNA3,
-        # Gated on gfx942 and gfx1151 by _supports_current_device().
+        # Gated on gfx942 and gfx11 by _supports_current_device().
         *([WNA16MoEBackend.AITER] if current_platform.is_rocm() else []),
         WNA16MoEBackend.FLASHINFER_TRTLLM,
         WNA16MoEBackend.MARLIN,
@@ -218,13 +218,13 @@ def _aiter_intermediate_pad(moe_config: FusedMoEConfig) -> int:
     )
 
 
-def _aiter_gfx1151_incompatibility_reason(
+def _aiter_gfx11_incompatibility_reason(
     moe_config: FusedMoEConfig,
     quant_config: QuantizationConfig | QuantizationArgs | WNA16WeightFormat,
     may_have_zp: bool,
     may_have_bias: bool,
 ) -> str | None:
-    """What `aiter.fused_moe` does not run on gfx1151: its a16wi4 path takes
+    """What `aiter.fused_moe` does not run on gfx11: its a16wi4 path takes
     symmetric int4 weights in groups of 32 or 128 with SiLU-and-multiply."""
     from vllm.model_executor.layers.quantization.moe_wna16 import MoeWNA16Config
 
@@ -235,7 +235,7 @@ def _aiter_gfx1151_incompatibility_reason(
 
         if AiterInt4Experts._supports_current_device():
             logger.info_once(
-                "AITER's int4 MoE on gfx1151 runs symmetric weights only; this "
+                "AITER's int4 MoE on gfx11 runs symmetric weights only; this "
                 "checkpoint has zero points and uses another MoE backend."
             )
         return "zero points are not supported"
@@ -305,10 +305,10 @@ def _backend_incompatibility_reason(
             return "only group-wise scales are supported"
 
     if backend == WNA16MoEBackend.AITER and current_platform.is_rocm():
-        from vllm.platforms.rocm import on_gfx1151
+        from vllm.platforms.rocm import on_gfx11
 
-        if on_gfx1151():
-            return _aiter_gfx1151_incompatibility_reason(
+        if on_gfx11():
+            return _aiter_gfx11_incompatibility_reason(
                 moe_config, quant_config, may_have_zp, may_have_bias
             )
 
@@ -1144,7 +1144,7 @@ def _aiter_int4_repack_gfx11(
     weight: torch.Tensor, scale: torch.Tensor, gate_up: bool
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Repack canonical `[E, N, K // 8]` int32 weights and `[E, N, K // group]`
-    scales into AITER's gfx1151 a16wi4 layout. Both carry the
+    scales into AITER's gfx11 a16wi4 layout. Both carry the
     `a16wi4_gfx11_layout` attribute that `aiter.fused_moe` checks, which
     `replace_parameter` copies onto the layer parameters."""
     from aiter.ops.shuffle import shuffle_weight_a16wi4_gfx11
@@ -1177,14 +1177,14 @@ def _process_weights_aiter(
     torch.Tensor | None,  # w13_bias
     torch.Tensor | None,  # w2_bias
 ]:
-    """AITER a16wi4 weight post-processing (gfx942, gfx1151)."""
+    """AITER a16wi4 weight post-processing (gfx942, gfx11)."""
     if sys.byteorder != "little":
         raise NotImplementedError(
             "The AITER WNA16 MoE repack requires a little-endian host."
         )
-    from vllm.platforms.rocm import on_gfx1151
+    from vllm.platforms.rocm import on_gfx11
 
-    if on_gfx1151():
+    if on_gfx11():
         w13, w13_scale = _aiter_int4_repack_gfx11(w13, w13_scale, gate_up=True)
         w2, w2_scale = _aiter_int4_repack_gfx11(w2, w2_scale, gate_up=False)
         return w13, w2, w13_scale, w2_scale, None, None, None, None

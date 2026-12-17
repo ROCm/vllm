@@ -812,23 +812,26 @@ def _a16wi4_honours_activation() -> bool:
 
 @lru_cache(maxsize=1)
 def _aiter_has_a16wi4_gfx11() -> bool:
-    """Whether this AITER runs a16wi4 fused_moe on gfx1151. It needs torch's
-    int4 dtype, without which AITER sends the weights to its CDNA kernels."""
+    """Whether this AITER runs a16wi4 fused_moe on this gfx11 GPU. It needs
+    torch's int4 dtype, without which AITER sends the weights to its CDNA
+    kernels."""
     if not hasattr(torch, "int4"):
         return False
     try:
+        from aiter.jit.utils.chip_info import get_gfx_runtime, is_gfx11
         from aiter.ops.shuffle import shuffle_weight_a16wi4_gfx11  # noqa: F401
+
+        return is_gfx11(get_gfx_runtime())
     except Exception:
         # Importing AITER can also fail with other errors, e.g. on a Triton
-        # it was not built for.
+        # it was not built for; get_gfx_runtime needs rocminfo.
         return False
-    return True
 
 
 class AiterInt4Experts(AiterExperts):
     """Symmetric int4 weights with group scales and unquantized activations:
     one bf16 scale per 32 input channels on the gfx942 FlyDSL a16wi4 kernels,
-    groups of 32 or 128 on the gfx1151 ones. Weights are in the layout of
+    groups of 32 or 128 on the gfx11 ones. Weights are in the layout of
     `int_wna16._process_weights_aiter`."""
 
     _AITER_QUANT_TYPE = AiterQuantType.BLOCK_1X32
@@ -844,9 +847,9 @@ class AiterInt4Experts(AiterExperts):
 
     @staticmethod
     def _supports_current_device() -> bool:
-        from vllm.platforms.rocm import on_gfx942, on_gfx1151
+        from vllm.platforms.rocm import on_gfx11, on_gfx942
 
-        if on_gfx1151():
+        if on_gfx11():
             return (
                 rocm_aiter_ops.is_rdna_fused_moe_enabled() and _aiter_has_a16wi4_gfx11()
             )
@@ -854,12 +857,12 @@ class AiterInt4Experts(AiterExperts):
 
     @staticmethod
     def _supports_activation(activation: MoEActivation) -> bool:
-        from vllm.platforms.rocm import on_gfx1151
+        from vllm.platforms.rocm import on_gfx11
 
         if activation == MoEActivation.SITU:
             # The weights are shuffled with gate and up separated.
             return (
-                not on_gfx1151()
+                not on_gfx11()
                 and _a16wi4_honours_activation()
                 and not rocm_aiter_ops.is_fused_moe_situv2_gate_up_interleaved()
             )
@@ -870,9 +873,9 @@ class AiterInt4Experts(AiterExperts):
         weight_key: QuantKey | None,
         activation_key: QuantKey | None,
     ) -> bool:
-        from vllm.platforms.rocm import on_gfx1151
+        from vllm.platforms.rocm import on_gfx11
 
-        # gfx1151 also runs groups of 128, which checkpoints describe with the
+        # gfx11 also runs groups of 128, which checkpoints describe with the
         # any-group key; the oracle checks the group size.
-        keys = (kInt4Static32, kInt4Static) if on_gfx1151() else (kInt4Static32,)
+        keys = (kInt4Static32, kInt4Static) if on_gfx11() else (kInt4Static32,)
         return activation_key is None and weight_key in keys

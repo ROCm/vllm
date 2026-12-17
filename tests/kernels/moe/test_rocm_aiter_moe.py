@@ -1056,7 +1056,7 @@ def test_aiter_mxfp4_quant_scheme_support_matches_gfx950():
 def _fake_rocm_arch(monkeypatch: pytest.MonkeyPatch, arch: str) -> None:
     from vllm.platforms import rocm
 
-    for name in ("gfx942", "gfx950", "gfx1151", "gfx1250"):
+    for name in ("gfx942", "gfx950", "gfx11", "gfx1250"):
         monkeypatch.setattr(rocm, f"on_{name}", lambda name=name: name == arch)
 
 
@@ -1088,8 +1088,7 @@ def test_aiter_mxfp4_experts_quant_scheme_support_by_arch(
 def test_aiter_int4_experts_support_gfx942_only(
     monkeypatch: pytest.MonkeyPatch, arch: str
 ):
-    """Among the CDNA targets; gfx1151 is covered by
-    test_aiter_int4_moe_gfx1151.py."""
+    """Among the CDNA targets; gfx11 is covered by test_aiter_int4_moe_gfx11.py."""
     from vllm._aiter_ops import rocm_aiter_ops
     from vllm.model_executor.layers.fused_moe.activation import MoEActivation
     from vllm.model_executor.layers.fused_moe.experts import rocm_aiter_moe
