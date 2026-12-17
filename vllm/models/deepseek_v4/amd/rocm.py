@@ -1898,17 +1898,83 @@ class DeepseekV4ROCMAiterMLAAttention(DeepseekV4Attention):
                 num_rows=compressed_k_cache.shape[0] * compressed_k_cache.shape[1],
             )
 
+        q_prefill = q[:num_prefill_tokens]
+        out_prefill = output[:num_prefill_tokens]
+        pos_prefill = None if positions is None else positions[:num_prefill_tokens]
+        if self._try_forward_prefill_opus_fp8(
+            q=q_prefill,
+            positions=pos_prefill,
+            compressed_k_cache=compressed_k_cache,
+            topk_indices=topk_ragged_indices,
+            topk_indptr=topk_ragged_indptr,
+            swa_k_cache=swa_k_cache,
+            swa_indices=swa_metadata.prefill_swa_ragged_indices,
+            swa_indptr=swa_metadata.prefill_swa_ragged_indptr,
+            output=out_prefill,
+        ):
+            return
+
         self._aiter_sparse_mla(
-            q[:num_prefill_tokens],
-            output[:num_prefill_tokens],
+            q_prefill,
+            out_prefill,
             swa_k_cache,
             swa_metadata.prefill_swa_ragged_indices,
             swa_metadata.prefill_swa_ragged_indptr,
             compressed_k_cache,
             topk_ragged_indices,
             topk_ragged_indptr,
-            positions=None if positions is None else positions[:num_prefill_tokens],
+            positions=pos_prefill,
         )
+
+    def _try_forward_prefill_opus_fp8(
+        self,
+        q: torch.Tensor,
+        positions: torch.Tensor | None,
+        compressed_k_cache: torch.Tensor | None,
+        topk_indices: torch.Tensor | None,
+        topk_indptr: torch.Tensor | None,
+        swa_k_cache: torch.Tensor,
+        swa_indices: torch.Tensor,
+        swa_indptr: torch.Tensor,
+        output: torch.Tensor,
+    ) -> bool:
+        """Try AITER's direct-paged FP8 OPUS kernel for prefill only.
+
+        Decode stays on `_aiter_sparse_mla` (AITER Triton). Plain fp8_e4m3 KV
+        caches are skipped because the OPUS kernel reads the 584-byte
+        `fp8_ds_mla` record layout. When `positions` is given, runs the
+        standalone inverse-RoPE pass to preserve `_forward_prefill_aiter`'s
+        postcondition.
+        """
+        if self._plain_fp8_kv or self.kv_cache_dtype != "fp8_ds_mla":
+            return False
+        from vllm._aiter_ops import rocm_aiter_ops
+
+        handled, _ = rocm_aiter_ops.opus_fp8_sparse_mla_prefill_fwd(
+            q=q,
+            swa_k_cache=swa_k_cache,
+            swa_indptr=swa_indptr,
+            swa_indices=swa_indices,
+            sm_scale=self.scale,
+            out=output,
+            attn_sink=(
+                None if self.attn_sink is None else self.attn_sink[: q.shape[1]]
+            ),
+            compressed_k_cache=compressed_k_cache,
+            topk_indptr=topk_indptr,
+            topk_indices=topk_indices,
+        )
+        if not handled:
+            return False
+
+        if positions is not None:
+            rocm_inverse_rope_rows_(
+                output[:, : self.n_local_heads, :],
+                positions,
+                self.rotary_emb.cos_sin_cache,
+                self.rope_head_dim,
+            )
+        return True
 
     def _aiter_sparse_mla(
         self,

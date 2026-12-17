@@ -167,6 +167,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA: bool = False
     VLLM_ROCM_USE_AITER_FLYDSL_SPARSE_MLA: bool = False
     VLLM_ROCM_AITER_FLYDSL_SPARSE_MLA_MIN_TOKENS: int = 160
+    VLLM_ROCM_USE_AITER_OPUS_FP8_PREFILL: bool = True
     VLLM_ROCM_USE_AITER_TRITON_ROPE: bool = False
     VLLM_ROCM_USE_AITER_FP8BMM: bool = False
     VLLM_ROCM_USE_AITER_FP4BMM: bool = False
@@ -1489,6 +1490,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # there. 160 is the measured gfx950 crossover for 2048-key rows, H 8..16.
     "VLLM_ROCM_AITER_FLYDSL_SPARSE_MLA_MIN_TOKENS": lambda: int(
         os.getenv("VLLM_ROCM_AITER_FLYDSL_SPARSE_MLA_MIN_TOKENS", "160")
+    ),
+    # Route DeepSeek-V4 / V4.1 sparse MLA prefill on gfx950 with fp8_ds_mla
+    # paged KV caches to AITER's FP8 OPUS direct-paged kernel
+    # (pa_sparse_prefill_fp8_opus_vllm_paged) when available; decode stays on
+    # the existing AITER Triton path. Default ON when available; set to 0/False
+    # to disable.
+    "VLLM_ROCM_USE_AITER_OPUS_FP8_PREFILL": lambda: (
+        os.getenv("VLLM_ROCM_USE_AITER_OPUS_FP8_PREFILL", "True").lower()
+        in ("true", "1")
     ),
     # Whether to use aiter rope.
     # By default is disabled.

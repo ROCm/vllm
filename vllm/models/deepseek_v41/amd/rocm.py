@@ -1877,25 +1877,105 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
                 swa_metadata, attn_metadata, compressed_k_cache
             )
 
+        q_prefill = q[:num_prefill_tokens]
+        out_prefill = None if output is None else output[:num_prefill_tokens]
+        pos_prefill = positions[:num_prefill_tokens]
+        mxfp8_prefill = (
+            None
+            if mxfp8_out is None
+            else (
+                mxfp8_out[0][:num_prefill_tokens],
+                mxfp8_out[1][:num_prefill_tokens],
+            )
+        )
+        if self._try_forward_prefill_opus_fp8(
+            q=q_prefill,
+            positions=pos_prefill,
+            compressed_k_cache=compressed_k_cache,
+            topk_indices=topk_indices,
+            topk_indptr=topk_indptr,
+            swa_k_cache=swa_k_cache,
+            swa_indices=swa_metadata.prefill_swa_ragged_indices,
+            swa_indptr=swa_metadata.prefill_swa_ragged_indptr,
+            output=out_prefill,
+            mxfp8_out=mxfp8_prefill,
+        ):
+            return
+
         self._aiter_sparse_mla(
-            q[:num_prefill_tokens],
-            None if output is None else output[:num_prefill_tokens],
+            q_prefill,
+            out_prefill,
             swa_k_cache,
             swa_metadata.prefill_swa_ragged_indices,
             swa_metadata.prefill_swa_ragged_indptr,
             compressed_k_cache,
             topk_indices,
             topk_indptr,
-            positions=positions[:num_prefill_tokens],
-            output_mxfp8=(
-                None
-                if mxfp8_out is None
-                else (
-                    mxfp8_out[0][:num_prefill_tokens],
-                    mxfp8_out[1][:num_prefill_tokens],
-                )
-            ),
+            positions=pos_prefill,
+            output_mxfp8=mxfp8_prefill,
         )
+
+    def _try_forward_prefill_opus_fp8(
+        self,
+        q: torch.Tensor,
+        positions: torch.Tensor | None,
+        compressed_k_cache: torch.Tensor | None,
+        topk_indices: torch.Tensor | None,
+        topk_indptr: torch.Tensor | None,
+        swa_k_cache: torch.Tensor,
+        swa_indices: torch.Tensor,
+        swa_indptr: torch.Tensor,
+        output: torch.Tensor | None,
+        mxfp8_out: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> bool:
+        """Try AITER's direct-paged FP8 OPUS kernel for prefill only.
+
+        Decode stays on `_aiter_sparse_mla` (AITER Triton). Plain fp8_e4m3 KV
+        caches are skipped because the OPUS kernel reads the 584-byte
+        `fp8_ds_mla` record layout. When `mxfp8_out` or `positions` is given,
+        runs the standalone inverse-RoPE (and MXFP8 quantization) pass to
+        preserve `_forward_prefill_aiter`'s postcondition.
+        """
+        if self._plain_fp8_kv or self.kv_cache_dtype != "fp8_ds_mla":
+            return False
+        from vllm._aiter_ops import rocm_aiter_ops
+
+        handled, bf16_out = rocm_aiter_ops.opus_fp8_sparse_mla_prefill_fwd(
+            q=q,
+            swa_k_cache=swa_k_cache,
+            swa_indptr=swa_indptr,
+            swa_indices=swa_indices,
+            sm_scale=self.scale,
+            out=output,
+            attn_sink=(
+                None if self.attn_sink is None else self.attn_sink[: q.shape[1]]
+            ),
+            compressed_k_cache=compressed_k_cache,
+            topk_indptr=topk_indptr,
+            topk_indices=topk_indices,
+        )
+        if not handled:
+            return False
+
+        if mxfp8_out is not None:
+            assert bf16_out is not None and positions is not None
+            rocm_inverse_rope_mxfp8_rows(
+                bf16_out,
+                positions,
+                self.rotary_emb.cos_sin_cache,
+                self.rope_head_dim,
+                mxfp8_out[0],
+                mxfp8_out[1],
+            )
+        elif positions is not None:
+            assert output is not None
+            rocm_inverse_rope_rows_(
+                output[:, : self.n_local_heads, :],
+                positions,
+                self.rotary_emb.cos_sin_cache,
+                self.rope_head_dim,
+            )
+        return True
 
     def _aiter_sparse_mla(
         self,
