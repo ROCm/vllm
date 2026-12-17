@@ -48,6 +48,7 @@ def _select(
     has_bias: bool = False,
     zero_points: bool = False,
     activation: MoEActivation = MoEActivation.SILU,
+    router_weight_on_input: bool = False,
 ) -> WNA16MoEBackend:
     args = QuantizationArgs(
         num_bits=4,
@@ -64,7 +65,11 @@ def _select(
         intermediate_size=256,
         activation=activation,
     )
-    moe = dataclasses.replace(moe, has_bias=has_bias)
+    moe = dataclasses.replace(
+        moe,
+        has_bias=has_bias,
+        apply_router_weight_on_input=router_weight_on_input,
+    )
     return select_wna16_moe_backend(moe, key, args, zero_points, False)[0]
 
 
@@ -98,6 +103,19 @@ def test_aiter_is_the_default(monkeypatch: pytest.MonkeyPatch, group_size: int):
     assert _select(512, group_size, zero_points=True) != AITER
     assert _select(512, group_size, activation=MoEActivation.GELU) != AITER
     assert _select(512, 64) != AITER
+
+
+@needs_aiter_gfx1151
+def test_router_weight_on_input_keeps_the_previous_backend(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Layers that apply the router weights to the input (top-1 models such
+    as Llama 4) keep the backend they had without AITER: AiterInt4Experts
+    asserts on them."""
+    monkeypatch.setattr(rocm_aiter_ops, "_AITER_ENABLED", False)
+    selected = _select(512, 128, router_weight_on_input=True)
+    monkeypatch.setattr(rocm_aiter_ops, "_FMOE_ENABLED", False)
+    assert selected == _select(512, 128, router_weight_on_input=True) != AITER
 
 
 @needs_aiter_gfx1151

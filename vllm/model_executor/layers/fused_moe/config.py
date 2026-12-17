@@ -1375,6 +1375,7 @@ class FusedMoEConfig:
     has_bias: bool = False
     is_lora_enabled: bool = False
     has_hash_routing: bool = False
+    apply_router_weight_on_input: bool = False
     # Routes are adjusted between routing and expert execution.
     require_decomposed_backend: bool = False
     shared_expert_prefix: str | None = None

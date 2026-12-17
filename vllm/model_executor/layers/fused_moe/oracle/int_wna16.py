@@ -260,6 +260,8 @@ def _aiter_gfx1151_incompatibility_reason(
         moe_config.swiglu_limit is not None
     ):
         return "only SiLU-and-multiply without a limit is supported"
+    if moe_config.apply_router_weight_on_input:
+        return "router weights applied on the input are not supported"
     if moe_config.moe_parallel_config.use_ep:
         return "expert parallelism is not supported"
     if moe_config.num_experts > 1024:
