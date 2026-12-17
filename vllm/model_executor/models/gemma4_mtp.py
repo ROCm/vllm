@@ -265,7 +265,6 @@ class Gemma4MTPDecoderLayer(nn.Module):
         super().__init__()
         self.hidden_size = config.hidden_size
 
-        # Use gemma4_layer_config() to handle Transformers v5 heterogeneous configs.
         layer_idx = extract_layer_index(prefix)
         layer_config = config.per_layer_config[layer_idx]
         head_dim = layer_config.head_dim

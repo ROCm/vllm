@@ -1184,7 +1184,8 @@ static int mindiv_int4(int N, int div1, int div2) {
 // in_a: packed int4 weights [M, K/2] (int8) or [M, K/8] (int32)
 // in_b: activations [N, K] (fp16/bf16)
 // in_scale: group scales [M, K/group_size] (fp16/bf16)
-// in_zero_points: optional raw zero points [M, K/group_size] (fp16/bf16)
+// in_zero_points: optional raw zero points [M/8, K/group_size] (int32,
+//   8 uint4 per word along dim 0)
 //   If provided, kernel dequants as (nibble - zp_raw) * scale (asymmetric).
 //   If absent, kernel dequants as (nibble - 8) * scale (symmetric uint4b8).
 // group_size: 32, 64, or 128
