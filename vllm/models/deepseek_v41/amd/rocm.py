@@ -2076,6 +2076,7 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
             return False
         from vllm._aiter_ops import rocm_aiter_ops
 
+        fuse_mxfp8 = mxfp8_out is not None and positions is not None
         handled, bf16_out = rocm_aiter_ops.opus_fp8_sparse_mla_prefill_fwd(
             q=q,
             swa_k_cache=swa_k_cache,
@@ -2089,20 +2090,27 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
             compressed_k_cache=compressed_k_cache,
             topk_indptr=topk_indptr,
             topk_indices=topk_indices,
+            out_mxfp8=mxfp8_out if fuse_mxfp8 else None,
+            positions=positions if fuse_mxfp8 else None,
+            cos_sin_cache=self.rotary_emb.cos_sin_cache if fuse_mxfp8 else None,
+            rope_head_dim=self.rope_head_dim,
         )
         if not handled:
             return False
 
         if mxfp8_out is not None:
-            assert bf16_out is not None and positions is not None
-            rocm_inverse_rope_mxfp8_rows(
-                bf16_out,
-                positions,
-                self.rotary_emb.cos_sin_cache,
-                self.rope_head_dim,
-                mxfp8_out[0],
-                mxfp8_out[1],
-            )
+            # The kernel already rotated and quantized into `mxfp8_out` when it
+            # fused the epilogue (`bf16_out is None`: no bf16 intermediate).
+            if bf16_out is not None:
+                assert positions is not None
+                rocm_inverse_rope_mxfp8_rows(
+                    bf16_out,
+                    positions,
+                    self.rotary_emb.cos_sin_cache,
+                    self.rope_head_dim,
+                    mxfp8_out[0],
+                    mxfp8_out[1],
+                )
         elif rotate_bf16_output and positions is not None:
             assert output is not None
             rocm_inverse_rope_rows_(

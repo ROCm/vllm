@@ -5,6 +5,7 @@ import ctypes
 import dataclasses
 import functools
 import importlib
+import inspect
 import itertools
 import logging
 import os
@@ -4810,6 +4811,91 @@ class rocm_aiter_ops:
                 return reason
         return None
 
+    @staticmethod
+    @functools.cache
+    def _opus_fp8_prefill_op_fuses_mxfp8(op: Callable[..., torch.Tensor]) -> bool:
+        """True when this AITER's op can write the MXFP8 output pair itself."""
+        try:
+            return "out_mxfp8" in inspect.signature(op).parameters
+        except (TypeError, ValueError):
+            return False
+
+    @staticmethod
+    def _opus_fp8_prefill_mxfp8_unsupported_reason(
+        *,
+        q: torch.Tensor,
+        out: torch.Tensor | None,
+        out_mxfp8: tuple[torch.Tensor, torch.Tensor],
+        positions: torch.Tensor | None,
+        cos_sin_cache: torch.Tensor | None,
+        rope_head_dim: int,
+    ) -> str | None:
+        """Why the fused MXFP8 epilogue cannot take this call, or None when it can."""
+        max_i32 = (1 << 31) - 1
+        head_dim = 512
+        if out is not None:
+            return "the fused MXFP8 output replaces the bf16 out"
+        data, scale = out_mxfp8
+        num_tokens, num_heads, _ = q.shape
+        if (
+            data.dtype != torch.float8_e4m3fn
+            or data.dim() != 2
+            or tuple(data.shape) != (num_tokens, num_heads * head_dim)
+            or data.stride(1) != 1
+            or data.stride(0) > max_i32
+            or data.stride(0) % 16 != 0
+            or data.data_ptr() % 16 != 0
+            or data.device != q.device
+        ):
+            return (
+                "MXFP8 data must be e4m3 [N, H * 512] with 16-byte aligned rows, "
+                f"got shape={tuple(data.shape)} dtype={data.dtype} stride={data.stride()}"
+            )
+        if (
+            scale.dtype != torch.uint8
+            or scale.dim() != 2
+            or tuple(scale.shape) != (num_tokens, num_heads * head_dim // 32)
+            or scale.stride(1) != 1
+            or scale.stride(0) > max_i32
+            or scale.stride(0) % 4 != 0
+            or scale.data_ptr() % 4 != 0
+            or scale.device != q.device
+        ):
+            return (
+                "MXFP8 scale must be uint8 [N, H * 16] with 4-byte aligned rows, "
+                f"got shape={tuple(scale.shape)} dtype={scale.dtype} stride={scale.stride()}"
+            )
+        if positions is None or cos_sin_cache is None:
+            return "the fused epilogue needs positions and cos_sin_cache"
+        if rope_head_dim != 64:
+            return f"rope_head_dim must be 64, got {rope_head_dim}"
+        if (
+            positions.dim() != 1
+            or positions.dtype not in (torch.int32, torch.int64)
+            or positions.shape[0] < num_tokens
+            or positions.stride(0) != 1
+            or positions.device != q.device
+        ):
+            return (
+                "positions must be a contiguous int32/int64 [N], "
+                f"got shape={tuple(positions.shape)} dtype={positions.dtype}"
+            )
+        if (
+            cos_sin_cache.dtype != torch.float32
+            or cos_sin_cache.dim() != 2
+            or cos_sin_cache.shape[1] != rope_head_dim
+            or cos_sin_cache.stride(1) != 1
+            or cos_sin_cache.stride(0) % 2 != 0
+            or cos_sin_cache.stride(0) > max_i32
+            or cos_sin_cache.data_ptr() % 8 != 0
+            or cos_sin_cache.device != q.device
+        ):
+            return (
+                "cos_sin_cache must be fp32 [P, 64], "
+                f"got shape={tuple(cos_sin_cache.shape)} dtype={cos_sin_cache.dtype}"
+            )
+        return None
+
     @classmethod
     def opus_fp8_sparse_mla_prefill_fwd(
         cls,
@@ -4825,6 +4911,10 @@ class rocm_aiter_ops:
         topk_indptr: torch.Tensor | None = None,
         topk_indices: torch.Tensor | None = None,
         num_kv_splits: int | None = None,
+        out_mxfp8: tuple[torch.Tensor, torch.Tensor] | None = None,
+        positions: torch.Tensor | None = None,
+        cos_sin_cache: torch.Tensor | None = None,
+        rope_head_dim: int = 64,
     ) -> tuple[bool, torch.Tensor | None]:
         """Try AITER's direct-paged FP8 OPUS sparse MLA prefill on gfx950.
 
@@ -4832,6 +4922,13 @@ class rocm_aiter_ops:
         unsupported for the given config, returns ``(False, None)`` without
         raising (logging a one-time warning when enabled on gfx950 but a
         runtime config is unsupported) so the caller falls back cleanly.
+
+        With ``out_mxfp8=(data, scale)`` plus ``positions`` / ``cos_sin_cache``
+        the kernel itself rotates (inverse GPT-J RoPE) and per-32 UE8M0
+        quantizes into that pair -- no bf16 intermediate -- and the result is
+        ``(True, None)``. When this AITER or the arguments cannot fuse, the
+        call quietly runs the bf16 kernel instead and returns its tensor, so
+        the caller applies the separate epilogue.
         """
         if not cls.is_opus_fp8_prefill_enabled():
             return False, None
@@ -4858,7 +4955,22 @@ class rocm_aiter_ops:
             )
             return False, None
 
+        fuse_mxfp8 = (
+            out_mxfp8 is not None
+            and cls._opus_fp8_prefill_op_fuses_mxfp8(op)
+            and cls._opus_fp8_prefill_mxfp8_unsupported_reason(
+                q=q,
+                out=out,
+                out_mxfp8=out_mxfp8,
+                positions=positions,
+                cos_sin_cache=cos_sin_cache,
+                rope_head_dim=rope_head_dim,
+            )
+            is None
+        )
         if q.shape[0] == 0:
+            if fuse_mxfp8:
+                return True, None
             return True, out if out is not None else torch.empty_like(q)
 
         swa_indices_c = swa_indices.contiguous()
@@ -4873,21 +4985,38 @@ class rocm_aiter_ops:
             prefix_indices = topk_indices.contiguous()
             prefix_indptr = topk_indptr.contiguous()
         sink_c = None if attn_sink is None else attn_sink.contiguous()
+        op_args = (
+            q,
+            unified_kv,
+            prefix_indices,
+            prefix_indptr,
+            swa_k_cache,
+            swa_indices_c,
+            swa_indptr_c,
+            sink_c,
+            float(sm_scale),
+        )
+
+        if fuse_mxfp8:
+            try:
+                op(
+                    *op_args,
+                    out=None,
+                    num_kv_splits=num_kv_splits,
+                    out_mxfp8=out_mxfp8,
+                    positions=positions,
+                    cos_sin_cache=cos_sin_cache,
+                )
+                return True, None
+            except (RuntimeError, ValueError) as exc:
+                logger.warning_once(
+                    "AITER FP8 OPUS fused MXFP8 epilogue failed (%s); using the "
+                    "bf16 output and the separate epilogue.",
+                    exc,
+                )
 
         try:
-            result = op(
-                q,
-                unified_kv,
-                prefix_indices,
-                prefix_indptr,
-                swa_k_cache,
-                swa_indices_c,
-                swa_indptr_c,
-                sink_c,
-                float(sm_scale),
-                out=out,
-                num_kv_splits=num_kv_splits,
-            )
+            result = op(*op_args, out=out, num_kv_splits=num_kv_splits)
         except (RuntimeError, ValueError) as exc:
             logger.warning_once(
                 "AITER FP8 OPUS direct-paged sparse prefill failed (%s); "

@@ -1094,3 +1094,268 @@ def test_deepseek_v4_warmup_workspace_reservation(
     finally:
         monkeypatch.undo()
         rocm_aiter_ops.refresh_env_variables()
+
+
+def _fused_capable_op(torch, calls):
+    """A mock of the AITER op that advertises the fused ``out_mxfp8`` epilogue."""
+
+    def op(
+        q,
+        unified_kv,
+        kv_indices_prefix,
+        kv_indptr_prefix,
+        kv,
+        kv_indices_extend,
+        kv_indptr_extend,
+        attn_sink,
+        softmax_scale,
+        out=None,
+        num_kv_splits=None,
+        out_mxfp8=None,
+        positions=None,
+        cos_sin_cache=None,
+    ):
+        calls.append(
+            dict(
+                out=out,
+                num_kv_splits=num_kv_splits,
+                out_mxfp8=out_mxfp8,
+                positions=positions,
+                cos_sin_cache=cos_sin_cache,
+            )
+        )
+        if out_mxfp8 is not None:
+            return out_mxfp8[0]
+        return out if out is not None else torch.empty_like(q)
+
+    return op
+
+
+def _mxfp8_pair(torch, num_tokens, num_heads):
+    data = torch.empty((num_tokens, num_heads * 512), dtype=torch.uint8).view(
+        torch.float8_e4m3fn
+    )
+    scale = torch.empty((num_tokens, num_heads * 16), dtype=torch.uint8)
+    return data, scale
+
+
+@pytest.mark.parametrize("num_heads", [32, 64])
+def test_opus_fp8_prefill_fused_mxfp8_dispatch(monkeypatch, num_heads: int) -> None:
+    """An explicit MXFP8 pair goes to the op with no bf16 out; the result is (True, None)."""
+    torch, _ = _require_vllm_and_torch()
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    calls: list[dict] = []
+    try:
+        _install_mock_aiter_op(monkeypatch, _fused_capable_op(torch, calls))
+        monkeypatch.setenv("VLLM_ROCM_USE_AITER_OPUS_FP8_PREFILL", "1")
+        _enable_mock_gfx950(monkeypatch, on_gfx950=True, aiter_on=True)
+        inp = _make_aligned_inputs(torch, num_tokens=4, num_heads=num_heads)
+        pair = _mxfp8_pair(torch, 4, num_heads)
+        positions = torch.arange(4, dtype=torch.int64)
+        cos_sin = torch.zeros((16, 64), dtype=torch.float32)
+        handled, result = rocm_aiter_ops.opus_fp8_sparse_mla_prefill_fwd(
+            q=inp["q"],
+            swa_k_cache=inp["swa_k_cache"],
+            swa_indptr=inp["swa_indptr"],
+            swa_indices=inp["swa_indices"],
+            sm_scale=0.1,
+            attn_sink=inp["attn_sink"],
+            compressed_k_cache=inp["compressed_k_cache"],
+            topk_indptr=inp["topk_indptr"],
+            topk_indices=inp["topk_indices"],
+            out_mxfp8=pair,
+            positions=positions,
+            cos_sin_cache=cos_sin,
+            rope_head_dim=64,
+        )
+        assert handled is True and result is None
+        assert len(calls) == 1
+        assert calls[0]["out"] is None
+        assert calls[0]["out_mxfp8"] is pair
+        assert calls[0]["positions"] is positions
+        assert calls[0]["cos_sin_cache"] is cos_sin
+    finally:
+        monkeypatch.undo()
+        rocm_aiter_ops.refresh_env_variables()
+
+
+def test_opus_fp8_prefill_fused_mxfp8_falls_back_to_bf16(monkeypatch) -> None:
+    """Old AITER, unfit arguments, or a rejected fused call keep the bf16 output + separate epilogue."""
+    torch, _ = _require_vllm_and_torch()
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    num_heads = 64
+    positions = torch.arange(4, dtype=torch.int64)
+    cos_sin = torch.zeros((16, 64), dtype=torch.float32)
+
+    def run(inp, **overrides):
+        kw = dict(
+            q=inp["q"],
+            swa_k_cache=inp["swa_k_cache"],
+            swa_indptr=inp["swa_indptr"],
+            swa_indices=inp["swa_indices"],
+            sm_scale=0.1,
+            attn_sink=inp["attn_sink"],
+            compressed_k_cache=inp["compressed_k_cache"],
+            topk_indptr=inp["topk_indptr"],
+            topk_indices=inp["topk_indices"],
+            out_mxfp8=_mxfp8_pair(torch, 4, num_heads),
+            positions=positions,
+            cos_sin_cache=cos_sin,
+        )
+        kw.update(overrides)
+        return rocm_aiter_ops.opus_fp8_sparse_mla_prefill_fwd(**kw)
+
+    try:
+        _enable_mock_gfx950(monkeypatch, on_gfx950=True, aiter_on=True)
+        monkeypatch.setenv("VLLM_ROCM_USE_AITER_OPUS_FP8_PREFILL", "1")
+        inp = _make_aligned_inputs(torch, num_tokens=4, num_heads=num_heads)
+
+        # 1. An AITER without out_mxfp8 (varargs mock): bf16 kernel, caller applies the epilogue.
+        legacy: list[tuple] = []
+
+        def legacy_op(*args, **kwargs):
+            legacy.append((args, kwargs))
+            return torch.empty_like(args[0])
+
+        _install_mock_aiter_op(monkeypatch, legacy_op)
+        handled, result = run(inp)
+        assert handled is True and result is not None
+        assert len(legacy) == 1 and "out_mxfp8" not in legacy[0][1]
+
+        # 2. Unfit arguments (non-fp32 cos_sin_cache) with a fused-capable op: bf16 kernel only.
+        calls: list[dict] = []
+        _install_mock_aiter_op(monkeypatch, _fused_capable_op(torch, calls))
+        handled, result = run(inp, cos_sin_cache=cos_sin.to(torch.bfloat16))
+        assert handled is True and result is not None
+        assert len(calls) == 1 and calls[0]["out_mxfp8"] is None
+
+        # 3. Unaligned / wrongly typed MXFP8 pair and missing rotary inputs.
+        calls.clear()
+        data, scale = _mxfp8_pair(torch, 4, num_heads)
+        handled, result = run(inp, out_mxfp8=(data.view(torch.uint8), scale))
+        assert handled is True and result is not None and calls[-1]["out_mxfp8"] is None
+        handled, result = run(inp, positions=None, cos_sin_cache=None)
+        assert handled is True and result is not None and calls[-1]["out_mxfp8"] is None
+
+        # 4. The fused call raising ValueError falls back to the bf16 kernel (second call).
+        rejected: list[dict] = []
+
+        def rejecting_op(q, *rest, out=None, num_kv_splits=None, out_mxfp8=None, **kw):
+            rejected.append(dict(out_mxfp8=out_mxfp8))
+            if out_mxfp8 is not None:
+                raise ValueError("simulated fused rejection")
+            return torch.empty_like(q)
+
+        _install_mock_aiter_op(monkeypatch, rejecting_op)
+        handled, result = run(inp)
+        assert handled is True and result is not None
+        assert [c["out_mxfp8"] is not None for c in rejected] == [True, False]
+    finally:
+        monkeypatch.undo()
+        rocm_aiter_ops.refresh_env_variables()
+
+
+@pytest.mark.parametrize("flag_mode", ["1flag", "2flag"])
+def test_deepseek_v41_fused_mxfp8_skips_separate_epilogue(
+    monkeypatch, flag_mode: str
+) -> None:
+    """With a fused-capable AITER both flag modes pass the MXFP8 pair + rotary inputs and never run the standalone epilogue."""
+    torch, _ = _require_vllm_and_torch()
+    import vllm.models.deepseek_v41.amd.rocm as dsv41_rocm
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    calls: list[dict] = []
+    inv_rope_mxfp8_calls: list[tuple] = []
+    inv_rope_bf16_calls: list[tuple] = []
+    monkeypatch.setattr(
+        dsv41_rocm,
+        "rocm_inverse_rope_mxfp8_rows",
+        lambda *a, **k: inv_rope_mxfp8_calls.append((a, k)),
+    )
+    monkeypatch.setattr(
+        dsv41_rocm,
+        "rocm_inverse_rope_rows_",
+        lambda *a, **k: inv_rope_bf16_calls.append((a, k)),
+    )
+
+    inp = _make_aligned_inputs(torch, num_tokens=4, num_heads=64)
+    positions = torch.arange(4, dtype=torch.int64)
+    cos_sin = torch.zeros((16, 64), dtype=torch.float32)
+
+    attn = dsv41_rocm.DeepseekV41ROCMAiterMLAAttention.__new__(
+        dsv41_rocm.DeepseekV41ROCMAiterMLAAttention
+    )
+    torch.nn.Module.__init__(attn)
+    attn.scale = 512**-0.5
+    attn.n_local_heads = 64
+    attn.head_dim = 512
+    attn.rope_head_dim = 64
+    attn.attn_sink = inp["attn_sink"]
+    attn.kv_cache_dtype = "fp8_ds_mla"
+    attn._plain_fp8_kv = False
+    attn._use_aiter_sparse_mla = flag_mode == "2flag"
+    attn.akr = None
+    attn.rotary_emb = SimpleNamespace(cos_sin_cache=cos_sin)
+    attn.swa_cache_layer = SimpleNamespace(kv_cache=inp["swa_k_cache"])
+    attn.compress_ratio = 0
+
+    swa_md = SimpleNamespace(
+        num_prefill_tokens=4,
+        num_decodes=0,
+        num_decode_tokens=0,
+        prefill_swa_ragged_indices=inp["swa_indices"],
+        prefill_swa_ragged_indptr=inp["swa_indptr"],
+    )
+    monkeypatch.setattr(
+        attn,
+        "_prefill_topk_ragged",
+        lambda *a, **k: (inp["topk_indices"], inp["topk_indptr"]),
+    )
+
+    try:
+        _install_mock_aiter_op(monkeypatch, _fused_capable_op(torch, calls))
+        monkeypatch.setenv("VLLM_ROCM_USE_AITER_OPUS_FP8_PREFILL", "1")
+        _enable_mock_gfx950(monkeypatch, on_gfx950=True, aiter_on=True)
+        pair = _mxfp8_pair(torch, 4, 64)
+        assert attn._try_forward_prefill_opus_fp8(
+            q=inp["q"],
+            positions=positions,
+            compressed_k_cache=inp["compressed_k_cache"],
+            topk_indices=inp["topk_indices"],
+            topk_indptr=inp["topk_indptr"],
+            swa_k_cache=inp["swa_k_cache"],
+            swa_indices=inp["swa_indices"],
+            swa_indptr=inp["swa_indptr"],
+            output=None,
+            mxfp8_out=pair,
+            rotate_bf16_output=flag_mode == "2flag",
+        )
+        assert len(calls) == 1
+        assert calls[0]["out"] is None and calls[0]["out_mxfp8"] is pair
+        assert calls[0]["positions"] is positions
+        assert calls[0]["cos_sin_cache"] is cos_sin
+        assert inv_rope_mxfp8_calls == [] and inv_rope_bf16_calls == []
+
+        # The BF16 default is untouched: bf16 kernel out, no MXFP8 kwargs, rotation per mode.
+        assert attn._try_forward_prefill_opus_fp8(
+            q=inp["q"],
+            positions=positions,
+            compressed_k_cache=inp["compressed_k_cache"],
+            topk_indices=inp["topk_indices"],
+            topk_indptr=inp["topk_indptr"],
+            swa_k_cache=inp["swa_k_cache"],
+            swa_indices=inp["swa_indices"],
+            swa_indptr=inp["swa_indptr"],
+            output=inp["out"],
+            mxfp8_out=None,
+            rotate_bf16_output=flag_mode == "2flag",
+        )
+        assert len(calls) == 2
+        assert calls[1]["out"] is inp["out"] and calls[1]["out_mxfp8"] is None
+        assert len(inv_rope_bf16_calls) == (1 if flag_mode == "2flag" else 0)
+        assert inv_rope_mxfp8_calls == []
+    finally:
+        monkeypatch.undo()
+        rocm_aiter_ops.refresh_env_variables()
