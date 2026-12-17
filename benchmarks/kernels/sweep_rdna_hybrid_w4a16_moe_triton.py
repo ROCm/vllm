@@ -4,9 +4,9 @@
 """Kernel-only sweep for the hybrid_w4a16 MoE prefill Triton kernel.
 
 Calls `invoke_fused_moe_kernel_hybrid_triton` directly (skipping the
-HybridW4A16MoEExperts.apply host setup so kernel time is not drowned
-out, unlike benchmarks/kernels/bench_hybrid_w4a16_moe.py).  Launches
-mimic HybridW4A16MoEExperts.apply: tokens are aligned with
+RDNAHybridW4A16Experts.apply host setup so kernel time is not drowned
+out, unlike benchmarks/kernels/benchmark_rdna_hybrid_w4a16_moe.py).  Launches
+mimic RDNAHybridW4A16Experts.apply: tokens are aligned with
 `moe_align_block_size(topk_ids, ALIGN, ...)` and, when a tile's
 BLOCK_SIZE_M is smaller than ALIGN, `expert_ids` is repeat-interleaved
 by ALIGN // BLOCK_SIZE_M and ALIGN is passed as `align_block_size_m`
@@ -43,39 +43,39 @@ that M) or `tied` (alignment == the tile's BLOCK_SIZE_M, the legacy
 behaviour; tiles mode only).
 
 Usage (how the group_size <= SMALL_GROUP_SIZE_THRESHOLD alignments and
-tiles in HybridW4A16MoEExperts were chosen; tuned on gfx1151):
+tiles in RDNAHybridW4A16Experts were chosen; tuned on gfx1151):
     # Routing capture (once; ~minutes, needs the model in the HF cache)
     python benchmarks/kernels/capture_moe_routing.py \\
         --out /scratch/$USER/tmp/routing.problem
 
     # Alignment x M table (joint gemm1+gemm2, us)
-    python benchmarks/kernels/sweep_hybrid_w4a16_moe_triton.py \\
+    python benchmarks/kernels/sweep_rdna_hybrid_w4a16_moe_triton.py \\
         --mode align --m 6 128 512 1024 2048 --align 32 64 128 \\
         --routing random uniform captured:/scratch/$USER/tmp/routing.problem \\
         --csv /scratch/$USER/tmp/align.csv
 
     # gemm1 tile ranking at alignment 64 (production: < 2048 tokens)
-    python benchmarks/kernels/sweep_hybrid_w4a16_moe_triton.py \\
+    python benchmarks/kernels/sweep_rdna_hybrid_w4a16_moe_triton.py \\
         --mode tiles --gemms gemm1 --align 64 \\
         --m 6 16 32 64 128 256 512 1024 2048 3056 \\
         --routing random uniform captured:/scratch/$USER/tmp/routing.problem \\
         --block-m 16 32 64 --block-n 32 64 128 --group-m 1 --top 15
 
     # gemm1 tile ranking at alignment 128 (production: >= 2048 tokens)
-    python benchmarks/kernels/sweep_hybrid_w4a16_moe_triton.py \\
+    python benchmarks/kernels/sweep_rdna_hybrid_w4a16_moe_triton.py \\
         --mode tiles --gemms gemm1 --align 128 --m 2048 4096 8192 \\
         --routing random uniform \\
         --block-m 128 --block-n 32 64 128 --group-m 1 --top 12
 
     # gemm2 tile ranking at the production alignment for each M
-    python benchmarks/kernels/sweep_hybrid_w4a16_moe_triton.py \\
+    python benchmarks/kernels/sweep_rdna_hybrid_w4a16_moe_triton.py \\
         --mode tiles --gemms gemm2 --align prod \\
         --m 6 16 32 64 128 256 512 1024 2048 3056 \\
         --routing random uniform captured:/scratch/$USER/tmp/routing.problem \\
         --block-m 32 64 --block-n 32 64 128 --group-m 1 --top 15
 
     # Legacy single-M sweep (alignment tied to BLOCK_SIZE_M, random routing)
-    python benchmarks/kernels/sweep_hybrid_w4a16_moe_triton.py --m 2048 \\
+    python benchmarks/kernels/sweep_rdna_hybrid_w4a16_moe_triton.py --m 2048 \\
         --n 512 --k 2048 --e 256 --topk 8 --group-size 128
 """
 
@@ -95,15 +95,15 @@ import torch
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 
-from tests.kernels.moe.test_hybrid_w4a16_moe import (  # noqa: E402
+from tests.kernels.moe.test_rdna_hybrid_w4a16_moe import (  # noqa: E402
     _make_hybrid_moe_weights,
 )
 from vllm.model_executor.layers.fused_moe import fused_topk  # noqa: E402
+from vllm.model_executor.layers.fused_moe.experts.rdna_hybrid_w4a16_moe import (  # noqa: E402
+    RDNAHybridW4A16Experts,
+)
 from vllm.model_executor.layers.fused_moe.fused_moe import (  # noqa: E402
     invoke_fused_moe_kernel_hybrid_triton,
-)
-from vllm.model_executor.layers.fused_moe.hybrid_w4a16_moe import (  # noqa: E402
-    HybridW4A16MoEExperts,
 )
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import (  # noqa: E402
     moe_align_block_size,
@@ -138,9 +138,9 @@ def time_us(fn, warmup_ms: int = 25, rep_ms: int = 80) -> float:
 # --------------------------------------------------------------------------
 # Production helpers (only the tile/alignment policy is reused; no weights).
 # --------------------------------------------------------------------------
-def make_policy(group_size: int) -> HybridW4A16MoEExperts:
-    """HybridW4A16MoEExperts shell exposing _triton_config/_select_block_size_m."""
-    obj = object.__new__(HybridW4A16MoEExperts)
+def make_policy(group_size: int) -> RDNAHybridW4A16Experts:
+    """RDNAHybridW4A16Experts shell exposing _triton_config/_select_block_size_m."""
+    obj = object.__new__(RDNAHybridW4A16Experts)
     obj._group_size = group_size
     return obj
 

@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import json
 from collections.abc import Callable
 from dataclasses import InitVar, field, replace
 from functools import cached_property
@@ -23,7 +22,7 @@ from vllm.config.multimodal import (
     MultiModalConfig,
 )
 from vllm.config.pooler import POOLER_CONFIG_LOG_FIELDS, PoolerConfig
-from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
+from vllm.config.quantization import QuantizationConfigArgs
 from vllm.config.scheduler import RunnerType
 from vllm.config.utils import (
     CompileFactors,
@@ -297,11 +296,6 @@ class ModelConfig:
     one of the values in `ONLINE_QUANT_SHORTHAND_NAMES`."""
     allow_deprecated_quantization: bool = False
     """Whether to allow deprecated quantization methods."""
-    dynamic_lm_head_quantization: str | None = None
-    """Deprecated: use `quantization_config` with
-    `{"targets": {"re:.*lm_head$": {"weight": "int8_per_channel_static"}}}`
-    (or `"int8_per_group_32"`). 'int8' and 'int8:g32' are translated to that
-    form."""
     enforce_eager: bool = False
     """Whether to always use eager-mode PyTorch. If True, we will disable CUDA
     graph and always execute the model in eager mode. If False, we will use
@@ -1474,42 +1468,6 @@ class ModelConfig:
 
         return convert_type
 
-    def _apply_dynamic_lm_head_quantization(self) -> None:
-        from vllm.model_executor.layers.quantization.utils.quant_utils import (
-            kInt8Static32Sym,
-            kInt8StaticChannelSym,
-        )
-
-        weights = {
-            "int8": ("int8_per_channel_static", kInt8StaticChannelSym),
-            "int8:g32": ("int8_per_group_32", kInt8Static32Sym),
-        }
-        spec = self.dynamic_lm_head_quantization
-        if spec not in weights:
-            raise ValueError(
-                f"--dynamic-lm-head-quantization {spec!r} is not supported; "
-                f"expected one of {sorted(weights)}."
-            )
-        if self.quantization_config is not None:
-            raise ValueError(
-                "--dynamic-lm-head-quantization cannot be combined with "
-                "--quantization-config; add the lm_head to its `targets` instead."
-            )
-        name, weight_key = weights[spec]
-        pattern = "re:.*lm_head$"
-        logger.warning(
-            "--dynamic-lm-head-quantization is deprecated; use "
-            "--quantization-config '%s' instead.",
-            json.dumps({"targets": {pattern: {"weight": name}}}, separators=(",", ":")),
-        )
-        self.quantization_config = QuantizationConfigArgs(
-            targets={pattern: QuantSpec(weight=weight_key)}
-        )
-        # An unquantized checkpoint has no quantization method to compose the
-        # online lm_head with.
-        if self.quantization is None:
-            self.quantization = "online"
-
     def _verify_quantization(self) -> None:
         from vllm.config.quantization import (
             _DEFERRED_ONLINE_SHORTHANDS,
@@ -1603,9 +1561,6 @@ class ModelConfig:
                     f"method specified in the `quantization` argument "
                     f"({self.quantization})."
                 )
-
-        if self.dynamic_lm_head_quantization is not None:
-            self._apply_dynamic_lm_head_quantization()
 
         # Keep the NVFP4 loader selected above, but preserve the requested
         # MXFP4 conversion as an online overlay.

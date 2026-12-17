@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Tests for HybridW4A16MoEExperts (Triton prefill + HIP decode).
+"""Tests for RDNAHybridW4A16Experts (Triton prefill + HIP decode).
 
 Validates the hybrid MoE kernel by:
 1. Creating random fp16 MoE weights
 2. Quantizing them to symmetric (or asymmetric) 4-bit, group_size=32 or 128
 3. Packing into ExLlama shuffle format [E, N, K//8] int32
-4. Running HybridW4A16MoEExperts via FusedMoEModularKernel
+4. Running RDNAHybridW4A16Experts via FusedMoEModularKernel
 5. Comparing against torch_experts reference using dequantized weights
 
 Tests exercise both paths:
@@ -31,8 +31,8 @@ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     int4_w4a16_moe_quant_config,
 )
-from vllm.model_executor.layers.fused_moe.hybrid_w4a16_moe import (
-    HybridW4A16MoEExperts,
+from vllm.model_executor.layers.fused_moe.experts.rdna_hybrid_w4a16_moe import (
+    RDNAHybridW4A16Experts,
     hybrid_w4a16_moe_enabled,
 )
 from vllm.model_executor.layers.fused_moe.modular_kernel import (
@@ -188,7 +188,7 @@ def _run_hybrid_moe(
     asym: bool = False,
     make_weights: Callable = _make_hybrid_moe_weights,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Build weights, run HybridW4A16MoEExperts and torch_experts reference.
+    """Build weights, run RDNAHybridW4A16Experts and torch_experts reference.
 
     Args:
         force_triton: Force the Triton prefill path for all batch sizes.
@@ -232,16 +232,16 @@ def _run_hybrid_moe(
         in_dtype=dtype,
     )
 
-    experts = HybridW4A16MoEExperts(
+    experts = RDNAHybridW4A16Experts(
         moe_config=moe_config,
         quant_config=quant_config,
     )
 
-    orig_threshold = HybridW4A16MoEExperts.MAX_SKINNY_BATCH_SIZE
+    orig_threshold = RDNAHybridW4A16Experts.MAX_SKINNY_BATCH_SIZE
     if force_triton:
-        HybridW4A16MoEExperts.MAX_SKINNY_BATCH_SIZE = 0
+        RDNAHybridW4A16Experts.MAX_SKINNY_BATCH_SIZE = 0
     elif force_hip:
-        HybridW4A16MoEExperts.MAX_SKINNY_BATCH_SIZE = 10000
+        RDNAHybridW4A16Experts.MAX_SKINNY_BATCH_SIZE = 10000
 
     try:
         mk = FusedMoEKernelModularImpl(
@@ -273,14 +273,14 @@ def _run_hybrid_moe(
                 apply_router_weight_on_input=False,
             )
     finally:
-        HybridW4A16MoEExperts.MAX_SKINNY_BATCH_SIZE = orig_threshold
+        RDNAHybridW4A16Experts.MAX_SKINNY_BATCH_SIZE = orig_threshold
 
     return hybrid_out, torch_output
 
 
 @pytest.mark.skipif(
     not current_platform.is_rocm(),
-    reason="HybridW4A16MoEExperts requires ROCm",
+    reason="RDNAHybridW4A16Experts requires ROCm",
 )
 @pytest.mark.parametrize("m", [1, 4, 16, 64])
 @pytest.mark.parametrize(
@@ -296,7 +296,9 @@ def _run_hybrid_moe(
 )
 @pytest.mark.parametrize("e,topk", [(8, 2), (16, 4)])
 @pytest.mark.parametrize("group_size", [32, 128])
-def test_hybrid_w4a16_moe(m: int, n: int, k: int, e: int, topk: int, group_size: int):
+def test_rdna_hybrid_w4a16_moe(
+    m: int, n: int, k: int, e: int, topk: int, group_size: int
+):
     """Test natural dispatch: HIP for decode (m<=5), Triton for prefill (m>5)."""
     hybrid_out, torch_output = _run_hybrid_moe(m, n, k, e, topk, group_size)
     torch.testing.assert_close(hybrid_out, torch_output, atol=2e-2, rtol=0)
@@ -304,26 +306,26 @@ def test_hybrid_w4a16_moe(m: int, n: int, k: int, e: int, topk: int, group_size:
 
 @pytest.mark.skipif(
     not current_platform.is_rocm(),
-    reason="HybridW4A16MoEExperts requires ROCm",
+    reason="RDNAHybridW4A16Experts requires ROCm",
 )
-def test_hybrid_w4a16_moe_small_gs_large_alignment():
+def test_rdna_hybrid_w4a16_moe_small_gs_large_alignment():
     """Small group_size at >= one full alignment block of routed rows per
     expert, so prefill takes the large-alignment tiles."""
     m, n, k, e, topk, group_size = 512, 768, 2048, 8, 2, 32
-    assert m * topk / e >= HybridW4A16MoEExperts.TRITON_BLOCK_SIZE_M_SMALL_GS_LARGE
+    assert m * topk / e >= RDNAHybridW4A16Experts.TRITON_BLOCK_SIZE_M_SMALL_GS_LARGE
     hybrid_out, torch_output = _run_hybrid_moe(m, n, k, e, topk, group_size)
     torch.testing.assert_close(hybrid_out, torch_output, atol=2e-2, rtol=0)
 
 
 @pytest.mark.skipif(
     not current_platform.is_rocm(),
-    reason="HybridW4A16MoEExperts requires ROCm",
+    reason="RDNAHybridW4A16Experts requires ROCm",
 )
 @pytest.mark.parametrize("m", [1, 4, 16])
 @pytest.mark.parametrize("n,k", [(256, 256)])
 @pytest.mark.parametrize("e,topk", [(8, 2)])
 @pytest.mark.parametrize("group_size", [32])
-def test_hybrid_w4a16_moe_force_triton(
+def test_rdna_hybrid_w4a16_moe_force_triton(
     m: int, n: int, k: int, e: int, topk: int, group_size: int
 ):
     """Force the Triton path for all batch sizes (including m=1)."""
@@ -335,13 +337,13 @@ def test_hybrid_w4a16_moe_force_triton(
 
 @pytest.mark.skipif(
     not current_platform.is_rocm(),
-    reason="HybridW4A16MoEExperts requires ROCm",
+    reason="RDNAHybridW4A16Experts requires ROCm",
 )
 @pytest.mark.parametrize("m", [1, 16, 64])
 @pytest.mark.parametrize("n,k", [(256, 256)])
 @pytest.mark.parametrize("e,topk", [(8, 2)])
 @pytest.mark.parametrize("group_size", [32])
-def test_hybrid_w4a16_moe_force_hip(
+def test_rdna_hybrid_w4a16_moe_force_hip(
     m: int, n: int, k: int, e: int, topk: int, group_size: int
 ):
     """Force the HIP wvSplitK path for all batch sizes (including m=64)."""
@@ -353,14 +355,14 @@ def test_hybrid_w4a16_moe_force_hip(
 
 @pytest.mark.skipif(
     not current_platform.is_rocm(),
-    reason="HybridW4A16MoEExperts requires ROCm",
+    reason="RDNAHybridW4A16Experts requires ROCm",
 )
 # m=64 / m=512 reach both small-group-size prefill alignments (64 and 128).
 @pytest.mark.parametrize("m", [1, 4, 64, 512])
 @pytest.mark.parametrize("n,k", [(256, 256), (1024, 2048), (2048, 512)])
 @pytest.mark.parametrize("group_size", [32, 128])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_hybrid_w4a16_moe_asym(
+def test_rdna_hybrid_w4a16_moe_asym(
     m: int, n: int, k: int, group_size: int, dtype: torch.dtype
 ):
     """Per-group zero points (AWQ) on both the HIP decode and Triton paths."""
@@ -372,12 +374,14 @@ def test_hybrid_w4a16_moe_asym(
 
 @pytest.mark.skipif(
     not current_platform.is_rocm(),
-    reason="HybridW4A16MoEExperts requires ROCm",
+    reason="RDNAHybridW4A16Experts requires ROCm",
 )
 @pytest.mark.parametrize("m", [1, 64])
 @pytest.mark.parametrize("group_size", [32, 128])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_hybrid_w4a16_moe_awq_checkpoint(m: int, group_size: int, dtype: torch.dtype):
+def test_rdna_hybrid_w4a16_moe_awq_checkpoint(
+    m: int, group_size: int, dtype: torch.dtype
+):
     """AutoAWQ-packed qweight/qzeros through the MoeWNA16 loader conversion and
     the hybrid repack match the dequantized reference (layout regressions)."""
     hybrid_out, torch_output = _run_hybrid_moe(
@@ -387,7 +391,7 @@ def test_hybrid_w4a16_moe_awq_checkpoint(m: int, group_size: int, dtype: torch.d
     torch.testing.assert_close(hybrid_out, torch_output, atol=5e-3, rtol=0)
 
 
-def test_hybrid_w4a16_moe_gate(monkeypatch: pytest.MonkeyPatch):
+def test_rdna_hybrid_w4a16_moe_gate(monkeypatch: pytest.MonkeyPatch):
     """Enabled by default on gfx11/gfx12; an explicit --moe-backend, AITER's
     kernels picked by the oracle, or VLLM_MOE_HYBRID_W4A16=0 turn it off."""
     from vllm.model_executor.layers.fused_moe.oracle.int_wna16 import (
@@ -430,7 +434,7 @@ def _effective_block_k_spy(monkeypatch: pytest.MonkeyPatch) -> list[int]:
 
 @pytest.mark.skipif(
     not current_platform.is_rocm(),
-    reason="HybridW4A16MoEExperts requires ROCm",
+    reason="RDNAHybridW4A16Experts requires ROCm",
 )
 @pytest.mark.parametrize(
     "group_size,block_k,n,k,expected_bk",

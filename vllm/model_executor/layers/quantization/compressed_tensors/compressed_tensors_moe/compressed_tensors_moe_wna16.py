@@ -368,7 +368,7 @@ class CompressedTensorsWNA16MoEMethod(CompressedTensorsMoEMethod):
         self.moe_kernel.fused_experts.process_weights_after_loading(layer)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        from vllm.model_executor.layers.fused_moe.hybrid_w4a16_moe import (
+        from vllm.model_executor.layers.fused_moe.experts.rdna_hybrid_w4a16_moe import (
             hybrid_w4a16_moe_enabled,
         )
 
@@ -473,7 +473,7 @@ class CompressedTensorsWNA16MoEMethod(CompressedTensorsMoEMethod):
         the HIP skinny kernel uses HAS_ZERO_POINTS=false with hardcoded
         bias=8, and the Triton kernel uses ZP_BIAS=8.
         """
-        from vllm.model_executor.layers.fused_moe.hybrid_w4a16_moe import (
+        from vllm.model_executor.layers.fused_moe.experts.rdna_hybrid_w4a16_moe import (
             make_hybrid_w4a16_moe_kernel,
             pack_hybrid_w4a16_moe_weight,
         )
