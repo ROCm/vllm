@@ -1382,7 +1382,7 @@ def unified_attention(
 
     # Launch the 2D kernel if
     # 1. No split-K threshold or scratch buffers, or the scratch has fewer
-    #    rows than query tokens or room for one padded head per row, or
+    #    rows than query tokens, or
     # 2. max_seqlen_q > 1 and either it exceeds MAX_3D_QUERY_LEN, masking is
     #    non-causal, per-sequence causal, or mm-prefix, or the tuned
     #    large-head path applies, or
@@ -1394,7 +1394,6 @@ def unified_attention(
         or softmax_segm_output is None
         or softmax_segm_max is None
         or softmax_segm_expsum is None
-        or softmax_segm_output.shape[-1] < head_size_padded
         or (
             max_seqlen_q > 1
             and (
