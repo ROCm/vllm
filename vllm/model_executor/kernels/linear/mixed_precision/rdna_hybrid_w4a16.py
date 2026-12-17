@@ -355,7 +355,7 @@ def _triton_w4a16_skinny_fmt_sym_kernel(
     group size, so one scale covers the tile.
 
     With SPLIT_K > 1 each split publishes its fp32 partial tile to ws_ptr and
-    the last split to arrive sums them and writes the output.
+    the last split to arrive sums them in split order and writes the output.
     """
     pid_m = tl.program_id(0)
     pid_n = tl.program_id(1)
@@ -440,10 +440,11 @@ def _triton_w4a16_skinny_fmt_sym_kernel(
         cnt_idx = pid_m * tl.num_programs(1) + pid_n
         prev = tl.atomic_add(cnt_ptr + cnt_idx, 1)
         if prev == SPLIT_K - 1:
-            total = accumulator
-            for s in tl.static_range(SPLIT_K):
-                if s != pid_k:
-                    total += tl.load(ws_ptr + s * MN + c_off, mask=c_mask, other=0.0)
+            # Sum in split order, not arrival order, so replays are bitwise
+            # identical.
+            total = tl.load(ws_ptr + c_off, mask=c_mask, other=0.0)
+            for s in tl.static_range(1, SPLIT_K):
+                total += tl.load(ws_ptr + s * MN + c_off, mask=c_mask, other=0.0)
             tl.store(c_ptr + c_off, total.to(c_ptr.type.element_ty), mask=c_mask)
             # Leave the counter zeroed for the next call.
             tl.store(cnt_ptr + cnt_idx, 0)

@@ -379,15 +379,18 @@ def test_triton_prefill_gemm_matches_reference(dtype, zp_mode, M, K, N, G):
 )
 def test_gfx12_sym_gemm_matches_reference(dtype, M, K, N):
     """The gfx12 symmetric kernel against a float32 oracle. Each case runs
-    twice: the split-K counters must be left zeroed for the next call."""
+    repeatedly: the split-K counters must be left zeroed for the next call,
+    and the split-K reduction must give bitwise-identical results."""
     G = 128
     set_random_seed(0)
     x, w_int4, b_q, scales, _, _ = _make_prefill_case(M, K, N, G, dtype, False)
     assert _gfx12_sym_config(M, N, K, G, has_zp=False) is not None
     ref = _rdna_hybrid_w4a16_reference(x, w_int4, scales, None, G, bias=None)
-    for _ in range(2):
+    first = triton_w4a16_skinny_fmt_gemm(a=x, b_q=b_q, scales=scales, group_size=G)
+    torch.testing.assert_close(first, ref, rtol=1e-2, atol=5e-2)
+    for _ in range(20):
         out = triton_w4a16_skinny_fmt_gemm(a=x, b_q=b_q, scales=scales, group_size=G)
-        torch.testing.assert_close(out, ref, rtol=1e-2, atol=5e-2)
+        torch.testing.assert_close(out, first, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(not on_gfx12x(), reason="The symmetric kernel is gfx12 only")
