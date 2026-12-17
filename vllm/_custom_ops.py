@@ -2148,16 +2148,18 @@ def wvSplitK_w8a8_sweep(
 
 
 def wvSplitK_int4_g(
-    a: torch.Tensor,
-    b: torch.Tensor,
+    weight: torch.Tensor,
+    activation: torch.Tensor,
     scale: torch.Tensor,
     cu_count: int,
     group_size: int,
     zero_points: torch.Tensor | None = None,
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    # NOTE: the kernel is weight-major; `weight` is the packed int4 operand
+    # (in_a, [out_features, K/2]) and `activation` is in_b ([num_tokens, K]).
     return torch.ops._rocm_C.wvSplitK_int4_g(
-        a, b, scale, zero_points, bias, cu_count, group_size
+        weight, activation, scale, zero_points, bias, cu_count, group_size
     )
 
 
@@ -2165,17 +2167,20 @@ if hasattr(torch.ops, "_rocm_C") and hasattr(torch.ops._rocm_C, "wvSplitK_int4_g
 
     @register_fake("_rocm_C::wvSplitK_int4_g")
     def _wvSplitK_int4_g_fake(
-        in_w: torch.Tensor,
-        in_x: torch.Tensor,
+        in_a: torch.Tensor,  # packed int4 weight [out_features, K/2]
+        in_b: torch.Tensor,  # activation [num_tokens, K]
         in_scale: torch.Tensor,
         in_zero_points: torch.Tensor | None,
         in_bias: torch.Tensor | None,
         CuCount: int,
         group_size: int,
     ) -> torch.Tensor:
-        N = in_x.size(0)
-        M = in_w.size(0)
-        return torch.empty((N, M), dtype=in_x.dtype, device=in_x.device)
+        # Kernel returns {in_b.size(0), in_a.size(0)} = [num_tokens, out_features].
+        num_tokens = in_b.size(0)
+        out_features = in_a.size(0)
+        return torch.empty(
+            (num_tokens, out_features), dtype=in_b.dtype, device=in_b.device
+        )
 
 
 def fused_moe_wvSplitK_int4_gemm(
