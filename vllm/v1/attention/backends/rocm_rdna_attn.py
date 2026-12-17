@@ -302,6 +302,10 @@ class RocmRdnaAttentionBackend(TritonAttentionBackend):
         return False
 
     @classmethod
+    def supports_rswa(cls) -> bool:
+        return False
+
+    @classmethod
     def supports_batch_invariance(cls) -> bool:
         return False
 
