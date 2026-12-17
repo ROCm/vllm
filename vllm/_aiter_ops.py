@@ -3018,6 +3018,84 @@ class rocm_aiter_ops:
         return cls._opus_fp8_vllm_paged_prefill_op() is not None
 
     @classmethod
+    def is_opus_fp8_prefill_config_supported(
+        cls,
+        *,
+        q: torch.Tensor,
+        kv_cache_dtype: str,
+        plain_fp8_kv: bool = False,
+        attn_sink: torch.Tensor | None = None,
+        swa_k_cache: torch.Tensor | None = None,
+        swa_block_size: int | None = None,
+        compressed_k_cache: torch.Tensor | None = None,
+        comp_block_size: int | None = None,
+    ) -> bool:
+        """Shared predicate for both warmup workspace reservation and prefill
+        routing so reservation and dispatch cannot diverge."""
+        if plain_fp8_kv or kv_cache_dtype != "fp8_ds_mla":
+            return False
+        if not cls.is_opus_fp8_prefill_enabled():
+            return False
+        head_dim = 512
+        record_bytes = 584
+        max_i32 = (1 << 31) - 1
+        if (
+            q.dim() != 3
+            or q.dtype != torch.bfloat16
+            or q.shape[2] != head_dim
+            or q.shape[1] <= 0
+            or q.stride(2) != 1
+            or q.stride(1) < head_dim
+            or q.stride(1) % 8 != 0
+            or q.stride(0) > max_i32
+            or q.data_ptr() % 16 != 0
+        ):
+            return False
+        if attn_sink is not None and (
+            attn_sink.dim() != 1
+            or attn_sink.shape[0] < q.shape[1]
+            or attn_sink.dtype != torch.float32
+            or attn_sink.device != q.device
+        ):
+            return False
+
+        def _cache_ok(cache: torch.Tensor | None, block_size: int | None) -> bool:
+            if cache is not None and cache.dim() == 3:
+                if (
+                    cache.dtype != torch.uint8
+                    or cache.shape[2] != record_bytes
+                    or cache.device != q.device
+                ):
+                    return False
+                bs = cache.shape[1]
+                if bs <= 0 or (bs & (bs - 1)) != 0:
+                    return False
+                if cache.stride(2) != 1 or cache.stride(1) != record_bytes:
+                    return False
+                stride_bytes = cache.stride(0)
+                if (
+                    stride_bytes < bs * record_bytes
+                    or stride_bytes % 16 != 0
+                    or stride_bytes > max_i32
+                ):
+                    return False
+                if cache.data_ptr() % 16 != 0:
+                    return False
+                return True
+            if block_size is not None:
+                if block_size <= 0 or (block_size & (block_size - 1)) != 0:
+                    return False
+                if (block_size * record_bytes) % 16 != 0:
+                    return False
+            return True
+
+        if not _cache_ok(swa_k_cache, swa_block_size):
+            return False
+        if not _cache_ok(compressed_k_cache, comp_block_size):
+            return False
+        return True
+
+    @classmethod
     @if_aiter_supported
     def is_triton_gemm_enabled(cls) -> bool:
         return cls._AITER_ENABLED and cls._TRITON_UNQUANT_GEMM

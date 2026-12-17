@@ -941,3 +941,156 @@ def test_deepseek_v4_forward_prefill_top_level_dispatch(
     finally:
         monkeypatch.undo()
         rocm_aiter_ops.refresh_env_variables()
+
+
+@pytest.mark.parametrize("flag_mode", ["1flag", "2flag"])
+def test_deepseek_v41_warmup_workspace_reservation(
+    monkeypatch, flag_mode: str
+) -> None:
+    """forward_mqa dummy warmup skips BF16 gather workspace when OPUS is effective."""
+    torch, _ = _require_vllm_and_torch()
+    import vllm.models.deepseek_v41.amd.rocm as dsv41_rocm
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    two_flag = flag_mode == "2flag"
+    reserve_calls: list[tuple] = []
+
+    class _RecordingWorkspace:
+        def get_simultaneous(self, *shapes):
+            reserve_calls.append(shapes)
+            return [torch.empty(shape, dtype=dtype) for shape, dtype in shapes]
+
+    monkeypatch.setattr(
+        dsv41_rocm,
+        "get_forward_context",
+        lambda: SimpleNamespace(attn_metadata=None),
+    )
+    monkeypatch.setattr(
+        dsv41_rocm, "current_workspace_manager", lambda: _RecordingWorkspace()
+    )
+
+    inp = _make_aligned_inputs(torch, num_tokens=4, num_heads=64)
+    positions = torch.arange(4, dtype=torch.int64)
+    cos_sin = torch.zeros((16, 64), dtype=torch.float32)
+    attn = _make_v41_stub(
+        torch, dsv41_rocm, inp, cos_sin, use_aiter_sparse_mla=two_flag
+    )
+    attn.swa_cache_layer = SimpleNamespace(
+        kv_cache=torch.tensor([]), block_size=128
+    )
+    fake_op = lambda *a, **k: None  # noqa: E731
+
+    try:
+        _install_mock_aiter_op(monkeypatch, fake_op)
+        monkeypatch.setenv(
+            "VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA", "1" if two_flag else "0"
+        )
+        monkeypatch.delenv("VLLM_ROCM_USE_AITER_OPUS_FP8_PREFILL", raising=False)
+        _enable_mock_gfx950(monkeypatch, on_gfx950=True, aiter_on=True)
+
+        # 1. OPUS enabled + supported config -> no BF16 gather reservation in either mode.
+        out = torch.ones_like(inp["q"])
+        attn.forward_mqa(inp["q"], None, positions, out)
+        assert len(reserve_calls) == 0
+        assert torch.count_nonzero(out) == 0
+
+        # 2. Kill-switch=0 -> 1-flag reserves gather workspace; 2-flag stays unchanged (0).
+        monkeypatch.setenv("VLLM_ROCM_USE_AITER_OPUS_FP8_PREFILL", "0")
+        rocm_aiter_ops.refresh_env_variables()
+        attn.forward_mqa(inp["q"], None, positions, torch.ones_like(inp["q"]))
+        assert len(reserve_calls) == (0 if two_flag else 1)
+
+        # 3. Re-enable OPUS, but unsupported block_size=48 -> 1-flag reserves gather workspace.
+        monkeypatch.setenv("VLLM_ROCM_USE_AITER_OPUS_FP8_PREFILL", "1")
+        rocm_aiter_ops.refresh_env_variables()
+        attn.swa_cache_layer = SimpleNamespace(
+            kv_cache=torch.tensor([]), block_size=48
+        )
+        attn.forward_mqa(inp["q"], None, positions, torch.ones_like(inp["q"]))
+        assert len(reserve_calls) == (0 if two_flag else 2)
+
+        # 4. Unsupported Q dtype (fp16) -> 1-flag reserves gather workspace.
+        attn.swa_cache_layer = SimpleNamespace(
+            kv_cache=torch.tensor([]), block_size=128
+        )
+        q_fp16 = inp["q"].half()
+        attn.forward_mqa(q_fp16, None, positions, torch.ones_like(q_fp16))
+        assert len(reserve_calls) == (0 if two_flag else 3)
+
+        # 5. Missing op (older AITER) -> 1-flag reserves gather workspace.
+        _install_mock_aiter_op(monkeypatch, None)
+        attn.forward_mqa(inp["q"], None, positions, torch.ones_like(inp["q"]))
+        assert len(reserve_calls) == (0 if two_flag else 4)
+    finally:
+        monkeypatch.undo()
+        rocm_aiter_ops.refresh_env_variables()
+
+
+@pytest.mark.parametrize("flag_mode", ["1flag", "2flag"])
+def test_deepseek_v4_warmup_workspace_reservation(
+    monkeypatch, flag_mode: str
+) -> None:
+    """DeepSeek-V4 forward_mqa dummy warmup reflects effective OPUS prefill backend."""
+    torch, _ = _require_vllm_and_torch()
+    import vllm.models.deepseek_v4.amd.rocm as dsv4_rocm
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    two_flag = flag_mode == "2flag"
+    reserve_calls: list[tuple] = []
+
+    class _RecordingWorkspace:
+        def get_simultaneous(self, *shapes):
+            reserve_calls.append(shapes)
+            return [torch.empty(shape, dtype=dtype) for shape, dtype in shapes]
+
+    monkeypatch.setattr(
+        dsv4_rocm,
+        "get_forward_context",
+        lambda: SimpleNamespace(attn_metadata=None),
+    )
+    monkeypatch.setattr(
+        dsv4_rocm, "current_workspace_manager", lambda: _RecordingWorkspace()
+    )
+
+    inp = _make_aligned_inputs(torch, num_tokens=4, num_heads=64, comp_blocks=None)
+    positions = torch.arange(4, dtype=torch.int64)
+    cos_sin = torch.zeros((16, 64), dtype=torch.float32)
+    attn = _make_v4_stub(
+        torch, dsv4_rocm, inp, cos_sin, use_aiter_sparse_mla=two_flag
+    )
+    attn.swa_cache_layer = SimpleNamespace(
+        kv_cache=torch.tensor([]), block_size=128
+    )
+    fake_op = lambda *a, **k: None  # noqa: E731
+
+    try:
+        _install_mock_aiter_op(monkeypatch, fake_op)
+        monkeypatch.setenv(
+            "VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA", "1" if two_flag else "0"
+        )
+        monkeypatch.delenv("VLLM_ROCM_USE_AITER_OPUS_FP8_PREFILL", raising=False)
+        _enable_mock_gfx950(monkeypatch, on_gfx950=True, aiter_on=True)
+
+        # 1. OPUS enabled + supported config -> no gather workspace reserved.
+        out = torch.ones_like(inp["q"])
+        attn.forward_mqa(inp["q"], None, positions, out)
+        assert len(reserve_calls) == 0
+        assert torch.count_nonzero(out) == 0
+
+        # 2. Kill-switch=0 -> 1-flag reserves gather workspace; 2-flag stays 0.
+        monkeypatch.setenv("VLLM_ROCM_USE_AITER_OPUS_FP8_PREFILL", "0")
+        rocm_aiter_ops.refresh_env_variables()
+        attn.forward_mqa(inp["q"], None, positions, torch.ones_like(inp["q"]))
+        assert len(reserve_calls) == (0 if two_flag else 1)
+
+        # 3. Unsupported config (unpadded block_size=1) -> 1-flag reserves gather workspace.
+        monkeypatch.setenv("VLLM_ROCM_USE_AITER_OPUS_FP8_PREFILL", "1")
+        rocm_aiter_ops.refresh_env_variables()
+        attn.swa_cache_layer = SimpleNamespace(
+            kv_cache=torch.tensor([]), block_size=1
+        )
+        attn.forward_mqa(inp["q"], None, positions, torch.ones_like(inp["q"]))
+        assert len(reserve_calls) == (0 if two_flag else 2)
+    finally:
+        monkeypatch.undo()
+        rocm_aiter_ops.refresh_env_variables()

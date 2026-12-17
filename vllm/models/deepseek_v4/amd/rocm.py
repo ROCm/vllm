@@ -1553,7 +1553,10 @@ class DeepseekV4ROCMAiterMLAAttention(DeepseekV4Attention):
             # gather workspace _forward_prefill would; the dequantize / topk
             # / sparse_fwd kernels are skipped this step. The aiter prefill
             # reads the caches in place and never asks for it.
-            if not self._use_aiter_sparse_mla_prefill:
+            if (
+                not self._use_aiter_sparse_mla_prefill
+                and not self._can_use_opus_fp8_prefill(q)
+            ):
                 swa_only = self.compress_ratio <= 1
                 N = (
                     0
@@ -1932,13 +1935,8 @@ class DeepseekV4ROCMAiterMLAAttention(DeepseekV4Attention):
         Leaves output unrotated (`positions=None`) to match the gather path's
         postcondition in `forward_mqa`.
         """
-        if self._plain_fp8_kv or self.kv_cache_dtype != "fp8_ds_mla":
+        if not self._can_use_opus_fp8_prefill(q):
             return False
-        if not _opus_fp8_prefill_enabled(
-            getattr(self, "_has_foreign_kv_writer", False)
-        ):
-            return False
-
         num_prefill_tokens = swa_metadata.num_prefill_tokens
         swa_indices = swa_metadata.prefill_swa_ragged_indices
         swa_indptr = swa_metadata.prefill_swa_ragged_indptr
@@ -1973,6 +1971,36 @@ class DeepseekV4ROCMAiterMLAAttention(DeepseekV4Attention):
             swa_indices=swa_indices,
             swa_indptr=swa_indptr,
             output=output[:num_prefill_tokens],
+        )
+
+    def _can_use_opus_fp8_prefill(self, q: torch.Tensor) -> bool:
+        """Single shared predicate for warmup workspace reservation and prefill
+        routing so reservation and dispatch cannot diverge."""
+        if not _opus_fp8_prefill_enabled(
+            getattr(self, "_has_foreign_kv_writer", False)
+        ):
+            return False
+        from vllm._aiter_ops import rocm_aiter_ops
+
+        swa_layer = getattr(self, "swa_cache_layer", None)
+        swa_cache = getattr(swa_layer, "kv_cache", None)
+        swa_bs = getattr(swa_layer, "block_size", None)
+        compress_ratio = getattr(self, "compress_ratio", 0)
+        comp_cache = None
+        comp_bs = None
+        if compress_ratio > 1:
+            comp_cache = getattr(self, "kv_cache", None)
+            if isinstance(swa_bs, int):
+                comp_bs = swa_bs // compress_ratio
+        return rocm_aiter_ops.is_opus_fp8_prefill_config_supported(
+            q=q,
+            kv_cache_dtype=self.kv_cache_dtype,
+            plain_fp8_kv=self._plain_fp8_kv,
+            attn_sink=self.attn_sink,
+            swa_k_cache=swa_cache,
+            swa_block_size=swa_bs if isinstance(swa_bs, int) else None,
+            compressed_k_cache=comp_cache,
+            comp_block_size=comp_bs,
         )
 
     def _forward_prefill_aiter(
