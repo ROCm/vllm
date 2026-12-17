@@ -76,6 +76,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import torch
 
 from vllm.platforms import current_platform
 
@@ -109,7 +110,7 @@ def get_gfx_target() -> str:
     Likely works on non-rocm platforms, but untested
     """
     if current_platform.is_rocm():
-        return current_platform.get_gcn_arch()
+        return torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
     return "unknown"
 
 
