@@ -712,6 +712,7 @@ class MMEncoderAttention(CustomOp):
                 scale=self.scale,
                 cu_seqlens=cu_seqlens,
                 max_seqlen=max_seqlen,
+                sequence_lengths=sequence_lengths,
             )
         if is_reshaped:
             output = output.reshape(bsz, q_len, -1)
