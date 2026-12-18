@@ -1936,19 +1936,6 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
       "csrc/rocm/mxfp4_w4a8_gemv_rdna3.cu")
   endif()
 
-  # Single-kernel gated delta net prefill.  The block layout assumes wave32
-  # throughout, so the source is only built where it is valid; the host
-  # function rechecks gcnArchName at launch, because the device-side fallbacks
-  # would otherwise let it run and return wrong numbers on wave64.
-  # The gate names the kernel rather than the arch family, so widening the
-  # match below does not silently change what the definition means.
-  set(VLLM_ROCM_HAS_GDN_CHUNKED OFF)
-  if(VLLM_GPU_ARCHES MATCHES "gfx115[0-3]")
-    set(VLLM_ROCM_HAS_GDN_CHUNKED ON)
-    list(APPEND VLLM_ROCM_EXT_SRC
-      "csrc/rocm/gdn_chunked.cu")
-  endif()
-
   set(VLLM_ROCM_HAS_GFX115X OFF)
   if(VLLM_GPU_ARCHES MATCHES "gfx115[0-3]")
     set(VLLM_ROCM_HAS_GFX115X ON)
@@ -2037,9 +2024,6 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
   endif()
   if(VLLM_ROCM_HAS_GFX115X)
     target_compile_definitions(_rocm_C PRIVATE VLLM_ROCM_GFX115X)
-  endif()
-  if(VLLM_ROCM_HAS_GDN_CHUNKED)
-    target_compile_definitions(_rocm_C PRIVATE VLLM_ROCM_GDN_CHUNKED)
   endif()
   if(VLLM_ROCM_HAS_RDNA_ATTN)
     target_link_libraries(_rocm_C PRIVATE ${VLLM_RDNA_ATTN_TARGETS})

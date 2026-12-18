@@ -305,13 +305,12 @@ def _make_backend_config(
     )
 
 
-def _resolve_prefill_backend(config, *, gfx1151: bool = True, available: bool = True):
+def _resolve_prefill_backend(config, *, available: bool = True):
     # Imported here: vllm.platforms.rocm resolves the GPU arch on import.
     import vllm.platforms.rocm as rocm_platform
 
     with (
         patch.object(rocm_platform, "on_mi3xx", return_value=False),
-        patch.object(rocm_platform, "on_gfx1151", return_value=gfx1151),
         patch.object(
             qwen_gdn_linear_attn, "is_hip_gdn_available", return_value=available
         ),
@@ -321,19 +320,9 @@ def _resolve_prefill_backend(config, *, gfx1151: bool = True, available: bool = 
 
 @pytest.mark.parametrize("backend", [None, "auto", "hip"])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-def test_hip_prefill_backend_selected_on_gfx1151(backend, dtype):
+def test_hip_prefill_backend_selected_on_gfx115x(backend, dtype):
     config = _make_backend_config(backend, dtype=dtype)
     assert _resolve_prefill_backend(config) == "hip"
-
-
-def test_auto_prefill_backend_stays_on_triton_off_gfx1151():
-    """Auto is limited to gfx1151, the only RDNA3.5 part run on hardware."""
-    assert _resolve_prefill_backend(_make_backend_config("auto"), gfx1151=False) == (
-        "triton"
-    )
-    assert _resolve_prefill_backend(_make_backend_config("hip"), gfx1151=False) == (
-        "hip"
-    )
 
 
 @pytest.mark.parametrize(

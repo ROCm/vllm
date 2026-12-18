@@ -235,7 +235,7 @@ def _resolve_gdn_prefill_backend(
     * the model uses BF16 activations with `head_k_dim == head_v_dim == 128`.
 
     The HIP GDN prefill kernel is chosen when:
-    * "hip" is requested on RDNA3.5 (gfx1150-gfx1153), or "auto" on gfx1151;
+    * "hip" or "auto" is requested on RDNA3.5 (gfx1150-gfx1153);
     * the build includes `_rocm_C.rdna35_gdn_chunked`;
     * the model uses BF16 or FP16 activations with
       `head_k_dim == head_v_dim == 128`.
@@ -312,7 +312,7 @@ def _resolve_gdn_prefill_backend(
                 return backend, "triton"
             return backend, "hip"
         if backend == "auto":
-            from vllm.platforms.rocm import on_gfx1151, on_mi3xx
+            from vllm.platforms.rocm import on_mi3xx
 
             if (
                 on_mi3xx()
@@ -322,12 +322,8 @@ def _resolve_gdn_prefill_backend(
                 and rocm_aiter_ops.is_gdn_flydsl_prefill_available()
             ):
                 return backend, "aiter_flydsl"
-            if (
-                on_gfx1151()
-                and not _hip_gdn_unsupported_reasons(
-                    vllm_config, head_k_dim, head_v_dim
-                )
-                and is_hip_gdn_available()
+            if is_hip_gdn_available() and not _hip_gdn_unsupported_reasons(
+                vllm_config, head_k_dim, head_v_dim
             ):
                 return backend, "hip"
         return backend, "triton"
