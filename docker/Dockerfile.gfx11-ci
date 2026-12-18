@@ -6,9 +6,16 @@
 # Build:
 #   docker build -f docker/Dockerfile.gfx11-ci .
 
-FROM python:3.12-bookworm
+# Not PYTHON_VERSION: the base image's ENV PYTHON_VERSION (full x.y.z) would
+# shadow it in the site-packages paths below.
+ARG PYTHON_MINOR_VERSION=3.14
 
-ARG SCCACHE_VERSION=v0.14.0
+FROM python:${PYTHON_MINOR_VERSION}-bookworm
+
+ARG PYTHON_MINOR_VERSION
+ARG SCCACHE_VERSION=v0.21.0
+# uv 0.14.0 rejects rocm-sdk-core's "amdclang++" console_scripts entry point.
+ARG UV_VERSION=0.13.17
 
 # System build tools
 RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends \
@@ -27,14 +34,14 @@ RUN curl -L "https://github.com/mozilla/sccache/releases/download/${SCCACHE_VERS
     && sccache --version
 
 # uv
-RUN curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR="/usr/local/bin" sh \
+RUN curl -LsSf https://astral.sh/uv/${UV_VERSION}/install.sh | env UV_INSTALL_DIR="/usr/local/bin" sh \
     && uv --version
 
 # ROCm environment variables. ROCm SDK is installed by the CI workflow at
 # runtime; these paths point to where the pip wheel will land so downstream
 # steps see hipcc/amd_smi without an extra export.
-ENV ROCM_PATH=/usr/local/lib/python3.12/site-packages/_rocm_sdk_devel
-ENV PATH=/usr/local/lib/python3.12/site-packages/_rocm_sdk_devel/bin:$PATH
-ENV PYTHONPATH=/usr/local/lib/python3.12/site-packages/_rocm_sdk_core/share/amd_smi
+ENV ROCM_PATH=/usr/local/lib/python${PYTHON_MINOR_VERSION}/site-packages/_rocm_sdk_devel
+ENV PATH=${ROCM_PATH}/bin:$PATH
+ENV PYTHONPATH=/usr/local/lib/python${PYTHON_MINOR_VERSION}/site-packages/_rocm_sdk_core/share/amd_smi
 
 LABEL org.opencontainers.image.description="gfx11 CI image for vLLM wheel builds and kernel tests"
