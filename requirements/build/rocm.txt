@@ -8,8 +8,8 @@
 # https://rocm.docs.amd.com/projects/ai-ecosystem/en/latest/frameworks/pytorch/install.html
 #
 --extra-index-url https://stable.repo.amd.com/rocm/whl-next/
-torch==2.13.0
-torchvision==0.28.0
+torch==2.14.0
+torchvision==0.29.0
 torchaudio==2.11.0.2
 triton
 cmake>=3.26.1,<4
@@ -19,6 +19,3 @@ setuptools-scm>=8
 setuptools-rust>=1.9.0
 wheel
 jinja2>=3.1.6
-# amdsmi is provided by rocm-sdk-core; do NOT install the PyPI package
-timm>=1.0.17
-tilelang==0.1.10
