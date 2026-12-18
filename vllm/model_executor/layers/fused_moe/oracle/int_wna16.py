@@ -175,7 +175,7 @@ def _get_priority_backends() -> list[WNA16MoEBackend]:
         # kInt8Dynamic32Sym activation request (see _filter_by_activation).
         WNA16MoEBackend.RDNA3_INT4_INT8,
         WNA16MoEBackend.RDNA3,
-        # Gated on gfx942 by _supports_current_device().
+        # Gated on gfx942 and gfx11 by _supports_current_device().
         *([WNA16MoEBackend.AITER] if current_platform.is_rocm() else []),
         WNA16MoEBackend.FLASHINFER_TRTLLM,
         WNA16MoEBackend.MARLIN,
@@ -218,6 +218,69 @@ def _aiter_intermediate_pad(moe_config: FusedMoEConfig) -> int:
     )
 
 
+def _aiter_gfx11_incompatibility_reason(
+    moe_config: FusedMoEConfig,
+    quant_config: QuantizationConfig | QuantizationArgs | WNA16WeightFormat,
+    may_have_zp: bool,
+    may_have_bias: bool,
+) -> str | None:
+    """What `aiter.fused_moe` does not run on gfx11: its a16wi4 path takes
+    symmetric int4 weights in groups of 32 or 128 with SiLU-and-multiply."""
+    from vllm.model_executor.layers.quantization.moe_wna16 import MoeWNA16Config
+
+    if may_have_zp:
+        from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+            AiterInt4Experts,
+        )
+
+        if AiterInt4Experts._supports_current_device():
+            logger.info_once(
+                "AITER's int4 MoE on gfx11 runs symmetric weights only; this "
+                "checkpoint has zero points and uses another MoE backend."
+            )
+        return "zero points are not supported"
+    if isinstance(quant_config, MoeWNA16Config):
+        w_bits, w_group = quant_config.weight_bits, quant_config.group_size
+    elif isinstance(quant_config, (QuantizationArgs, WNA16WeightFormat)):
+        if getattr(quant_config, "actorder", None) == "group":
+            return "group activation ordering is not supported"
+        w_bits, w_group = quant_config.num_bits, quant_config.group_size
+    else:
+        return (
+            "only MoeWNA16, compressed-tensors and WNA16WeightFormat "
+            "checkpoints are supported"
+        )
+    if w_bits != 4 or w_group not in (32, 128):
+        return "only 4-bit weights in groups of 32 or 128 are supported"
+    if may_have_bias or moe_config.has_bias:
+        return "expert bias is not supported"
+    if moe_config.in_dtype not in (torch.bfloat16, torch.float16):
+        return "only bfloat16 and float16 activations are supported"
+    if moe_config.activation != MoEActivation.SILU or (
+        moe_config.swiglu_limit is not None
+    ):
+        return "only SiLU-and-multiply without a limit is supported"
+    if moe_config.apply_router_weight_on_input:
+        return "router weights applied on the input are not supported"
+    if moe_config.moe_parallel_config.use_ep:
+        return "expert parallelism is not supported"
+    if moe_config.num_experts > 1024:
+        return "at most 1024 experts are supported"
+    if _aiter_intermediate_pad(moe_config) or (
+        moe_config.hidden_dim != moe_config.hidden_dim_unpadded
+    ):
+        return "padded layers are not supported"
+    # The kernels' 64-column tiles, and whole groups along K.
+    hidden = moe_config.hidden_dim
+    inter = moe_config.intermediate_size_per_partition
+    if hidden % 64 or inter % 32 or hidden % w_group or inter % w_group:
+        return (
+            "the hidden size has to be a multiple of 64, the intermediate "
+            "size of 32, and both of the group size"
+        )
+    return None
+
+
 def _backend_incompatibility_reason(
     backend: WNA16MoEBackend,
     moe_config: FusedMoEConfig,
@@ -240,6 +303,14 @@ def _backend_incompatibility_reason(
             return "group activation ordering is not supported"
         if quant_config.strategy != QuantizationStrategy.GROUP:
             return "only group-wise scales are supported"
+
+    if backend == WNA16MoEBackend.AITER and current_platform.is_rocm():
+        from vllm.platforms.rocm import on_gfx11
+
+        if on_gfx11():
+            return _aiter_gfx11_incompatibility_reason(
+                moe_config, quant_config, may_have_zp, may_have_bias
+            )
 
     if backend == WNA16MoEBackend.AITER:
         # Checkpoint formats keep the backends they were validated on.
@@ -1022,6 +1093,15 @@ def _process_weights_rdna3(
 _AITER_REPACK_CHUNK_VALUES = 1 << 27
 
 
+def _int4_values(weight: torch.Tensor) -> torch.Tensor:
+    """Signed int8 `[E, N, K]` values of `[E, N, K // 8]` int32 (or
+    `[E, N, K // 2]` uint8) uint4b8 weights. Little-endian int32 words hold
+    element 2i in the low nibble of byte i."""
+    packed = weight.contiguous().view(torch.uint8)
+    codes = torch.stack((packed & 0xF, packed >> 4), dim=-1).flatten(-2)
+    return codes.to(torch.int8) - scalar_types.uint4b8.bias
+
+
 def _aiter_int4_repack(
     weight: torch.Tensor, scale: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1049,12 +1129,7 @@ def _aiter_int4_repack(
         # reuses the cached blocks; the overlap is recomputed identically.
         lo = min(lo, num_experts - chunk)
         hi = lo + chunk
-        # Little-endian int32 words hold element 2i in the low nibble of
-        # byte i.
-        packed = weight[lo:hi].contiguous().view(torch.uint8)
-        codes = torch.stack((packed & 0xF, packed >> 4), dim=-1).view(chunk, n, k)
-        values = codes.to(torch.int8) - scalar_types.uint4b8.bias
-        del packed, codes
+        values = _int4_values(weight[lo:hi])
         out_weight[lo:hi] = pack_int8_to_packed_int4(
             shuffle_weight(values, (16, 16))
         ).view(chunk, n, k // 2)
@@ -1063,6 +1138,28 @@ def _aiter_int4_repack(
             scale[lo:hi].transpose(1, 2).contiguous(), group_size=32
         )
     return out_weight.view(aiter_dtypes.i4x2), out_scale
+
+
+def _aiter_int4_repack_gfx11(
+    weight: torch.Tensor, scale: torch.Tensor, gate_up: bool
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Repack canonical `[E, N, K // 8]` int32 weights and `[E, N, K // group]`
+    scales into AITER's gfx11 a16wi4 layout. Both carry the
+    `a16wi4_gfx11_layout` attribute that `aiter.fused_moe` checks, which
+    `replace_parameter` copies onto the layer parameters."""
+    from aiter.ops.shuffle import shuffle_weight_a16wi4_gfx11
+
+    packed = shuffle_weight_a16wi4_gfx11(
+        _int4_values(weight), scale.transpose(1, 2), gate_up
+    )
+    # Weights load with max_split_size_mb=20 (gpu_worker.load_model): blocks
+    # above 20 MiB are not split, and a cached one up to 20 MiB
+    # (max_non_split_rounding_size) larger than a request is reused whole.
+    # Without this the packed weights, and weights processed after them, land
+    # in the blocks of the packing temporaries and keep the excess.
+    if weight.is_cuda:
+        torch.accelerator.empty_cache()
+    return packed
 
 
 def _process_weights_aiter(
@@ -1080,11 +1177,17 @@ def _process_weights_aiter(
     torch.Tensor | None,  # w13_bias
     torch.Tensor | None,  # w2_bias
 ]:
-    """AITER (gfx942 a16wi4) weight post-processing."""
+    """AITER a16wi4 weight post-processing (gfx942, gfx11)."""
     if sys.byteorder != "little":
         raise NotImplementedError(
             "The AITER WNA16 MoE repack requires a little-endian host."
         )
+    from vllm.platforms.rocm import on_gfx11
+
+    if on_gfx11():
+        w13, w13_scale = _aiter_int4_repack_gfx11(w13, w13_scale, gate_up=True)
+        w2, w2_scale = _aiter_int4_repack_gfx11(w2, w2_scale, gate_up=False)
+        return w13, w2, w13_scale, w2_scale, None, None, None, None
     w13, w13_scale = _aiter_int4_repack(w13, w13_scale)
     w2, w2_scale = _aiter_int4_repack(w2, w2_scale)
     w13.is_shuffled = True
