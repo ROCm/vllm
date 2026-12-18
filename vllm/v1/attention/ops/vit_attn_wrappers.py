@@ -70,11 +70,6 @@ def flash_attn_maxseqlen_wrapper(
         with gpu_sync_allowed():
             max_seqlen = max_seqlen.item()
 
-    # FIX: Ensure cu_seqlens is on the same device as q/k/v (GPU)
-    # This was broken in the merge - cu_seqlens was coming in on CPU
-    if cu_seqlens.device != q.device:
-        cu_seqlens = cu_seqlens.to(q.device, non_blocking=True)
-
     q, k, v = (einops.rearrange(x, "b s ... -> (b s) ...") for x in [q, k, v])
     supports_out = not current_platform.is_rocm()
     if supports_out:
