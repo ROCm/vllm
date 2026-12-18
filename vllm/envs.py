@@ -141,7 +141,6 @@ if TYPE_CHECKING:
     VLLM_USE_OINK_OPS: bool = False
     VLLM_MOE_MAX_SKINNY_BATCH_SIZE: int = 5
     VLLM_MOE_HIP: str | None = None
-    VLLM_GDN_HIP: bool = True
     VLLM_MXFP4_EMULATION_DEQUANT_AT_LOAD: bool = False
     VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD: bool = True
     VLLM_RESIDUAL_SP_MIN_TOKENS: int = 1024
@@ -1313,10 +1312,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # default-on wherever the kernel is built (gfx11), "1" forces on, "0" forces
     # the Triton path. Read via moe_hip_w4a16.is_enabled().
     "VLLM_MOE_HIP": lambda: os.environ.get("VLLM_MOE_HIP", None),
-    # Whether to use the single-kernel HIP gated delta net prefill on RDNA3.5.
-    # Set to 0 to fall back to the Triton kernels.
-    # By default is enabled.
-    "VLLM_GDN_HIP": lambda: os.getenv("VLLM_GDN_HIP", "True").lower() in ("true", "1"),
     # Optional: enable external Oink custom ops (e.g., Blackwell RMSNorm).
     # Disabled by default.
     "VLLM_USE_OINK_OPS": lambda: (
