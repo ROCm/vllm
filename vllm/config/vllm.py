@@ -3514,12 +3514,6 @@ class VllmConfig:
                     "RDMA or TCP. If transfers only cross hosts, pass "
                     "--enable-extensible-kv-cache."
                 )
-            if current_platform.is_rocm():
-                from vllm.platforms.rocm import on_rdna
-
-                if on_rdna():
-                    # this diff from upstream should go in our test args instead
-                    cache_config.enable_extensible_kv_cache = False
         elif requested and unsupported is not None:
             raise ValueError(f"enable_extensible_kv_cache: {unsupported}.")
         if cache_config.enable_extensible_kv_cache and fabric_unavailable:
