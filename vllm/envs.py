@@ -139,7 +139,6 @@ if TYPE_CHECKING:
     VLLM_GDN_DECODE_KERNEL: Literal["cuda", "triton"] = "cuda"
     VLLM_DISABLE_PYNCCL: bool = False
     VLLM_USE_OINK_OPS: bool = False
-    VLLM_MOE_HYBRID_W4A16: bool = False
     VLLM_MOE_MAX_SKINNY_BATCH_SIZE: int = 5
     VLLM_MOE_HIP: str | None = None
     VLLM_GDN_HIP: bool = True
@@ -1303,11 +1302,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Disable pynccl (using torch.distributed instead)
     "VLLM_DISABLE_PYNCCL": lambda: (
         os.getenv("VLLM_DISABLE_PYNCCL", "False").lower() in ("true", "1")
-    ),
-    # Use hybrid W4A16 (HIP skinny + Triton) kernel for MoE on ROCm.
-    # Converts weights to skinny layout [E, N, K//8] int32 (ExLlama shuffle).
-    "VLLM_MOE_HYBRID_W4A16": lambda: (
-        os.getenv("VLLM_MOE_HYBRID_W4A16", "true").lower() in ("true", "1")
     ),
     # Largest token count the hybrid W4A16 MoE runs on the HIP wvSplitK
     # kernel; above it the Triton/WMMA prefill path is used. Speculative

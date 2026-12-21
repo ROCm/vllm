@@ -391,17 +391,15 @@ def test_rdna_hybrid_w4a16_moe_awq_checkpoint(
     torch.testing.assert_close(hybrid_out, torch_output, atol=5e-3, rtol=0)
 
 
-def test_rdna_hybrid_w4a16_moe_gate(monkeypatch: pytest.MonkeyPatch):
-    """Enabled by default on gfx11/gfx12; an explicit --moe-backend or
-    VLLM_MOE_HYBRID_W4A16=0 turns it off."""
+def test_rdna_hybrid_w4a16_moe_gate():
+    """Enabled by default on gfx11/gfx12; an explicit --moe-backend turns it
+    off."""
     from vllm.platforms.rocm import on_gfx1x
 
     moe = make_dummy_moe_config()
     if current_platform.is_rocm() and on_gfx1x():
         assert hybrid_w4a16_moe_enabled(moe)
     assert not hybrid_w4a16_moe_enabled(dataclasses.replace(moe, moe_backend="triton"))
-    monkeypatch.setenv("VLLM_MOE_HYBRID_W4A16", "0")
-    assert not hybrid_w4a16_moe_enabled(moe)
 
 
 def _effective_block_k_spy(monkeypatch: pytest.MonkeyPatch) -> list[int]:

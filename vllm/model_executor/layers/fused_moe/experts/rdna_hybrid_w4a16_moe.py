@@ -823,14 +823,9 @@ class RDNAHybridW4A16Experts(mk.FusedMoEExpertsModular):
 
 def hybrid_w4a16_moe_enabled(moe: FusedMoEConfig) -> bool:
     """Whether a 4-bit MoE layer should use RDNAHybridW4A16Experts: gfx11/gfx12
-    with the HIP op built, VLLM_MOE_HYBRID_W4A16 set, and no explicit
-    --moe-backend.
+    with the HIP op built and no explicit --moe-backend.
     """
-    if not (
-        envs.VLLM_MOE_HYBRID_W4A16
-        and moe.moe_backend == "auto"
-        and current_platform.is_rocm()
-    ):
+    if not (moe.moe_backend == "auto" and current_platform.is_rocm()):
         return False
     import vllm._custom_ops  # noqa: F401  registers torch.ops._rocm_C
     from vllm.platforms.rocm import on_gfx1x
