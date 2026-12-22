@@ -95,6 +95,10 @@ from vllm.v1.worker.workspace import (
     is_workspace_manager_initialized,
 )
 
+# TP4 K2 wins through the 48-row bucket. Keep the 64-row fallback.
+# Share the tested limit between the warmup and both dispatch sites.
+_STAGEB_K2_MAX_ROWS = 48
+
 # DSA indexer weight rename mapping. Specific rules must come before the
 # generic ".self_attn.indexer." rule: the loop breaks on the first match.
 _DSA_RENAME_PARAMS_MAPPING = [
@@ -668,20 +672,112 @@ class KimiMoE(nn.Module):
             "_mono_w_up_eff",
             make_folded_up_weight(up_w, self.routed_expert_norm.weight),
         )
+        persist_weights = (
+            {
+                "w13_sh": w13,
+                "w13_scale_sh": w13_s,
+                "w2_sh": w2,
+                "w2_scale_sh": w2_s,
+            }
+            if all(t.is_contiguous() for t in (w13, w13_s, w2, w2_s))
+            else None
+        )
+        peer_ctx = None
+        use_persist = False
+        if (
+            persist_weights is not None
+            and self.gate.e_score_correction_bias is not None
+            and self.gate.e_score_correction_bias.is_cuda
+            and self.gate.e_score_correction_bias.is_contiguous()
+            and self.gate.e_score_correction_bias.dtype == torch.float32
+        ):
+            from vllm.distributed import get_tp_group
+            from vllm.models.kimi_k3.amd.ops.latent_moe_persist_gfx1250 import (
+                get_stageb_peer_context,
+            )
+            from vllm.models.kimi_k3.amd.specialized_decode.runtime.peer import (
+                tp_agree,
+            )
+
+            tp = get_tp_group()
+            if tp_agree(True, tp.cpu_group):
+                try:
+                    peer_ctx = get_stageb_peer_context(
+                        w_front_ilv.device,
+                        group=tp.cpu_group,
+                        rank=tp.rank_in_group,
+                        tp_ranks=tp.world_size,
+                    )
+                    use_persist = True
+                except RuntimeError as err:
+                    init_logger(__name__).warning_once(
+                        "Stage B peer context init failed (%s); falling back to Gluon MoE",
+                        err,
+                    )
         runner._mono_state = {
             "w_front_ilv": w_front_ilv,
             "b_gate": self.gate.e_score_correction_bias,
             "w_sdown": shared.down_proj.weight,
             "gluon_weights": gluon_weights,
+            "persist_weights": persist_weights,
             "w_lnorm": self.routed_expert_norm.weight,
             "w_up": up_w,
             "w_up_eff": w_up_eff,
             "norm_eps": float(self.routed_expert_norm.variance_epsilon),
             "routed_scaling_factor": float(self.routed_scaling_factor),
+            "use_persist": use_persist,
+            "shard_front": False,
+            "peer_ctx": peer_ctx,
+            "persist_act_mode": "a8w4",
         }
+        self._stageb_ready = bool(use_persist and peer_ctx is not None)
         self._mono_max_tokens = kcfg.rocm_latent_moe_monokernel_max_tokens
+        if use_persist and self._mono_max_tokens > 0:
+            from vllm.models.kimi_k3.amd.ops.latent_moe_persist_gfx1250 import (
+                _m_bucket,
+                prewarm_persist_moe_kernels,
+            )
+
+            max_b = _m_bucket(min(_STAGEB_K2_MAX_ROWS, self._mono_max_tokens))
+            buckets = tuple(b for b in (16, 32, 48) if b <= max_b)
+            tp_r = peer_ctx.tp_ranks if peer_ctx is not None else 1
+            sf = bool(runner._mono_state.get("shard_front", False))
+            act_m = runner._mono_state.get("persist_act_mode", "a8w4")
+            if self._stageb_ready:
+                # Prewarm both final_attn_res=True (normal layers) and
+                # final_attn_res=False (aux_hidden_state_layers / non-last PP
+                # rank) across all M-buckets so live inference / small prefill
+                # chunks never trigger mid-run FlyDSL JIT compilation.
+                prewarm_persist_moe_kernels(
+                    device=w_front_ilv.device,
+                    act_mode=act_m,
+                    buckets=buckets,
+                    tp_ranks=tp_r,
+                    shard_front=sf,
+                    k2_entry=True,
+                    final_attn_res=True,
+                )
+                prewarm_persist_moe_kernels(
+                    device=w_front_ilv.device,
+                    act_mode=act_m,
+                    buckets=buckets,
+                    tp_ranks=tp_r,
+                    shard_front=sf,
+                    k2_entry=True,
+                    final_attn_res=False,
+                )
+            prewarm_persist_moe_kernels(
+                device=w_front_ilv.device,
+                act_mode=act_m,
+                buckets=buckets,
+                tp_ranks=tp_r,
+                shard_front=sf,
+                k2_entry=False,
+                final_attn_res=False,
+            )
         init_logger(__name__).info_once(
-            "Kimi-K3.1 latent MoE Gluon TDM monokernel enabled on gfx1250 (max_m=%d)",
+            "Kimi-K3.1 latent MoE %s monokernel enabled on gfx1250 (max_m=%d)",
+            "Stage B persistent FlyDSL TP4" if self._stageb_ready else "Gluon TDM",
             self._mono_max_tokens,
         )
 
@@ -974,8 +1070,9 @@ class KimiMLAAttention(nn.Module):
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor | QuantizedActivation,
+        skip_o_proj: bool = False,
     ) -> torch.Tensor:
-        return self.mla_attn(positions, hidden_states)
+        return self.mla_attn(positions, hidden_states, skip_o_proj=skip_o_proj)
 
 
 class KimiDecoderLayer(nn.Module):
@@ -1140,12 +1237,42 @@ class KimiDecoderLayer(nn.Module):
         if self.mlp_output_is_partial:
             assert moe_config is not None
             moe_config.skip_final_all_reduce = True
+        self._stageb_k2_max_m = _STAGEB_K2_MAX_ROWS
+        self._last_stageb_k2_ran = False
+
+    def _stageb_k2_ready(self) -> bool:
+        if (
+            not self.fused_ar_attn_res
+            or not isinstance(self.mlp, KimiMoE)
+            or not getattr(self.mlp, "_stageb_ready", False)
+            or self.mlp._mono_max_tokens <= 0
+        ):
+            return False
+        o_proj = getattr(self.self_attn, "o_proj", None)
+        return (
+            o_proj is not None
+            and o_proj.bias is None
+            and isinstance(o_proj.quant_method, UnquantizedLinearMethod)
+            and o_proj.weight.dtype == torch.bfloat16
+            and o_proj.weight.is_contiguous()
+            and tuple(o_proj.weight.shape) == (7168, 3072)
+            and self.mlp_res_norm.weight.dtype == torch.bfloat16
+            and self.mlp_res_proj.weight.dtype == torch.bfloat16
+            and self.post_attention_layernorm.weight.dtype == torch.bfloat16
+        )
 
     def _run_self_attn(
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor | QuantizedActivation,
+        skip_o_proj: bool = False,
     ) -> torch.Tensor:
+        if skip_o_proj:
+            return self.self_attn(
+                hidden_states=hidden_states,
+                positions=positions,
+                skip_o_proj=True,
+            )
         return self.self_attn(
             hidden_states=hidden_states,
             positions=positions,
@@ -1191,6 +1318,9 @@ class KimiDecoderLayer(nn.Module):
         block_residual: torch.Tensor,
         prefix_delta: torch.Tensor | None,
         delta_is_partial: bool = False,
+        *,
+        attn_in_precomputed: torch.Tensor | None = None,
+        next_attn_res: tuple | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         prefix_sum = hidden_states
         attention_quant_key = (
@@ -1199,7 +1329,10 @@ class KimiDecoderLayer(nn.Module):
             else None
         )
         block_write_idx = self.block_write_idx if self.is_block_write_layer else -1
-        if delta_is_partial:
+        if attn_in_precomputed is not None:
+            # Previous layer's Stage B K2 Stage 6 already ran Final AR + Attention AttnRes!
+            hidden_states = attn_in_precomputed
+        elif delta_is_partial:
             # the previous layer's MoE output: its TP all-reduce fused in here
             assert prefix_delta is not None
             hidden_states, _ = _all_reduce_attn_res(
@@ -1226,14 +1359,82 @@ class KimiDecoderLayer(nn.Module):
                 quant_key=attention_quant_key,
             )
 
-        if self.is_block_write_layer:
-            prefix_sum = None
-
-        hidden_states = self._run_self_attn(positions, hidden_states)
-
         mlp_valid_blocks = self.prev_valid_blocks + (
             1 if self.is_block_write_layer else 0
         )
+        m_tokens = prefix_sum.shape[0]
+        use_stageb_k2 = (
+            self._stageb_k2_ready()
+            and 1 <= m_tokens <= min(self._stageb_k2_max_m, self.mlp._mono_max_tokens)
+            and prefix_sum.is_cuda
+            and prefix_sum.is_contiguous()
+            and prefix_sum.dtype == torch.bfloat16
+            and prefix_sum.shape[1] == 7168
+            and isinstance(hidden_states, torch.Tensor)
+        )
+        self._last_stageb_k2_ran = False
+        if use_stageb_k2:
+            # K1: KDA/DSA returns core [M, 3072] (skipping standalone o_proj + AR!)
+            core = self._run_self_attn(positions, hidden_states, skip_o_proj=True)
+            if core.is_cuda and core.dtype == torch.bfloat16 and core.shape == (m_tokens, 3072):
+                if not core.is_contiguous():
+                    core = core.contiguous()
+                import vllm.models.kimi_k3.amd.ops.latent_moe_mono_gfx1250  # noqa: F401
+
+                runner = cast(ROCmLatentMoERunner, self.mlp.experts)
+                if next_attn_res is not None:
+                    (
+                        next_norm,
+                        next_proj,
+                        next_out_norm,
+                        next_nblk,
+                        next_bwi,
+                    ) = next_attn_res
+                    next_nw = next_norm.weight
+                    next_qk = next_proj.weight.squeeze(0).contiguous()
+                    next_onw = None if next_out_norm is None else next_out_norm.weight
+                    next_aeps = float(next_norm.variance_epsilon)
+                    next_oeps = (
+                        0.0
+                        if next_out_norm is None
+                        else float(next_out_norm.variance_epsilon)
+                    )
+                else:
+                    next_nw = next_qk = next_onw = None
+                    next_nblk, next_bwi, next_aeps, next_oeps = 0, -1, 1e-5, 1e-5
+
+                out_k2 = torch.ops.vllm.kimi_k3_stageb_k2_post(
+                    core,
+                    self.self_attn.o_proj.weight,
+                    prefix_sum,
+                    block_residual,
+                    self.mlp_res_norm.weight,
+                    self.mlp_res_proj.weight.squeeze(0).contiguous(),
+                    self.post_attention_layernorm.weight,
+                    next_nw,
+                    next_qk,
+                    next_onw,
+                    runner._encode_layer_name(),
+                    mlp_valid_blocks,
+                    bool(self.is_block_write_layer),
+                    float(self.mlp_res_norm.variance_epsilon),
+                    float(self.post_attention_layernorm.variance_epsilon),
+                    next_nblk,
+                    next_bwi,
+                    next_aeps,
+                    next_oeps,
+                )
+                self._last_stageb_k2_ran = True
+                return prefix_sum, block_residual, out_k2
+            # Rare fallback if core wasn't expected shape: run o_proj normally
+            hidden_states = self.self_attn.o_proj(core)[0]
+            if self.is_block_write_layer:
+                prefix_sum = None
+        else:
+            if self.is_block_write_layer:
+                prefix_sum = None
+            hidden_states = self._run_self_attn(positions, hidden_states)
+
         mlp_quant_key = (
             self.mlp.get_input_quant_key() if isinstance(self.mlp, KimiMLP) else None
         )
@@ -1365,6 +1566,13 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
             vllm_config.scheduler_config.max_num_batched_tokens
         )
 
+        self._k3_sp_prefill = None
+        extra = vllm_config.additional_config
+        if isinstance(extra, dict) and extra.get("k3_sp_prefill") is True:
+            from vllm.models.kimi_k3.amd.sequence_parallel import SPPrefill
+
+            self._k3_sp_prefill = SPPrefill(vllm_config)
+
     def _new_block_residual(
         self, hidden_states: torch.Tensor, num_blocks: int
     ) -> torch.Tensor:
@@ -1439,6 +1647,12 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
             hidden_states = intermediate_tensors["hidden_states"]
             residual = intermediate_tensors["residual"]
 
+        sp = self._k3_sp_prefill
+        if sp is not None and sp.eligible(
+            hidden_states, positions, intermediate_tensors, step
+        ):
+            return sp.forward(self, hidden_states, positions)
+
         aux_hidden_states = self._maybe_add_hidden_state(
             [], self.start_layer, hidden_states, residual
         )
@@ -1477,6 +1691,9 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
         prefix_delta = None
         # prefix_delta is the last MoE's unreduced partial (rocm_fused_ar_attn_res)
         delta_is_partial = False
+        # When Stage B K2 fuses Final AR + Next-Layer Attention AttnRes, this holds
+        # the already-normalized attention input for the next layer (or final output).
+        attn_in_precomputed: torch.Tensor | None = None
 
         for layer_idx, layer in enumerate(
             self.layers[self.start_layer : self.end_layer],
@@ -1487,11 +1704,71 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
                 hidden_states, residual, prefix_delta = kernel(
                     positions, hidden_states, residual, prefix_delta
                 )
+                delta_is_partial = False
+                attn_in_precomputed = None
             else:
-                hidden_states, residual, prefix_delta = layer(
-                    positions, hidden_states, residual, prefix_delta, delta_is_partial
+                m_tok = hidden_states.shape[0]
+                stageb_active = (
+                    layer._stageb_k2_ready()
+                    and 1 <= m_tok <= min(layer._stageb_k2_max_m, layer.mlp._mono_max_tokens)
+                    and hidden_states.is_cuda
+                    and hidden_states.is_contiguous()
+                    and hidden_states.dtype == torch.bfloat16
+                    and hidden_states.shape[1] == 7168
                 )
-            delta_is_partial = kernel is None and layer.mlp_output_is_partial
+                next_attn_res = None
+                if stageb_active and (layer_idx + 1) not in self.aux_hidden_state_layers:
+                    if layer_idx + 1 < self.end_layer:
+                        nxt = self.layers[layer_idx + 1]
+                        nxt_qkey = (
+                            nxt.self_attn.get_input_quant_key()
+                            if isinstance(
+                                nxt.self_attn, (KimiK3DeltaAttention, KimiMLAAttention)
+                            )
+                            else None
+                        )
+                        if (
+                            nxt.use_attn_residuals
+                            and nxt_qkey is None
+                            and nxt.self_attention_res_norm.weight.dtype == torch.bfloat16
+                            and nxt.self_attention_res_proj.weight.dtype == torch.bfloat16
+                            and nxt.input_layernorm.weight.dtype == torch.bfloat16
+                        ):
+                            next_attn_res = (
+                                nxt.self_attention_res_norm,
+                                nxt.self_attention_res_proj,
+                                nxt.input_layernorm,
+                                nxt.prev_valid_blocks,
+                                nxt.block_write_idx if nxt.is_block_write_layer else -1,
+                            )
+                    elif get_pp_group().is_last_rank:
+                        next_attn_res = (
+                            self.output_attn_res_norm,
+                            self.output_attn_res_proj,
+                            None,
+                            attn_res_block_num,
+                            -1,
+                        )
+
+                hidden_states, residual, prefix_delta = layer.forward_attn_residual(
+                    positions,
+                    hidden_states,
+                    residual,
+                    prefix_delta,
+                    delta_is_partial,
+                    attn_in_precomputed=attn_in_precomputed,
+                    next_attn_res=next_attn_res,
+                )
+                if stageb_active and layer._last_stageb_k2_ran:
+                    if next_attn_res is not None:
+                        attn_in_precomputed = prefix_delta
+                        prefix_delta = None
+                    else:
+                        attn_in_precomputed = None
+                    delta_is_partial = False
+                else:
+                    attn_in_precomputed = None
+                    delta_is_partial = layer.mlp_output_is_partial
             if (layer_idx + 1) in self.aux_hidden_state_layers:
                 if delta_is_partial:
                     prefix_delta = tensor_model_parallel_all_reduce(prefix_delta)
@@ -1511,7 +1788,10 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
                 {"hidden_states": hidden_states, "residual": residual}
             )
 
-        if delta_is_partial:
+        if attn_in_precomputed is not None:
+            # Final layer's Stage B K2 Stage 6 already ran Final AR + output_attn_res!
+            hidden_states = attn_in_precomputed
+        elif delta_is_partial:
             hidden_states, _ = _all_reduce_attn_res(
                 prefix_delta,
                 hidden_states,

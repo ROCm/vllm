@@ -210,6 +210,7 @@ class DSparkMono:
         cache: torch.Tensor | None,
         num_reqs: int,
         n_spec: int,
+        base_tp: int = 1,
     ) -> None:
         """Fused Gluon TDM Markov sampling loop (1 launch per speculative position)."""
         vocab = w2.shape[0]
@@ -219,7 +220,8 @@ class DSparkMono:
             and w1.shape[1] == MARKOV_RANK
             and w1.shape[0] >= vocab
             and vocab % 16 == 0
-            and base_logits.shape == (num_reqs * n_spec, vocab)
+            and base_tp in (1, 4)
+            and base_logits.shape == (num_reqs * n_spec * base_tp, vocab // base_tp)
             and base_logits.is_contiguous()
             and draft_tokens.shape[1] >= n_spec
             and (
@@ -245,6 +247,7 @@ class DSparkMono:
             self.mk_cnt,
             num_reqs,
             n_spec,
+            base_tp=base_tp,
         )
 
 

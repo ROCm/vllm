@@ -1031,5 +1031,6 @@ class KimiK3DSAAttention(nn.Module):
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
+        skip_o_proj: bool = False,
     ) -> torch.Tensor:
-        return self.mla_attn(positions, hidden_states)
+        return self.mla_attn(positions, hidden_states, skip_o_proj=skip_o_proj)

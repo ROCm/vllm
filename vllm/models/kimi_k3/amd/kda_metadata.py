@@ -35,6 +35,47 @@ _MIN_BLOCK_N = 128
 PREFILL_CONV_BLOCK_M = 128
 
 
+@triton.jit(
+    do_not_specialize=[
+        "active", "batch", "state_stride", "query_stride", "accepted_stride"
+    ],
+    do_not_specialize_on_alignment=["states", "query", "accepted"],
+)
+def _stage_kda_spec_kernel(
+    states,
+    query,
+    accepted,
+    dst_states,
+    dst_query,
+    dst_accepted,
+    dst_masks,
+    dst_tokens,
+    active,
+    batch,
+    state_stride: tl.int64,
+    query_stride,
+    accepted_stride,
+    WIDTH: tl.constexpr,
+    PAD: tl.constexpr,
+):
+    """Populate the five persistent buffers of a uniform spec-only FULL graph."""
+    off = tl.arange(0, 64)
+    row = off // WIDTH
+    state = tl.load(
+        states + row * state_stride + off % WIDTH,
+        mask=row < active,
+        other=PAD,
+    )
+    tl.store(dst_states + off, state, mask=row < batch)
+    # Preserve the device offsets and pad using the last active request.
+    q = tl.load(query + tl.minimum(off, active) * query_stride, mask=off <= batch)
+    tl.store(dst_query + off, q, mask=off <= batch)
+    count = tl.load(accepted + off * accepted_stride, mask=off < active, other=1)
+    tl.store(dst_accepted + off, count, mask=off < batch)
+    tl.store(dst_masks + off, off < active, mask=off < batch)
+    tl.store(dst_tokens + off, off, mask=row < active)
+
+
 @triton.jit(do_not_specialize=["N"])
 def _chunk_metadata_kernel(
     cu_seqlens,
@@ -131,6 +172,97 @@ def _adaptive_verification_enabled(vllm_config: VllmConfig) -> bool:
 
 
 class KimiK3ROCmKDAMetadataBuilder(GDNAttentionMetadataBuilder):
+    # MRV2 can align all Mamba groups in one launch. Each KDA group keeps its
+    # own state indices, checkpoint metadata and graph addresses.
+    mamba_aligned_state_indices: torch.Tensor | None = None
+
+    def _uniform_spec_graph(
+        self,
+        m: CommonAttentionMetadata,
+        accepted: torch.Tensor | None,
+        drafts: torch.Tensor | None,
+    ) -> GDNAttentionMetadata | None:
+        """Only the fully drafted prefix plus optional empty padding is regular."""
+        batch, width = m.num_reqs, self.num_spec + 1
+        states = self.mamba_aligned_state_indices
+        if (
+            states is None
+            or drafts is None
+            or accepted is None
+            or not 1 <= batch <= 8
+            or not 2 <= width <= 8
+            or not self.use_full_cuda_graph
+            or not self.use_spec_decode
+            or self._adaptive_verification
+            or self.kda_external_records
+            or batch > self.decode_cudagraph_max_bs
+            or not self.vllm_config.kernel_config.rocm_kda_decode_monokernel
+            or not self.vllm_config.cache_config.enable_prefix_caching
+            or self.num_speculative_blocks != self.num_spec
+            or states.shape != (batch, width)
+            or states.stride(1) != 1
+            or accepted.shape != (batch,)
+            or m.query_start_loc.shape != (batch + 1,)
+            or not states.is_cuda
+            or states.device != accepted.device
+            or states.device != m.query_start_loc.device
+            or states.device != self.spec_state_indices_tensor.device
+            or drafts.device.type != "cpu"
+            or drafts.shape != (batch,)
+            or m.query_start_loc_cpu.device.type != "cpu"
+            or m.query_start_loc_cpu.shape != (batch + 1,)
+        ):
+            return None
+        # Do not derive GPU inputs from CPU lengths. The host check only selects
+        # the same all-spec case handled by GDN, which assumes trailing padding.
+        offsets = m.query_start_loc_cpu.tolist()
+        tokens = offsets[-1]
+        active = tokens // width
+        if (
+            not 1 <= active <= batch
+            or tokens != active * width
+            or not self._stage_spec_decode(0, 0, active, tokens)
+            or offsets != list(range(0, tokens + 1, width)) + [tokens] * (batch - active)
+            or drafts.tolist() != [self.num_spec] * active + [-1] * (batch - active)
+        ):
+            return None
+
+        _stage_kda_spec_kernel[(1,)](
+            states,
+            m.query_start_loc,
+            accepted,
+            self.spec_state_indices_tensor,
+            self.spec_query_start_loc,
+            self.num_accepted_tokens,
+            self.spec_sequence_masks,
+            self.spec_token_indx,
+            active,
+            batch,
+            states.stride(0),
+            m.query_start_loc.stride(0),
+            accepted.stride(0),
+            WIDTH=width,
+            PAD=NULL_BLOCK_ID,
+            num_warps=1,
+        )
+        return GDNAttentionMetadata(
+            num_prefills=0,
+            num_prefill_tokens=0,
+            num_decodes=0,
+            num_decode_tokens=0,
+            num_spec_decodes=active,
+            num_spec_decode_tokens=tokens,
+            num_actual_tokens=m.num_actual_tokens,
+            spec_query_start_loc=self.spec_query_start_loc[:batch + 1],
+            spec_state_indices_tensor=self.spec_state_indices_tensor[:batch],
+            spec_sequence_masks=self.spec_sequence_masks[:batch],
+            spec_sequence_masks_cpu=drafts >= 0,
+            spec_token_indx=self.spec_token_indx[:tokens],
+            non_spec_token_indx=self.non_spec_token_indx[:0],
+            num_accepted_tokens=self.num_accepted_tokens[:batch],
+            uniform_spec_sequence_length=width,
+        )
+
     @classmethod
     def get_varlen_cudagraph_max_query_len(
         cls: type["KimiK3ROCmKDAMetadataBuilder"],
@@ -149,6 +281,11 @@ class KimiK3ROCmKDAMetadataBuilder(GDNAttentionMetadataBuilder):
         num_decode_draft_tokens_cpu: torch.Tensor | None = None,
         fast_build: bool = False,
     ) -> GDNAttentionMetadata:
+        uniform = self._uniform_spec_graph(
+            common_attn_metadata, num_accepted_tokens, num_decode_draft_tokens_cpu
+        )
+        if uniform is not None:
+            return uniform
         attn_metadata = super().build(
             common_prefix_len,
             common_attn_metadata,

@@ -43,7 +43,16 @@ if TYPE_CHECKING:
     from .mla import KimiK3MultiHeadLatentAttentionWrapper
 
 _MAX_ROWS = 128  # verified crossover M* = 128 on gfx1250 (auto-fallback above)
-_FUSED_LOGITS_TOPK_MIN_ROWS = 1  # beats prod at all M=1..128 in Cold-L2 chain
+# Persistent FlyDSL monokernel M-thresholds (rows = batch * next_n). Above them the
+# persistent L2 sparse-MLA tail (DCP1) / DCP-L2a+L2b (DCP>1) is not faster than the
+# production Gluon/Triton chain (cold-L2 ABBA: 0.88-0.99x at M=24..48), so
+# forward_decode falls through to the production path. Merge rule: min() with any
+# other per-stage threshold (e.g. indexer).
+_PERSIST_DSA_DCP1_MAX_ROWS = 16
+_PERSIST_DSA_DCP_MAX_ROWS = 16
+# Off: its sampled threshold misses on real contexts (many near-equal scores) and the
+# exact fallback then takes 3.5-4.4 ms a layer at 340K keys (production: 0.05 ms).
+_FUSED_LOGITS_TOPK_MIN_ROWS = 1 << 30
 
 
 def _front_gemm_cfg(M: int) -> dict:
@@ -497,7 +506,20 @@ class KimiK3DSADecodeMono:
         w.q_b_proj.weight.data = w_mid[:n_qb]
         w.indexer.wq_index.weight.data = w_mid[n_qb:]
 
+        from .dsa_persist_gfx1250.monokernel import clear_weight_caches
+
+        clear_weight_caches()
+
     def forward(self, hidden: torch.Tensor) -> torch.Tensor | None:
+        out, _ = self.forward_decode(hidden, o_proj_weight=None)
+        return out
+
+    def forward_decode(
+        self,
+        hidden: torch.Tensor,
+        *,
+        o_proj_weight: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor | None, bool]:
         w = self.wrapper
         attn, idx = w.mla_attn, w.indexer
         rows = hidden.shape[0]
@@ -514,12 +536,11 @@ class KimiK3DSADecodeMono:
             or attn_metadata.num_actual_tokens != rows
             or attn_metadata.num_prefills != 0
             or getattr(attn_metadata, "shardq", None) is not None
-            or attn_metadata.block_size & (attn_metadata.block_size - 1)
             or in_piecewise_cudagraph()
             or hidden.dtype != torch.bfloat16
             or not 0 < rows <= _MAX_ROWS
         ):
-            return None
+            return None, False
         m = cast(DeepseekV32IndexerMetadata, metadata[idx.k_cache.prefix])
         decode = m.decode
         if (
@@ -532,11 +553,13 @@ class KimiK3DSADecodeMono:
             or decode.seq_lens.numel() != rows
             or rows % decode.decode_lens.shape[0] != 0
         ):
-            return None
+            return None, False
         from vllm._aiter_ops import rocm_aiter_ops
         from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
             fit_kpool_indices_to_aiter,
+            triton_convert_req_index_to_global_index,
         )
+        from vllm.v1.attention.backends.mla.sparse_utils import flat_kv_row_view
         from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
             rocm_mxfp4_paged_mqa_logits,
         )
@@ -556,6 +579,272 @@ class KimiK3DSADecodeMono:
             and N * (P + R) + H * D == 8704
             and Lq == 1536
         )
+
+        # Persistent FlyDSL gfx1250 monokernel branching cleanly on dcp_ws == 1 vs dcp_ws in (2, 4, 8):
+        #   - DCP1 uses L1a (projections), L1b (index and select) and
+        #     L2 (sparse MLA, reduce, W_UV, gate and optional output projection).
+        #   - DCP2/4/8 split both L1 and L2 around the DCP collectives.
+        #   - M > _PERSIST_DSA_DCP1_MAX_ROWS / _PERSIST_DSA_DCP_MAX_ROWS or non-uniform decode:
+        #     cleanly falls back to existing Gluon/Triton path below.
+        dcp_ws = attn.impl.dcp_world_size
+        dcp_persist_ok = (dcp_ws == 1) or (
+            dcp_ws in (2, 4, 8)
+            and idx.dcp_scores is not None
+            and attn.dcp_manager is not None
+        )
+        if (
+            dcp_persist_ok
+            and use_merged
+            and hidden.is_cuda
+            and hidden.is_contiguous()
+            and 1
+            <= rows
+            <= (
+                _PERSIST_DSA_DCP1_MAX_ROWS
+                if dcp_ws == 1
+                else _PERSIST_DSA_DCP_MAX_ROWS
+            )
+            and N == 24
+            and P == 128
+            and R == 64
+            and L == 512
+            and V == 128
+            and H == 32
+            and D == 128
+            and idx.topk_tokens == 2048
+            and attn_metadata.topk_tokens == 2048
+            and idx.k_cache.kv_cache.shape[1] == 64
+            and w.q_a_layernorm is not None
+            and w.kv_a_layernorm is not None
+            and attn.W_UK_T is not None
+            and attn.W_UV is not None
+            and w.q_a_layernorm.weight.dtype == torch.bfloat16
+            and w.kv_a_layernorm.weight.dtype == torch.bfloat16
+            and idx.k_index_norm.weight.dtype == torch.float32
+            and idx.k_index_norm.bias.dtype == torch.float32
+            and attn.W_UK_T.dtype == torch.bfloat16
+            and attn.W_UV.dtype == torch.bfloat16
+        ):
+            p_batch = decode.decode_lens.shape[0]
+            p_next_n = rows // p_batch
+            p_bt_idx = decode.block_table
+            p_per_req = decode.write_max_decode_len
+            if (
+                p_next_n == 1
+                and decode.decode_is_uniform
+                and 1 < p_per_req <= 8
+                and rows % p_per_req == 0
+                and p_bt_idx.shape[0] == rows
+            ):
+                p_batch = rows // p_per_req
+                p_next_n = p_per_req
+                p_bt_idx = p_bt_idx[::p_per_req]
+            mla_cache_u8 = rocm_aiter_ops.k3_mla_640()._k3_mla_640_cache(kv_cache)
+            mla_bt = attn_metadata.block_table
+            if (
+                1 <= p_next_n <= 8
+                and 1 <= p_batch <= 32
+                and p_batch * p_next_n == rows
+                and (p_next_n == 1 or decode.decode_is_uniform)
+                and attn_metadata.num_decodes == p_batch
+                and p_bt_idx.ndim == 2
+                and p_bt_idx.stride(1) == 1
+                and p_bt_idx.shape[0] >= p_batch
+                and mla_bt.ndim == 2
+                and mla_bt.stride(1) == 1
+                and mla_bt.shape[0] >= p_batch
+                and mla_cache_u8.ndim == 3
+                and mla_cache_u8.shape[2] == 640
+                and mla_cache_u8.stride(1) == 640
+                and mla_cache_u8.stride(2) == 1
+                and (mla_cache_u8.stride(0) * mla_cache_u8.element_size()) % 640 == 0
+            ):
+                from .dsa_persist_gfx1250 import (
+                    run_persist_dsa_dcp_back,
+                    run_persist_dsa_dcp_front,
+                    run_persist_dsa_dcp_mla,
+                    run_persist_dsa_decode,
+                )
+
+                if self.w_front is None:
+                    self.build_weights()
+                assert self.w_front is not None and self.w_mid is not None
+
+                idx_slots = m.slot_mapping.reshape(-1)
+                # DCP1 L1a can read the live int64 mapping on every graph replay.
+                if idx_slots.dtype != torch.int32 and not (
+                    dcp_ws == 1 and idx_slots.dtype == torch.int64
+                ):
+                    idx_slots = idx_slots.to(torch.int32)
+                idx_slots = idx_slots.contiguous()
+                mla_slots = slot_mapping.reshape(-1)
+                if mla_slots.dtype != torch.int64:
+                    mla_slots = mla_slots.to(torch.int64)
+                mla_slots = mla_slots.contiguous()
+                seq_lens = decode.seq_lens.reshape(-1)
+                if seq_lens.dtype != torch.int32:
+                    seq_lens = seq_lens.to(torch.int32)
+                seq_lens = seq_lens.contiguous()
+
+                topk_buf = idx.topk_indices_buffer[:rows, :2048]
+                topk_out = (
+                    topk_buf
+                    if (
+                        topk_buf.is_cuda
+                        and topk_buf.is_contiguous()
+                        and topk_buf.dtype == torch.int32
+                    )
+                    else None
+                )
+                fuse_o = o_proj_weight is not None
+                norm = idx.k_index_norm
+                if dcp_ws == 1:
+                    out = run_persist_dsa_decode(
+                        hidden_states=hidden,
+                        w_front=self.w_front,
+                        q_norm_w=w.q_a_layernorm.weight,
+                        kv_norm_w=w.kv_a_layernorm.weight,
+                        w_mid=self.w_mid,
+                        k_norm_w=norm.weight,
+                        k_norm_b=norm.bias,
+                        w_uk_t=attn.W_UK_T,
+                        w_uv=attn.W_UV,
+                        w_o=o_proj_weight if fuse_o else None,
+                        idx_cache=idx.k_cache.kv_cache,
+                        idx_slots=idx_slots,
+                        idx_bt=p_bt_idx,
+                        seq_lens=seq_lens,
+                        mla_cache=mla_cache_u8,
+                        mla_slots=mla_slots,
+                        mla_bt=mla_bt,
+                        batch_size=p_batch,
+                        next_n=p_next_n,
+                        eps_q=w.q_a_layernorm.variance_epsilon,
+                        eps_kv=w.kv_a_layernorm.variance_epsilon,
+                        eps_idx=norm.eps,
+                        idx_softmax_scale=idx.index_softmax_scale,
+                        mla_sm_scale=attn.impl.scale,
+                        skip_o_proj=not fuse_o,
+                        topk_out=topk_out,
+                        two_launch=True,
+                        idx_weight_scale=idx.indexer_weight_scale,
+                    )
+                    return out, fuse_o
+                else:
+                    from .ops.dsa_mono_dcp import dsa_correct_attn_out_hm
+
+                    dcp_group = get_dcp_group()
+                    dcp_mgr = attn.dcp_manager
+                    assert dcp_mgr is not None and idx.dcp_scores is not None
+                    dcp_sc_buf = idx.dcp_scores[:rows, :2048]
+                    dcp_sc_out = (
+                        dcp_sc_buf
+                        if (
+                            dcp_sc_buf.is_cuda
+                            and dcp_sc_buf.is_contiguous()
+                            and dcp_sc_buf.dtype == torch.float32
+                        )
+                        else None
+                    )
+                    # DCP-L1: Front + Dual RMSNorm/KV pack + Mid + Sample/W_UK(packed BF16) + Indexer + Top-2048 w/ scores
+                    local_topk, local_scores, mqa_q_local = run_persist_dsa_dcp_front(
+                        hidden_states=hidden,
+                        w_front=self.w_front,
+                        q_norm_w=w.q_a_layernorm.weight,
+                        kv_norm_w=w.kv_a_layernorm.weight,
+                        w_mid=self.w_mid,
+                        k_norm_w=norm.weight,
+                        k_norm_b=norm.bias,
+                        w_uk_t=attn.W_UK_T,
+                        idx_cache=idx.k_cache.kv_cache,
+                        idx_slots=idx_slots,
+                        idx_bt=p_bt_idx,
+                        seq_lens=seq_lens,
+                        mla_cache=mla_cache_u8,
+                        mla_slots=mla_slots,
+                        batch_size=p_batch,
+                        next_n=p_next_n,
+                        eps_q=w.q_a_layernorm.variance_epsilon,
+                        eps_kv=w.kv_a_layernorm.variance_epsilon,
+                        eps_idx=norm.eps,
+                        idx_softmax_scale=idx.index_softmax_scale,
+                        topk_out=topk_out,
+                        dcp_scores_out=dcp_sc_out,
+                        idx_weight_scale=idx.indexer_weight_scale,
+                    )
+                    # Collective 1 & 2: score all-gather + query all-gather
+                    scores_rm = (
+                        dcp_group.all_gather(local_scores.view(torch.int32), dim=0)
+                        .view(torch.float32)
+                        .view(dcp_ws, rows, 2048)
+                    )
+                    if (
+                        dcp_mgr.direct_query_gather_max_tokens == 0
+                        and dcp_mgr.query_storage_heads is None
+                    ):
+                        q_src = dcp_group.all_gather(mqa_q_local, dim=0).view(
+                            dcp_ws, rows, N, L + R
+                        )
+                        q_is_ag = True
+                    else:
+                        assert dcp_mgr.query_gather is not None
+                        q_src = dcp_mgr.query_gather(mqa_q_local)
+                        q_is_ag = False
+
+                    # DCP-L2a: Fused score merge + native block_size slot map + q_ag unpack/FP8 + Sparse MLA + Reduce + Empty-Shard Mask
+                    att_partial, lse_partial = run_persist_dsa_dcp_mla(
+                        scores_rm=scores_rm,
+                        local_topk=local_topk,
+                        q_src=q_src,
+                        mla_cache=mla_cache_u8,
+                        mla_bt=mla_bt,
+                        dcp_rank=attn.impl.dcp_rank,
+                        next_n=p_next_n,
+                        mla_sm_scale=attn.impl.scale,
+                        is_lse_base_e=dcp_mgr.is_lse_base_on_e,
+                        q_is_ag=q_is_ag,
+                    )
+
+                    # Collective 3 & 4: LSE combine + head reduce-scatter (or A2A combine)
+                    if not dcp_mgr.use_a2a:
+                        lses = dcp_group.all_gather(lse_partial, dim=0).view(
+                            dcp_ws, rows, dcp_ws * N
+                        )
+                        corr_hm = dsa_correct_attn_out_hm(
+                            att_partial,
+                            lses,
+                            attn.impl.dcp_rank,
+                            is_base_e=dcp_mgr.is_lse_base_on_e,
+                        )
+                        att_in = dcp_group.reduce_scatter(corr_hm, dim=0)
+                        att_is_hm = True
+                    else:
+                        decode_meta = attn_metadata.decode
+                        dcp_sl = (
+                            decode_meta.seq_lens
+                            if decode_meta is not None
+                            else attn_metadata.seq_lens[: attn_metadata.num_decodes]
+                        )
+                        qsl = attn_metadata.query_start_loc[
+                            : attn_metadata.num_decodes + 1
+                        ]
+                        att_in = dcp_mgr.combine(
+                            att_partial,
+                            lse_partial,
+                            seq_lens=dcp_sl,
+                            query_start_loc=qsl,
+                        )
+                        att_is_hm = False
+
+                    # DCP-L2b: Zero-transpose W_UV + Sigmoid Gate + optional fused o_proj (or core for K2!)
+                    out = run_persist_dsa_dcp_back(
+                        att=att_in,
+                        w_uv=attn.W_UV,
+                        w_o=o_proj_weight if fuse_o else None,
+                        skip_o_proj=not fuse_o,
+                        att_is_hm=att_is_hm,
+                    )
+                    return out, fuse_o
         if use_merged:
             from aiter.ops.triton.gemm.basic.gemm_a16w16 import gemm_a16w16
 
@@ -653,22 +942,78 @@ class KimiK3DSADecodeMono:
         else:
             from aiter.ops.triton.topk_decode import top_k_per_row_decode_gluon
 
-            logits = rocm_mxfp4_paged_mqa_logits(
-                payload.reshape(batch, -1, H, D // 2),
-                scales.reshape(batch, -1, H, 4),
-                idx.k_cache.kv_cache.unsqueeze(-2),
-                weights,
-                decode,
-                logits_width,
-            )
-            top_k_per_row_decode_gluon(
-                logits,
-                1,
-                decode.seq_lens.reshape(-1),
-                topk,
-                idx.topk_tokens,
-                values=dcp_scores,
-            )
+            lengths = decode.seq_lens.reshape(-1)
+            index_cache = idx.k_cache.kv_cache.unsqueeze(-2)
+            verify_batch, verify_n = q_idx.shape[:2]
+            if (
+                dcp_ws == 1
+                and 8192 < logits_width < (1 << 24)
+                and verify_n in (6, 8)
+                and 3 <= verify_batch <= 8
+                and q_idx.dtype == torch.uint8
+                and q_idx.is_contiguous()
+                and qs_idx.dtype == torch.uint8
+                and qs_idx.is_contiguous()
+                and weights.dtype == torch.float32
+                and weights.is_contiguous()
+                and weights.shape == (rows, 32)
+                and bt.shape[1] > 0
+                and index_cache.shape[0] > 0
+                and H == 32
+                and D == 128
+                and lengths.numel() == rows
+                and lengths.is_contiguous()
+                and lengths.dtype == torch.int32
+                and index_cache.shape[1:] == (64, 1, 68)
+                and index_cache.dtype == torch.uint8
+                and index_cache.stride(1) == 68
+                and index_cache.stride(-1) == 1
+                and bt.shape[0] >= verify_batch
+                and bt.stride(1) == 1
+            ):
+                # q_idx and bt already group flattened uniform decode rows
+                # by request. Reuse the usual logits scratch across layers.
+                from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
+                    _decode_logits_workspace,
+                )
+
+                from .ops.dsa_split_logits import launch_split_logits
+
+                logits = _decode_logits_workspace(rows, logits_width)
+                launch_split_logits(q_idx, qs_idx, index_cache, weights, lengths, bt, logits)
+            else:
+                logits = rocm_mxfp4_paged_mqa_logits(
+                    payload.reshape(batch, -1, H, D // 2),
+                    scales.reshape(batch, -1, H, 4),
+                    index_cache,
+                    weights,
+                    decode,
+                    logits_width,
+                )
+            if (
+                dcp_ws == 1
+                and (
+                    rows in (18, 24, 30, 32, 36, 42, 48)
+                    or (verify_n == 8 and rows in (40, 56, 64))
+                )
+                and idx.topk_tokens == 2048
+                and 8192 < logits.shape[1] < (1 << 24)
+                and lengths.is_contiguous()
+            ):
+                # Keep the DCP1 filter from overflowing on long rows with
+                # concentrated high scores. Decisions use capture-time shapes.
+                from .ops.dsa_split_topk import run_split_topk
+
+                run_split_topk(logits, lengths, topk)
+            else:
+                top_k_per_row_decode_gluon(
+                    logits,
+                    1,
+                    lengths,
+                    topk,
+                    idx.topk_tokens,
+                    values=dcp_scores,
+                )
 
         q_nope, q_pe = q.split([P, R], dim=-1)
         if dcp_ws == 1:
@@ -678,18 +1023,36 @@ class KimiK3DSADecodeMono:
 
             # 7: tuned fp8_k3_mla_640 sparse MLA + TDM reduce
             att = hidden.new_empty((rows, N, L))
+            kv_indices = fit_kpool_indices_to_aiter(
+                attn.impl.topk_indices_buffer[:rows], attn_metadata.topk_tokens
+            )
+            # The attention kernel maps positions to slots with shifts: other block
+            # sizes (2560) convert first, as production does.
+            bs = attn_metadata.block_size
+            req_topk = bs & (bs - 1) == 0
+            if not req_topk:
+                triton_convert_req_index_to_global_index(
+                    attn_metadata.req_id_per_token[:rows],
+                    attn_metadata.block_table,
+                    kv_indices,
+                    attn_metadata.paged_kv_indptr,
+                    attn_metadata.paged_kv_indices,
+                    BLOCK_STRIDE_ROWS=flat_kv_row_view(kv_cache, bs)[1],
+                    BLOCK_SIZE=bs,
+                    NUM_TOPK_TOKENS=attn_metadata.topk_tokens,
+                )
+                kv_indices = attn_metadata.paged_kv_indices
             dsa_sparse_mla_fwd(
                 ql_nope,
                 q_pe,
                 kv_cache,
                 attn_metadata.paged_kv_indptr,
                 attn.impl.scale,
-                fit_kpool_indices_to_aiter(
-                    attn.impl.topk_indices_buffer[:rows], attn_metadata.topk_tokens
-                ),
+                kv_indices,
                 attn_metadata.req_id_per_token[:rows],
                 attn_metadata.block_table,
                 att,
+                req_topk=req_topk,
             )
         else:
             from .ops.dsa_mono_dcp import (
@@ -705,8 +1068,6 @@ class KimiK3DSADecodeMono:
             assert dcp_mgr is not None
 
             # 5b: DCP score dim=0 all-gather + fused Gluon owned-slot selection
-            from vllm.v1.attention.backends.mla.sparse_utils import flat_kv_row_view
-
             scores_rm = (
                 dcp_group.all_gather(dcp_scores.view(torch.int32), dim=0)
                 .view(torch.float32)
@@ -793,4 +1154,4 @@ class KimiK3DSADecodeMono:
 
         # 8: fused Gluon TDM+WMMA W_UV + sigmoid output gate
         out = hidden.new_empty((rows, N * V))
-        return dsa_vup_gate_tdm(att, attn.W_UV, gate, out)
+        return dsa_vup_gate_tdm(att, attn.W_UV, gate, out), False

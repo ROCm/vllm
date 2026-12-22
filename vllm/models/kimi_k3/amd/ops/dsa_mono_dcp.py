@@ -60,6 +60,7 @@ def _dsa_dcp_merge_select_kernel(
     E: gl.constexpr = N // ROWS
     EK: gl.constexpr = K // ROWS
     LOG2_PAGE: gl.constexpr = PAGE_SIZE.bit_length() - 1
+    POW2_PAGE: gl.constexpr = PAGE_SIZE & (PAGE_SIZE - 1) == 0
 
     LX: gl.constexpr = gl.BlockedLayout([E], [32], [W], [0])
     X2: gl.constexpr = gl.BlockedLayout([1, E], [32, 1], [W, 1], [1, 0])
@@ -109,8 +110,12 @@ def _dsa_dcp_merge_select_kernel(
 
     req = gl.load(req_id_ptr + r)
     safe_loc = gl.where(keep, local, 0)
-    blk = safe_loc >> LOG2_PAGE
-    in_blk = safe_loc & (PAGE_SIZE - 1)
+    if POW2_PAGE:
+        blk = safe_loc >> LOG2_PAGE
+        in_blk = safe_loc & (PAGE_SIZE - 1)
+    else:
+        blk = safe_loc // PAGE_SIZE
+        in_blk = safe_loc - blk * PAGE_SIZE
     blk_ok = keep & (blk < max_blocks)
     page = gl.amd.gfx1250.buffer_load(
         bt_ptr + req.to(gl.int64) * bt_stride0,
@@ -142,7 +147,7 @@ def dsa_dcp_merge_scores(
     )
 
     w_dcp, rows, k = scores_rm.shape
-    assert w_dcp in (2, 4, 8) and k == 2048 and page_size & (page_size - 1) == 0
+    assert w_dcp in (2, 4, 8) and k == 2048 and page_size > 0
     assert scores_rm.dtype == torch.float32 and scores_rm.stride(2) == 1
     assert local_indices.shape[:2] == (rows, k) and local_indices.stride(1) == 1
     assert req_id.shape[0] >= rows and req_id.stride(0) == 1
@@ -310,7 +315,7 @@ def dsa_correct_attn_out_hm(
     assert att_partial.stride(2) == 1 and lses.shape == (w_dcp, M, H)
     corr_hm = torch.empty((H, M, D), dtype=att_partial.dtype, device=att_partial.device)
     assert all(t.data_ptr() != 0 for t in (att_partial, lses, corr_hm))
-    block_b = 4 if M >= 32 else (2 if M >= 16 else 1)
+    block_b = 8 if M >= 8 else (4 if M >= 4 else (2 if M >= 2 else 1))
     _dsa_correct_attn_out_hm_kernel[(triton.cdiv(M, block_b), H)](
         att_partial,
         corr_hm,

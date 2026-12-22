@@ -9,7 +9,7 @@ from vllm import _custom_ops as ops
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig
-from vllm.distributed import divide
+from vllm.distributed import divide, tensor_model_parallel_all_reduce
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fusion.quant_activation import (
@@ -339,7 +339,9 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         )
 
         # Opt-in gfx1250 K3.1 decode monokernel (f_b_proj + conv + recurrence + norm)
+        # plus true 1-launch persistent FlyDSL monokernel (in_proj + kda_core + o_proj)
         self._kda_mono = None
+        self._kda_persist = None
         if (
             vllm_config.kernel_config.rocm_kda_decode_monokernel
             and on_gfx1250()
@@ -356,8 +358,11 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         ):
             from vllm.models.kimi_k3.amd.kda_mono import (
                 MAX_DECODE_TOKENS,
+                MAX_PERSIST_TOKENS,
                 MAX_TOKENS_PER_SEQ,
+                is_kda_persist_available,
                 load_kda_mono,
+                load_kda_persist,
             )
 
             self._kda_mono = load_kda_mono()
@@ -366,6 +371,19 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             self._kda_mono_none = torch.empty(0, dtype=torch.int32)
             self._kda_mono_none_f32 = torch.empty(0, dtype=torch.float32)
             logger.info_once("Kimi-K3.1 KDA decode monokernel (gfx1250) is enabled.")
+            if (
+                self.local_num_heads == 24
+                and self.in_proj_qkvgfab.bias is None
+                and self.o_proj.bias is None
+                and is_kda_persist_available()
+            ):
+                self._kda_persist = load_kda_persist()
+                self._kda_persist_max_m = MAX_PERSIST_TOKENS
+                logger.info_once(
+                    "Kimi-K3.1 persistent FlyDSL KDA decode monokernel "
+                    "(gfx1250, 1-launch in_proj+kda_core+o_proj, M<=%d) is enabled.",
+                    self._kda_persist_max_m,
+                )
 
         compilation_config = vllm_config.compilation_config
         if prefix in compilation_config.static_forward_context:
@@ -400,7 +418,19 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         self,
         hidden_states: torch.Tensor | QuantizedActivation,
         positions: torch.Tensor,
+        skip_o_proj: bool = False,
     ) -> torch.Tensor:
+        if self._kda_persist is not None and isinstance(hidden_states, torch.Tensor):
+            persist_out = self._forward_persist(
+                hidden_states, skip_o_proj=skip_o_proj
+            )
+            if persist_out is not None:
+                if skip_o_proj:
+                    return persist_out
+                if self.o_proj.reduce_results and self.o_proj.tp_size > 1:
+                    persist_out = tensor_model_parallel_all_reduce(persist_out)
+                return persist_out
+
         projected_qkvgfab = self.in_proj_qkvgfab(hidden_states)[0]
         num_tokens = projected_qkvgfab.shape[0]
 
@@ -438,7 +468,188 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             projected=projected_qkvgfab if g1 is None else None,
         )
         core_attn_out = rearrange(core_attn_out, "1 n h d -> n (h d)")
+        if skip_o_proj:
+            return core_attn_out.contiguous()
         return self.o_proj(core_attn_out)[0]
+
+    @eager_break_during_capture
+    def _forward_persist(
+        self,
+        hidden_states: torch.Tensor,
+        skip_o_proj: bool = False,
+    ) -> torch.Tensor | None:
+        """Run the 1-launch persistent FlyDSL KDA monokernel (in_proj+kda_core+o_proj).
+
+        Returns None to fall back to the multi-launch path (e.g. prefill, M > 48,
+        non-BF16 weights, or non-matching strides).
+        """
+        forward_context = get_forward_context()
+        attn_metadata_raw = forward_context.attn_metadata
+        if attn_metadata_raw is None or not isinstance(attn_metadata_raw, dict):
+            return None
+        m = attn_metadata_raw.get(self.prefix)
+        if not isinstance(m, GDNAttentionMetadata):
+            return None
+
+        n = m.num_actual_tokens
+        spec = m.spec_sequence_masks is not None
+        if (
+            n <= 0
+            or n > self._kda_persist_max_m
+            or m.num_prefills != 0
+            or (spec and (m.num_decodes != 0 or m.num_spec_decodes <= 0))
+            or (not spec and m.num_decodes <= 0)
+            or not hidden_states.is_cuda
+            or hidden_states.dtype != torch.bfloat16
+            or not hidden_states.is_contiguous()
+            or hidden_states.dim() != 2
+            or hidden_states.shape[0] < n
+            or hidden_states.shape[1] != self.hidden_size
+            or (hidden_states.data_ptr() & 15) != 0
+        ):
+            return None
+
+        w_in = getattr(self.in_proj_qkvgfab, "weight", None)
+        w_fb = getattr(self.f_b_proj, "weight", None)
+        w_o = getattr(self.o_proj, "weight", None)
+        if (
+            w_in is None
+            or w_fb is None
+            or w_o is None
+            or not (w_in.is_cuda and w_fb.is_cuda and w_o.is_cuda)
+            or w_in.dtype != torch.bfloat16
+            or w_fb.dtype != torch.bfloat16
+            or w_o.dtype != torch.bfloat16
+            or not (w_in.is_contiguous() and w_fb.is_contiguous() and w_o.is_contiguous())
+            or w_in.shape != (self._kda_persist.N_IN, self.hidden_size)
+            or w_fb.shape != (self.local_projection_size, self.head_dim)
+            or w_o.shape != (self.hidden_size, self.local_projection_size)
+            or (w_in.data_ptr() & 15) != 0
+            or (w_fb.data_ptr() & 15) != 0
+            or (w_o.data_ptr() & 15) != 0
+        ):
+            return None
+
+        conv_state, recurrent_state = self.kv_cache
+        if not is_conv_state_dim_first():
+            conv_state = conv_state.transpose(-1, -2)
+        if (
+            conv_state.dtype != torch.bfloat16
+            or conv_state.dim() != 3
+            or conv_state.shape[1] != 3 * self.local_projection_size
+            or recurrent_state.dtype != torch.float32
+            or recurrent_state.dim() != 4
+            or recurrent_state.stride(1) != self.head_dim * self.head_dim
+            or recurrent_state.stride(2) != self.head_dim
+            or recurrent_state.stride(3) != 1
+            or (recurrent_state.stride(0) & 3) != 0
+            or (recurrent_state.data_ptr() & 15) != 0
+            or self.o_norm.weight.dtype != torch.bfloat16
+            or not self.o_norm.weight.is_contiguous()
+            or not self.A_log.is_contiguous()
+            or not self.dt_bias.is_contiguous()
+            or not self.decode_conv1d_weight.is_contiguous()
+        ):
+            return None
+
+        if spec:
+            idx, cu, acc = (
+                m.spec_state_indices_tensor,
+                m.spec_query_start_loc,
+                m.num_accepted_tokens,
+            )
+            if (
+                idx is None
+                or idx.dim() != 2
+                or idx.stride(1) != 1
+                or idx.shape[0] < m.num_spec_decodes
+                or idx.shape[-1] < 1
+                or idx.shape[-1] > self._kda_mono_max_t
+                or cu is None
+                or not cu.is_contiguous()
+                or cu.numel() < m.num_spec_decodes + 1
+                or acc is None
+                or not acc.is_contiguous()
+                or acc.numel() < m.num_spec_decodes
+                or conv_state.shape[-1] < 2 + idx.shape[-1]
+            ):
+                return None
+            num_seqs, num_slots, cu = (
+                m.num_spec_decodes,
+                idx.shape[-1],
+                cu[: m.num_spec_decodes + 1],
+            )
+        else:
+            idx = m.non_spec_state_indices_tensor
+            if (
+                idx is None
+                or idx.dim() != 1
+                or idx.shape[0] < n
+                or conv_state.shape[-1] < 3
+            ):
+                return None
+            idx, cu, acc, num_seqs, num_slots = idx[:n], None, None, n, 1
+
+        if idx.dtype != torch.int32 or any(
+            t is not None and t.dtype != torch.int32 for t in (cu, acc)
+        ):
+            return None
+
+        cache_updates = spec and self.use_kda_replay
+        rec = None
+        rec_rows = None
+        if cache_updates and self.kda_replay_records is not None:
+            r = self.kda_replay_records
+            rr = m.spec_record_rows
+            if (
+                rr is None
+                or rr.dtype != torch.int32
+                or not rr.is_contiguous()
+                or rr.numel() < num_seqs
+                or r.dtype != torch.float32
+                or r.dim() != 4
+                or r.stride(-1) != 1
+                or r.shape[0] < 1
+                or r.shape[1] != self.local_num_heads
+                or r.shape[2] < num_slots - 1
+                or r.shape[3] != 3 * self.head_dim
+            ):
+                return None
+            rec, rec_rows = r, rr
+
+        out_cols = self.local_projection_size if skip_o_proj else self.hidden_size
+        out = torch.empty(
+            (hidden_states.shape[0], out_cols),
+            dtype=hidden_states.dtype,
+            device=hidden_states.device,
+        )
+        self._kda_persist.run_kda_persist(
+            x=hidden_states[:n],
+            w_in=w_in,
+            w_fb=w_fb,
+            a_log=self.A_log,
+            dt_bias=self.dt_bias,
+            conv_w=self.decode_conv1d_weight,
+            conv_state=conv_state,
+            rstate=recurrent_state,
+            state_idx=idx,
+            cu_seqlens=cu,
+            num_acc=acc,
+            norm_w=self.o_norm.weight,
+            w_o=w_o,
+            out=out[:n],
+            num_seqs=num_seqs,
+            num_slots=num_slots,
+            lower_bound=self.gate_lower_bound,
+            norm_eps=self.o_norm.eps,
+            cache_updates=cache_updates,
+            replay_records=rec,
+            replay_record_rows=rec_rows,
+            stage_mode="k1_pre" if skip_o_proj else "full",
+        )
+        if n < hidden_states.shape[0]:
+            out[n:].zero_()
+        return out
 
     def _forward_mono(
         self,

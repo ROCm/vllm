@@ -196,16 +196,27 @@ def _markov_tdm_kernel(
     CHUNK_M: gl.constexpr,
     HAS_CACHE: gl.constexpr,
     WRITE_EMB: gl.constexpr,
+    SHARD_VOCAB: gl.constexpr,
+    GROUPED: gl.constexpr = False,
 ):
     pid = gl.program_id(axis=0)
     num_pid_m = gl.cdiv(M, BLOCK_M)
     num_pid_n = gl.cdiv(N, BLOCK_N)
     pid_m = pid % num_pid_m
     pid_n = pid // num_pid_m
+    if GROUPED:
+        # Each XCC receives consecutive vocabulary tiles.
+        pid_n = (pid_n % 8) * (num_pid_n // 8) + pid_n // 8
 
     m0 = pid_m * BLOCK_M
     n0 = pid_n * BLOCK_N
     m_rem = gl.minimum(M - m0, BLOCK_M)
+
+    if SHARD_VOCAB:
+        # All columns of a tile belong to one TP rank. Use that rank's
+        # contiguous gather segment and retain global column IDs below.
+        shard = n0 // SHARD_VOCAB
+        base_ptr += shard * (M * stride_base_m - SHARD_VOCAB)
 
     a_base = a_ptr + m0.to(gl.int64) * stride_am
     b_base = b_ptr + n0.to(gl.int64) * stride_bn
@@ -488,12 +499,29 @@ def markov_tdm(
     num_warps: int | None = None,
     chunk_m: int | None = None,
     warmup_only: bool = False,
+    base_tp: int = 1,
 ):
     assert w1.is_cuda and w1.data_ptr() != 0 and w2.data_ptr() != 0
     assert base_logits.data_ptr() != 0 and draft_tokens.data_ptr() != 0
     assert slot_buf.numel() >= num_reqs * 16 and count_buf.numel() >= num_reqs * 32
     vocab = w2.shape[0]
     BLOCK_M = 16
+    use_groups = (
+        1 <= num_reqs <= 8
+        and 1 <= n_spec <= 7
+        and vocab == 163840
+        and cache is not None
+        and all(
+            x is None for x in (block_n, block_k, num_buffers, num_warps, chunk_m)
+        )
+    )
+    if base_tp == 4 and all(
+        x is None for x in (block_n, block_k, num_buffers, num_warps, chunk_m)
+    ):
+        if num_reqs == 2:
+            block_n, num_buffers, num_warps = 128, 3, 1
+        elif 5 <= num_reqs <= 8:
+            block_n, num_warps, chunk_m = 128, 8, 8
     if block_n is None:
         block_n = 256
     if block_k is None:
@@ -520,7 +548,9 @@ def markov_tdm(
     cache_t = cache if has_cache else base_logits
     temp_t = temperature if temperature is not None else slot_buf
     w2_t = w2.T
-    base_view = base_logits.view(num_reqs, n_spec, vocab)
+    assert base_tp == 1 or (base_tp == 4 and vocab % (base_tp * block_n) == 0)
+    shard_vocab = vocab // base_tp
+    base_view = base_logits.view(base_tp, num_reqs, n_spec, shard_vocab)[0]
     grid = (triton.cdiv(num_reqs, BLOCK_M) * num_pid_n,)
 
     if warmup_only:
@@ -569,6 +599,8 @@ def markov_tdm(
             CHUNK_M=chunk_m,
             HAS_CACHE=has_cache,
             WRITE_EMB=True,
+            SHARD_VOCAB=shard_vocab if base_tp > 1 else 0,
+            GROUPED=use_groups and num_pid_n % 8 == 0,
             num_warps=num_warps,
             grid=grid,
         )
@@ -633,6 +665,8 @@ def markov_tdm(
             CHUNK_M=chunk_m,
             HAS_CACHE=has_cache,
             WRITE_EMB=(step + 1 < n_spec),
+            SHARD_VOCAB=shard_vocab if base_tp > 1 else 0,
+            GROUPED=use_groups and num_pid_n % 8 == 0,
             num_warps=num_warps,
         )
 
@@ -809,13 +843,21 @@ def _qkv_rope_kv_tdm_kernel(
     ROPE_LAYOUT: gl.constexpr,
     TILE_LAYOUT: gl.constexpr,
     SMEM_BF16_LAYOUT: gl.constexpr,
+    GROUPED: gl.constexpr = False,
 ):
     TILES_PER_HEAD: gl.constexpr = 64 // BLOCK_N
     KS: gl.constexpr = gl.num_warps()
     pid = gl.program_id(axis=0)
     num_pid_m = gl.cdiv(M, BLOCK_M)
-    pid_m = pid % num_pid_m
-    pid_n = pid // num_pid_m
+    if GROUPED:
+        # Keep each token tile together and assign consecutive columns per XCC.
+        N_TILES: gl.constexpr = 2048 // BLOCK_N
+        pid_m = pid // N_TILES
+        tile = pid % N_TILES
+        pid_n = (tile % 8) * (N_TILES // 8) + tile // 8
+    else:
+        pid_m = pid % num_pid_m
+        pid_n = pid // num_pid_m
     head = pid_n // TILES_PER_HEAD  # 0..31 (0..23 Q, 24..27 K, 28..31 V)
 
     m0 = pid_m * BLOCK_M
@@ -1041,11 +1083,9 @@ def _qkv_rope_kv_tdm_kernel(
 def _qkv_config(M: int) -> tuple[int, int, int, int, int, bool]:
     """(BLOCK_M, BLOCK_N, BLOCK_K, NUM_BUFFERS, num_warps, SLICED_K)"""
     if M <= 16:
-        return (16, 16, 512, 4, 2, True)
-    if M <= 32:
-        return (32, 64, 256, 4, 4, True)
+        return (16, 16, 512, 8, 2, True)
     if M <= 64:
-        return (16, 64, 256, 4, 4, True)
+        return (16, 64, 256, 7, 4, True)
     return (32, 64, 256, 4, 4, True)
 
 
@@ -1105,6 +1145,11 @@ def qkv_rope_kv_tdm(
         kc.shape[1],
     )
     kwargs = dict(
+        GROUPED=(
+            cfg is None
+            and 1 <= M <= 48
+            and QKV_ROWS % (8 * BLOCK_N) == 0
+        ),
         BLOCK_M=BLOCK_M,
         BLOCK_N=BLOCK_N,
         BLOCK_K=BLOCK_K,
@@ -1568,6 +1613,7 @@ def _gate_up_silu_tdm_kernel(
     OPERAND_LAYOUT_B: gl.constexpr,
     RED_SMEM: gl.constexpr,
     SILU_RED_REG: gl.constexpr,
+    GROUPED: gl.constexpr = False,
 ):
     gl.static_assert(BLOCK_N == 32 or BLOCK_N == 64, "BLOCK_N must be 32 or 64")
     KS: gl.constexpr = gl.num_warps()
@@ -1578,8 +1624,15 @@ def _gate_up_silu_tdm_kernel(
 
     pid = gl.program_id(axis=0)
     num_pid_m = gl.cdiv(M, BLOCK_M)
-    pid_m = pid % num_pid_m
-    pid_n = pid // num_pid_m
+    if GROUPED:
+        # Keep each token tile together and assign consecutive columns per XCC.
+        N_TILES: gl.constexpr = 7168 // BLOCK_N
+        pid_m = pid // N_TILES
+        tile = pid % N_TILES
+        pid_n = (tile % 8) * (N_TILES // 8) + tile // 8
+    else:
+        pid_m = pid % num_pid_m
+        pid_n = pid // num_pid_m
 
     a_base = a_ptr + (pid_m * BLOCK_M).to(gl.int64) * K_TOTAL
     b_base = b_ptr + (pid_n * BLOCK_N).to(gl.int64) * K_TOTAL
@@ -1716,7 +1769,7 @@ def _gate_up_silu_tdm_kernel(
 def _gate_up_config(M: int) -> tuple[int, int, int, int, int]:
     # (BLOCK_M, BLOCK_N, BLOCK_K, NUM_BUFFERS, num_warps)
     if M <= 16:
-        return (16, 32, 512, 5, 2)
+        return (16, 32, 512, 4, 2)
     if M <= 32:
         return (32, 32, 512, 4, 4)
     if M <= 64:
@@ -1749,6 +1802,11 @@ def gate_up_silu_tdm(
     grid = (triton.cdiv(M, BLOCK_M) * ((2 * INTER) // BLOCK_N),)
     args = (x_norm, w_t, out, M)
     kwargs = dict(
+        GROUPED=(
+            cfg is None
+            and 1 <= M <= 48
+            and (2 * INTER) % (8 * BLOCK_N) == 0
+        ),
         BLOCK_M=BLOCK_M,
         BLOCK_N=BLOCK_N,
         BLOCK_K=BLOCK_K,

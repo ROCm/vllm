@@ -22,7 +22,7 @@ from aiter.ops.triton._gluon_kernels.gfx1250.gemm.basic.gemm_a16w16 import (
 )
 from triton.experimental import gluon
 
-from vllm.utils.torch_utils import direct_register_custom_op
+from vllm.utils.torch_utils import LayerNameType, direct_register_custom_op
 
 H = 7168
 LAT = 3584
@@ -963,14 +963,56 @@ def run_latent_moe_mono(
     routed_scaling_factor: float = 1.0,
     tp_all_reduce_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
     out: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Run the gfx1250 Gluon TDM Latent-MoE layer (M <= 64)."""
+    persist_weights: dict[str, torch.Tensor] | None = None,
+    use_persist: bool = False,
+    persist_act_mode: str = "a8w4",
+    peer_ctx=None,
+    shard_front: bool = False,
+) -> tuple[torch.Tensor, bool]:
+    """Run the gfx1250 Latent-MoE decode monokernel (M <= 64).
+
+    Returns ``(output, final_is_reduced)``.
+    When ``use_persist=True`` and either single-GPU or Stage B TP4 ``peer_ctx``
+    is provided, executes the true 1-launch 256-CTA persistent FlyDSL monokernel
+    (``latent_moe_persist_gfx1250``) with in-kernel Latent + Final Sentinel AR!
+    """
+    m_rows = hidden_states.shape[0]
+    if (
+        use_persist
+        and persist_weights is not None
+        and b_gate is not None
+        and 1 <= m_rows <= 48
+        and (tp_all_reduce_fn is None or peer_ctx is not None)
+    ):
+        from vllm.models.kimi_k3.amd.ops.latent_moe_persist_gfx1250 import (
+            run_latent_moe_persist,
+        )
+
+        res = run_latent_moe_persist(
+            hidden_states,
+            w_front_ilv,
+            b_gate,
+            w_sdown,
+            persist_weights["w13_sh"],
+            persist_weights["w13_scale_sh"],
+            persist_weights["w2_sh"],
+            persist_weights["w2_scale_sh"],
+            w_up_eff,
+            shard_start=shard_start,
+            norm_eps=norm_eps,
+            routed_scaling_factor=routed_scaling_factor,
+            act_mode=persist_act_mode,
+            shard_front=bool(shard_front and peer_ctx is not None and peer_ctx.tp_ranks == 4),
+            peer_ctx=peer_ctx,
+            out=out,
+        )
+        return res, (peer_ctx is not None and peer_ctx.tp_ranks > 1)
+
     from aiter.ops.rmsnorm import rms_norm
     from aiter.ops.triton.gemm.basic.gemm_a16w16 import gemm_a16w16
     from aiter.ops.triton.moe.moe_op_gemm_a8w4 import moe_gemm_a8w4
     from aiter.ops.triton.moe.moe_routing.routing_gluon import routing_sigmoid
 
-    m_rows = hidden_states.shape[0]
     sh_act, rlog, xq, xs = fused_front_tdm(hidden_states, w_front_ilv)
     rows = m_rows * TOPK // NE
     block_m = 16 if rows < 4 else max(32, min(triton.next_power_of_2(rows), 128))
@@ -1018,18 +1060,21 @@ def run_latent_moe_mono(
     if tp_all_reduce_fn is not None:
         fused = tp_all_reduce_fn(fused)
     if m_rows <= TAIL_FUSED_MAX_M:
-        return fused_tail_tdm(
-            sh_act, w_sdown, fused, w_up_eff, shard_start, norm_eps=norm_eps, out=out
+        return (
+            fused_tail_tdm(
+                sh_act, w_sdown, fused, w_up_eff, shard_start, norm_eps=norm_eps, out=out
+            ),
+            False,
         )
     res = gemm_a16w16(sh_act, w_sdown, y=out)
     lat_n = rms_norm(fused, w_lnorm, float(norm_eps))
     gemm_a16w16(lat_n, w_up, y=res.narrow(-1, shard_start, UP_N), add_residual=True)
-    return res
+    return res, False
 
 
 def _kimi_k3_latent_moe_mono_op(
     hidden_states: torch.Tensor,
-    layer_name: str,
+    layer_name: LayerNameType,
 ) -> torch.Tensor:
     from vllm.distributed import (
         get_tensor_model_parallel_rank,
@@ -1050,7 +1095,12 @@ def _kimi_k3_latent_moe_mono_op(
         else 0
     )
     ar_fn = tensor_model_parallel_all_reduce if tp_size > 1 else None
-    out = run_latent_moe_mono(
+    # Only run in-kernel Final AR inside standalone op when the caller expects reduced output
+    use_persist = bool(
+        state.get("use_persist", False)
+        and (tp_size == 1 or not runner.moe_config.skip_final_all_reduce)
+    )
+    out, is_reduced = run_latent_moe_mono(
         hidden_states,
         state["w_front_ilv"],
         state["b_gate"],
@@ -1063,13 +1113,18 @@ def _kimi_k3_latent_moe_mono_op(
         norm_eps=state["norm_eps"],
         routed_scaling_factor=state["routed_scaling_factor"],
         tp_all_reduce_fn=ar_fn,
+        persist_weights=state.get("persist_weights"),
+        use_persist=use_persist,
+        persist_act_mode=state.get("persist_act_mode", "a8w4"),
+        peer_ctx=state.get("peer_ctx"),
+        shard_front=state.get("shard_front", False),
     )
-    return runner._maybe_reduce_final_output(out, None, output_is_reduced=False)
+    return runner._maybe_reduce_final_output(out, None, output_is_reduced=is_reduced)
 
 
 def _kimi_k3_latent_moe_mono_fake(
     hidden_states: torch.Tensor,
-    layer_name: str,
+    layer_name: LayerNameType,
 ) -> torch.Tensor:
     return torch.empty_like(hidden_states)
 
@@ -1078,5 +1133,108 @@ direct_register_custom_op(
     op_name="kimi_k3_latent_moe_mono",
     op_func=_kimi_k3_latent_moe_mono_op,
     fake_impl=_kimi_k3_latent_moe_mono_fake,
+    tags=(torch.Tag.needs_fixed_stride_order,),
+)
+
+
+def _kimi_k3_stageb_k2_post_op(
+    core: torch.Tensor,
+    w_o: torch.Tensor,
+    prefix_sum: torch.Tensor,
+    block_residual: torch.Tensor,
+    mlp_ares_norm_w: torch.Tensor,
+    mlp_ares_qk_w: torch.Tensor,
+    post_attn_ln_w: torch.Tensor,
+    next_ares_norm_w: torch.Tensor | None,
+    next_ares_qk_w: torch.Tensor | None,
+    next_out_norm_w: torch.Tensor | None,
+    layer_name: LayerNameType,
+    mlp_num_blocks: int,
+    mlp_reset: bool,
+    mlp_ares_eps: float,
+    post_attn_ln_eps: float,
+    next_num_blocks: int,
+    next_block_write_idx: int,
+    next_ares_eps: float,
+    next_out_eps: float,
+) -> torch.Tensor:
+    from vllm.distributed import get_tensor_model_parallel_rank
+    from vllm.model_executor.layers.fused_moe.runner.moe_runner import (
+        _resolve_layer_name,
+        get_layer_from_name,
+    )
+    from vllm.models.kimi_k3.amd.ops.latent_moe_persist_gfx1250 import (
+        run_latent_moe_persist_k2,
+    )
+
+    runner = get_layer_from_name(_resolve_layer_name(layer_name))
+    state = runner._mono_state
+    shard_start = get_tensor_model_parallel_rank() * runner._up_proj_shard_size
+    pw = state["persist_weights"]
+    return run_latent_moe_persist_k2(
+        core=core,
+        w_o=w_o,
+        prefix_sum=prefix_sum,
+        block_residual=block_residual,
+        mlp_ares_norm_w=mlp_ares_norm_w,
+        mlp_ares_qk_w=mlp_ares_qk_w,
+        post_attn_ln_w=post_attn_ln_w,
+        w_front_ilv=state["w_front_ilv"],
+        b_gate=state["b_gate"],
+        w_sdown=state["w_sdown"],
+        w13_sh=pw["w13_sh"],
+        w13_scale_sh=pw["w13_scale_sh"],
+        w2_sh=pw["w2_sh"],
+        w2_scale_sh=pw["w2_scale_sh"],
+        w_up_eff=state["w_up_eff"],
+        peer_ctx=state["peer_ctx"],
+        mlp_num_blocks=mlp_num_blocks,
+        mlp_reset=mlp_reset,
+        mlp_ares_eps=mlp_ares_eps,
+        post_attn_ln_eps=post_attn_ln_eps,
+        shard_start=shard_start,
+        norm_eps=state["norm_eps"],
+        routed_scaling_factor=state["routed_scaling_factor"],
+        act_mode=state.get("persist_act_mode", "a8w4"),
+        shard_front=state.get("shard_front", False),
+        next_ares_norm_w=next_ares_norm_w,
+        next_ares_qk_w=next_ares_qk_w,
+        next_out_norm_w=next_out_norm_w,
+        next_num_blocks=next_num_blocks,
+        next_block_write_idx=next_block_write_idx,
+        next_ares_eps=next_ares_eps,
+        next_out_eps=next_out_eps,
+    )
+
+
+def _kimi_k3_stageb_k2_post_fake(
+    core: torch.Tensor,
+    w_o: torch.Tensor,
+    prefix_sum: torch.Tensor,
+    block_residual: torch.Tensor,
+    mlp_ares_norm_w: torch.Tensor,
+    mlp_ares_qk_w: torch.Tensor,
+    post_attn_ln_w: torch.Tensor,
+    next_ares_norm_w: torch.Tensor | None,
+    next_ares_qk_w: torch.Tensor | None,
+    next_out_norm_w: torch.Tensor | None,
+    layer_name: LayerNameType,
+    mlp_num_blocks: int,
+    mlp_reset: bool,
+    mlp_ares_eps: float,
+    post_attn_ln_eps: float,
+    next_num_blocks: int,
+    next_block_write_idx: int,
+    next_ares_eps: float,
+    next_out_eps: float,
+) -> torch.Tensor:
+    return torch.empty_like(prefix_sum)
+
+
+direct_register_custom_op(
+    op_name="kimi_k3_stageb_k2_post",
+    op_func=_kimi_k3_stageb_k2_post_op,
+    mutates_args=["prefix_sum", "block_residual"],
+    fake_impl=_kimi_k3_stageb_k2_post_fake,
     tags=(torch.Tag.needs_fixed_stride_order,),
 )

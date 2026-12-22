@@ -12,6 +12,7 @@ from __future__ import annotations
 import torch
 
 from vllm.config import VllmConfig
+from vllm.distributed import tensor_model_parallel_all_gather
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.attention import get_attention_context
@@ -403,10 +404,31 @@ class MonoQwen3DSparkForCausalLM(Qwen3DSparkForCausalLM):
             return False
         num_sample = num_reqs * n_spec
         hidden = head_hidden[speculator.sample_indices[:num_sample]]
-        base_logits = self.compute_draft_logits(hidden)
+        # Keep the collective's rank-major buffer for the sampled TP4 shapes.
+        # Only bypass the post-gather vocabulary slice for an unpadded head.
+        processor = self.logits_processor
+        rank_major = (
+            2 <= num_reqs <= 8
+            and n_spec in (4, 5, 7)
+            and cache is not None
+            and vocab == 163840
+            and self.lm_head.tp_size == 4
+            and self.lm_head.num_embeddings_per_partition * 4 == vocab
+            and processor.use_all_gather
+            and processor.org_vocab_size == vocab
+            and not processor.logits_as_input
+            and processor.soft_cap is None
+            and processor.head_dtype in (None, torch.bfloat16)
+        )
+        base_tp = 4 if rank_major else 1
+        if rank_major:
+            local_logits = self.compute_draft_logits_local(hidden)
+            base_logits = tensor_model_parallel_all_gather(local_logits, dim=0)
+        else:
+            base_logits = self.compute_draft_logits(hidden)
         if base_logits.dtype != torch.bfloat16 or base_logits.shape != (
-            num_sample,
-            vocab,
+            num_sample * base_tp,
+            vocab // base_tp,
         ):
             return False
         mono.markov(
@@ -423,5 +445,6 @@ class MonoQwen3DSparkForCausalLM(Qwen3DSparkForCausalLM):
             None if cache is None else cache.values,
             num_reqs,
             n_spec,
+            base_tp=base_tp,
         )
         return True

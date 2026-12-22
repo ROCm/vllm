@@ -345,9 +345,30 @@ class KimiK3MultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             and llama_4_scaling is None
             and isinstance(hidden_states, torch.Tensor)
         ):
-            mono_out = self._dsa_mono.forward(hidden_states)
+            o_proj_w = None
+            if (
+                not skip_o_proj
+                and getattr(self.o_proj, "input_is_parallel", True)
+                and self.o_proj.bias is None
+                and isinstance(self.o_proj.quant_method, UnquantizedLinearMethod)
+                and self.o_proj.weight.dtype == torch.bfloat16
+                and self.o_proj.weight.shape == (7168, self.num_heads * self.v_head_dim)
+                and self.o_proj.weight.is_contiguous()
+            ):
+                o_proj_w = self.o_proj.weight
+            mono_out, o_proj_fused = self._dsa_mono.forward_decode(
+                hidden_states, o_proj_weight=o_proj_w
+            )
             if mono_out is not None:  # decode-only step: gate already applied
-                return mono_out if skip_o_proj else self.o_proj(mono_out)[0]
+                if skip_o_proj:
+                    return mono_out
+                if o_proj_fused:
+                    if self.o_proj.reduce_results and self.o_proj.tp_size > 1:
+                        from vllm.distributed import tensor_model_parallel_all_reduce
+
+                        mono_out = tensor_model_parallel_all_reduce(mono_out)
+                    return mono_out
+                return self.o_proj(mono_out)[0]
 
         if self.q_lora_rank is not None:
             assert self.fused_qkv_a_proj is not None, (
