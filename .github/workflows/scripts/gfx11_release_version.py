@@ -5,7 +5,7 @@
 
     python gfx11_release_version.py --tag gfx11-v0.30.1rc1 \
         --constraints constraints.txt
-    # -> 0.30.1rc1+gfx11.rocm103  (torch==2.13.0+rocm10.3.0a20261202)
+    # -> 0.30.1rc1+gfx11.rocm10.3  (torch==2.13.0+rocm10.3.0a20261202)
 
 The tag carries the public version; the ROCm major.minor comes from the
 torch the wheel was built against, so it is never typed by hand.
@@ -46,25 +46,19 @@ def release_version(tag: str, constraints: str) -> str:
 
 
 def rocm_label(constraints: str) -> str:
-    """torch==2.13.0+rocm10.3.0a20261202 -> rocm103"""
+    """torch==2.13.0+rocm10.3.0a20261202 -> rocm10.3"""
     for line in constraints.splitlines():
         if line.startswith("torch=="):
             local = Version(line.removeprefix("torch==")).local or ""
-            # PEP 440 orders alphanumeric local segments as strings, so the
-            # label only sorts correctly while major is 2 digits and minor 1
-            # (10.10 -> rocm1010 would sort below 10.2 -> rocm102).
+            # Dotted keeps the minor a numeric local segment; a fused rocm1010
+            # would sort below rocm102 because PEP 440 compares it as a string.
             major, minor, *_ = local.removeprefix("rocm").split(".") + [""]
-            if not (
-                local.startswith("rocm")
-                and len(major) == 2
-                and len(minor) == 1
-                and (major + minor).isdigit()
-            ):
+            if not (local.startswith("rocm") and major.isdigit() and minor.isdigit()):
                 raise ValueError(
-                    f"torch pin {line!r}: expected +rocm<XX>.<Y>.<...> local version"
+                    f"torch pin {line!r}: expected +rocm<X>.<Y>.<...> local version"
                 )
-            return f"rocm{major}{minor}"
-    raise ValueError("no torch==<ver>+rocm<XX>.<Y>.<...> pin in constraints")
+            return f"rocm{major}.{minor}"
+    raise ValueError("no torch==<ver>+rocm<X>.<Y>.<...> pin in constraints")
 
 
 def main() -> None:
