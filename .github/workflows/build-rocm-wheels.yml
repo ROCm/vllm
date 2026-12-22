@@ -29,13 +29,13 @@ concurrency:
 env:
   PYTORCH_INDEX_URL: ${{ github.event.inputs.pytorch_index || 'https://nightly.repo.amd.com/rocm/whl-next' }}
   PYTORCH_ROCM_ARCH: ${{ github.event.inputs.rocm_arch || 'gfx1103;gfx1150;gfx1151' }}
-  CI_IMAGE: ghcr.io/rocm/vllm/gfx11-ci:latest
+  CI_IMAGE: ghcr.io/rocm/vllm/gfx11-ci@sha256:ce006799af7b0f8011cf82f3a6a86b1833b38647409f31a3dadb9823730d00a4
 
 jobs:
   build-wheel:
     runs-on: ubuntu-latest
     container:
-      image: ghcr.io/rocm/vllm/gfx11-ci:latest
+      image: ghcr.io/rocm/vllm/gfx11-ci@sha256:ce006799af7b0f8011cf82f3a6a86b1833b38647409f31a3dadb9823730d00a4
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
@@ -207,7 +207,7 @@ jobs:
     with:
       test_name: correctness
       runs_on: linux-strix-halo-gpu-rocm-oem
-      ci_image: ghcr.io/rocm/vllm/gfx11-ci:latest
+      ci_image: ghcr.io/rocm/vllm/gfx11-ci@sha256:ce006799af7b0f8011cf82f3a6a86b1833b38647409f31a3dadb9823730d00a4
       combined_test_timeout_minutes: 15
       per_test_timeout_seconds: 300
       pytorch_index: ${{ github.event.inputs.pytorch_index || 'https://nightly.repo.amd.com/rocm/whl-next' }}
@@ -232,7 +232,7 @@ jobs:
     with:
       test_name: performance
       runs_on: linux-strix-halo-gpu-rocm-noneng
-      ci_image: ghcr.io/rocm/vllm/gfx11-ci:latest
+      ci_image: ghcr.io/rocm/vllm/gfx11-ci@sha256:ce006799af7b0f8011cf82f3a6a86b1833b38647409f31a3dadb9823730d00a4
       combined_test_timeout_minutes: 20
       per_test_timeout_seconds: 900
       pytorch_index: ${{ github.event.inputs.pytorch_index || 'https://nightly.repo.amd.com/rocm/whl-next' }}

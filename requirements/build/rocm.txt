@@ -8,7 +8,7 @@
 # https://rocm.docs.amd.com/projects/ai-ecosystem/en/latest/frameworks/pytorch/install.html
 #
 --extra-index-url https://stable.repo.amd.com/rocm/whl-next/
-torch==2.13.0
+torch==2.13.0+rocm10.3.0a20261202
 torchvision==0.28.0
 torchaudio==2.11.0.2
 triton
