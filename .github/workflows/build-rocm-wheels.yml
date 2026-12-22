@@ -19,7 +19,7 @@ on:
         default: 'gfx1103;gfx1150;gfx1151'
         required: false
       release_tag:
-        description: 'Dry run: version the wheel as this release tag (e.g. gfx11-v0.30.1rc1) without publishing'
+        description: 'Dry run without publishing: an RC tag (e.g. gfx11-v0.30.1rc1) builds a wheel with its version; a final tag (e.g. gfx11-v0.30.1) promotes that RC''s wheel'
         required: false
 
 concurrency:
@@ -33,6 +33,10 @@ env:
 
 jobs:
   build-wheel:
+    # Final release tags are promoted from their RC by promote-gfx11-release.
+    if: >-
+      !(github.event_name == 'push' && github.ref_type == 'tag' && !contains(github.ref_name, 'rc'))
+      && !(github.event.inputs.release_tag != '' && !contains(github.event.inputs.release_tag, 'rc'))
     runs-on: ubuntu-latest
     container:
       image: ghcr.io/rocm/vllm/gfx11-ci:latest
@@ -132,14 +136,9 @@ jobs:
           if ! git merge-base --is-ancestor HEAD "origin/$BRANCH" 2>/dev/null; then
             fail "$RELEASE_TAG is not on $BRANCH"
           fi
-          # Rebuilding an approved RC as the final must resolve the same torch.
+          # Every RC of a release must build against the torch its notes pin.
           if ! grep -qE '^torch==[^[:space:]]+\+rocm' requirements/build/rocm.txt; then
             fail "requirements/build/rocm.txt must pin torch to an exact +rocm build"
-          fi
-          # A final release must promote the exact commit QA approved as an RC.
-          if [[ ! "$PUBLIC" =~ rc[0-9]+$ ]] &&
-            [ -z "$(git tag --points-at HEAD --list "${RELEASE_TAG}rc*")" ]; then
-            fail "no ${RELEASE_TAG}rc* tag on this commit"
           fi
           echo "Release version: $VERSION"
           echo "VLLM_VERSION_OVERRIDE=$VERSION" >> "$GITHUB_ENV"
@@ -342,7 +341,7 @@ jobs:
             --package vllm \
             --wheel-dir dist/
 
-  # Release tags (gfx11-v*), after correctness tests pass. frameworks-nightlies
+  # RC tags (gfx11-v*rc*), after correctness tests pass. frameworks-nightlies
   # only: cloudfront is being retired.
   publish-gfx11-release:
     runs-on: ubuntu-latest
@@ -395,4 +394,92 @@ jobs:
             echo '```'
             cat dist/constraints.txt
             echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # Final release tags (gfx11-v* without rc) ship the approved RC's wheel with
+  # only its version rewritten, so the binaries are the ones QA tested; a
+  # rebuild can produce different GPU code. A release_tag dispatch is a dry
+  # run: the guards only warn and nothing is published.
+  promote-gfx11-release:
+    if: >-
+      (github.event_name == 'push' && github.ref_type == 'tag' && !contains(github.ref_name, 'rc')
+        && github.repository_owner == 'ROCm')
+      || (github.event.inputs.release_tag != '' && !contains(github.event.inputs.release_tag, 'rc'))
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || github.event.inputs.release_tag }}
+      DRY_RUN: ${{ github.event_name != 'push' }}
+      INDEX_URL: https://rocm.frameworks-nightlies.amd.com/whl-multi-arch-staging/vllm-gfx11-dev/
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Find the approved RC
+        id: rc
+        run: |
+          BRANCH="gfx11-release/v$(echo "${RELEASE_TAG#gfx11-v}" | cut -d. -f1-3)"
+          if ! git merge-base --is-ancestor HEAD "origin/$BRANCH" 2>/dev/null; then
+            if [ "$DRY_RUN" = true ]; then
+              echo "::warning::$RELEASE_TAG is not on $BRANCH"
+            else
+              echo "::error::$RELEASE_TAG is not on $BRANCH"
+              exit 1
+            fi
+          fi
+          # QA approves an RC; the final tag goes on that RC's commit.
+          RC_TAG=$(git tag --points-at HEAD --list "${RELEASE_TAG}rc*" | sort -V | tail -1)
+          if [ -z "$RC_TAG" ]; then
+            echo "::error::no ${RELEASE_TAG}rc* tag on this commit"
+            exit 1
+          fi
+          echo "Promoting $RC_TAG"
+          echo "rc_tag=$RC_TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Promote RC wheel
+        run: |
+          pip install packaging
+          python .github/workflows/scripts/gfx11_promote_package.py promote \
+            --tag "$RELEASE_TAG" --rc-tag "${{ steps.rc.outputs.rc_tag }}" \
+            --index-url "$INDEX_URL" --out-dir dist/
+          # pip rejects a wheel whose filename and metadata disagree.
+          pip install --no-deps --no-compile --target "$RUNNER_TEMP/promoted" dist/*.whl
+
+      - name: Configure AWS credentials via OIDC
+        if: env.DRY_RUN != 'true'
+        uses: aws-actions/configure-aws-credentials@8df5847569e6427dd6c4fb1cf565c83acfa8afa7 # v6.0.0
+        with:
+          role-to-assume: arn:aws:iam::661452401056:role/framework-vllm-nightlies
+          aws-region: us-east-1
+
+      - name: Publish release wheel
+        if: env.DRY_RUN != 'true'
+        run: |
+          pip install boto3
+          python .github/workflows/scripts/upload_wheel_s3.py \
+            --bucket framework-whls-nightlies \
+            --index-prefix whl-multi-arch-staging/vllm-gfx11-dev \
+            --package vllm \
+            --wheel-dir dist/ \
+            --no-overwrite
+
+      - name: Summary
+        run: |
+          WHEEL_NAME=$(find dist -name '*.whl' -printf '%f\n' | head -1)
+          VERSION=$(echo "$WHEEL_NAME" | cut -d- -f2)
+          {
+            if [ "$DRY_RUN" = true ]; then echo "**Dry run: not published.**"; echo ""; fi
+            echo "## Release wheel \`${VERSION}\`"
+            echo ""
+            echo "**Wheel**: \`${WHEEL_NAME}\`"
+            echo ""
+            echo "**Index**: [\`${INDEX_URL}\`](${INDEX_URL})"
+            echo ""
+            echo "Promoted from \`${{ steps.rc.outputs.rc_tag }}\`: same files apart from the version. Pin the same torch/ROCm stack as that RC."
           } >> "$GITHUB_STEP_SUMMARY"
