@@ -50,11 +50,21 @@ def rocm_label(constraints: str) -> str:
     for line in constraints.splitlines():
         if line.startswith("torch=="):
             local = Version(line.removeprefix("torch==")).local or ""
-            major, _, rest = local.removeprefix("rocm").partition(".")
-            minor = rest.partition(".")[0]
-            if local.startswith("rocm") and major.isdigit() and minor.isdigit():
-                return f"rocm{major}{minor}"
-    raise ValueError("no torch==<ver>+rocm<X>.<Y>.<...> pin in constraints")
+            # PEP 440 orders alphanumeric local segments as strings, so the
+            # label only sorts correctly while major is 2 digits and minor 1
+            # (10.10 -> rocm1010 would sort below 10.2 -> rocm102).
+            major, minor, *_ = local.removeprefix("rocm").split(".") + [""]
+            if not (
+                local.startswith("rocm")
+                and len(major) == 2
+                and len(minor) == 1
+                and (major + minor).isdigit()
+            ):
+                raise ValueError(
+                    f"torch pin {line!r}: expected +rocm<XX>.<Y>.<...> local version"
+                )
+            return f"rocm{major}{minor}"
+    raise ValueError("no torch==<ver>+rocm<XX>.<Y>.<...> pin in constraints")
 
 
 def main() -> None:
