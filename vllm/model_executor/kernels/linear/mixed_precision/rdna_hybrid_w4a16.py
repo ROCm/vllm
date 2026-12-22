@@ -8,8 +8,8 @@ Routes based on the activation shape:
   M >= MIN_DENSE_M[dtype]:  dense GEMM on a cached dequantized copy, when
       `KernelConfig.rdna_hybrid_w4a16_prefill_dequant` is "enable"
   otherwise: Triton W4A16 fused dequant GEMM; on gfx12, symmetric layers use a
-      variant that applies the scale and zero point once per K tile for the
-      tuned decode shapes and for M > 128
+      variant that applies the scale and zero point once per K tile for
+      M <= 32 and M > 128
 
 Stores the weights ONCE as int8 [N, K//2] (ExLlama shuffle packed). Both
 paths read this single buffer: the HIP skinny kernel uses it directly, and
@@ -343,6 +343,7 @@ def _triton_w4a16_skinny_fmt_sym_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    K_ROT: tl.constexpr,
 ):
     """Symmetric W4A16 GEMM with the scale and zero point applied once per
     (row, K tile) after the dot instead of per weight element.
@@ -356,6 +357,9 @@ def _triton_w4a16_skinny_fmt_sym_kernel(
 
     With SPLIT_K > 1 each split publishes its fp32 partial tile to ws_ptr and
     the last split to arrive sums them in split order and writes the output.
+
+    With K_ROT each N tile starts its K loop at a different K tile, so that
+    concurrent programs do not all read the same weight column.
     """
     pid_m = tl.program_id(0)
     pid_n = tl.program_id(1)
@@ -375,7 +379,10 @@ def _triton_w4a16_skinny_fmt_sym_kernel(
 
     accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     for k_it in range(0, iters_per_split):
-        k_start = pid_k * iters_per_split + k_it
+        if K_ROT:
+            k_start = pid_k * iters_per_split + (k_it + pid_n * 5) % iters_per_split
+        else:
+            k_start = pid_k * iters_per_split + k_it
         offs_k = k_start * BLOCK_K + tl.arange(0, BLOCK_K)
         offs_k8 = k_start * (BLOCK_K // 8) + tl.arange(0, BLOCK_K // 8)
         a_ptrs = a_ptr + offs_m[:, None] * stride_am + offs_k[None, :]
@@ -612,51 +619,6 @@ def _select_skinny_gfx1151_config(
     return block_m, block_n, block_k, num_warps, num_stages, packed_dequant
 
 
-# Symmetric gfx12 kernel configs, (BLOCK_M, BLOCK_N, SPLIT_K, num_stages), for
-# decode-sized batches: (K, N) -> (config for M <= 16, config for 16 < M <= 32).
-# Swept on gfx1201 (Radeon AI PRO R9700) in bf16 at group size 128 over every
-# (BLOCK_M, BLOCK_N, SPLIT_K, num_stages) in {16, 32} x {16, 32, 64, 128} x
-# {1, 2, 4} x {1, 2}. An entry is kept only where it beats the generic kernel by
-# >= 5% at both M values swept per bucket (8 and 16, 24 and 32); other shapes
-# and None buckets keep the generic kernel. No single rule fits: wide tiles win
-# on some shapes and lose 1.5x on others. Re-run
-# benchmarks/kernels/benchmark_rdna_hybrid_w4a16_gemm.py after edits.
-_GFX12_SYM_DECODE_CONFIGS: dict[
-    tuple[int, int],
-    tuple[tuple[int, int, int, int] | None, tuple[int, int, int, int] | None],
-] = {
-    # Qwen3.8-27B
-    (5120, 14336): ((16, 128, 2, 2), (32, 128, 2, 2)),  # qkv_proj
-    (5120, 16384): ((16, 128, 2, 2), (32, 128, 2, 2)),  # in_proj_qkvz
-    (5120, 34816): ((16, 128, 1, 2), (32, 128, 1, 2)),  # gate_up_proj
-    (6144, 5120): ((16, 128, 2, 2), (32, 128, 2, 1)),  # o_proj, out_proj
-    (17408, 5120): ((32, 16, 1, 1), (32, 16, 1, 1)),  # down_proj
-    # Qwen3-14B
-    (5120, 7168): ((32, 16, 1, 1), (32, 16, 1, 1)),  # qkv_proj
-    (5120, 5120): ((32, 16, 1, 1), (32, 16, 1, 1)),  # o_proj
-    # Qwen3-8B, Llama-3.1-8B
-    (4096, 6144): ((16, 64, 4, 2), (32, 64, 4, 1)),  # qkv_proj
-    (4096, 4096): ((16, 64, 4, 2), (32, 64, 4, 2)),  # o_proj
-    (4096, 24576): ((16, 16, 2, 1), (32, 16, 1, 1)),  # gate_up_proj
-    (4096, 28672): ((16, 16, 2, 1), (32, 16, 1, 1)),  # gate_up_proj
-    (12288, 4096): ((16, 128, 4, 1), (32, 64, 4, 2)),  # down_proj
-    (14336, 4096): ((16, 64, 4, 2), (32, 32, 2, 2)),  # down_proj
-    # Qwen3-4B
-    (2560, 3840): (None, (32, 16, 1, 2)),  # qkv_proj
-    (2560, 2560): ((16, 32, 2, 1), (32, 32, 2, 1)),  # o_proj
-    (2560, 19456): ((32, 16, 1, 1), (32, 16, 1, 1)),  # gate_up_proj
-    (9728, 2560): ((32, 16, 1, 1), (32, 16, 1, 1)),  # down_proj
-    # Mistral-Small-24B
-    (5120, 6144): (None, (32, 16, 1, 1)),  # qkv_proj
-    (4096, 5120): ((16, 64, 4, 1), (32, 64, 4, 1)),  # o_proj
-    (5120, 65536): ((16, 128, 1, 2), (32, 128, 1, 2)),  # gate_up_proj
-    (32768, 5120): ((16, 16, 4, 1), (32, 16, 4, 1)),  # down_proj
-    # Llama-3.3-70B, tensor parallel 2
-    (8192, 5120): ((32, 16, 4, 1), (32, 16, 4, 1)),  # qkv_proj
-    (4096, 8192): ((16, 128, 4, 2), (32, 16, 2, 1)),  # o_proj
-    (8192, 28672): ((32, 32, 4, 1), (32, 32, 4, 1)),  # gate_up_proj
-    (14336, 8192): ((32, 64, 2, 2), (32, 64, 2, 2)),  # down_proj
-}
 # From this M on the symmetric kernel beats the generic one on every swept
 # shape (1.1-1.9x); between 33 and 128 rows it does not on all of them.
 _GFX12_SYM_PREFILL_MIN_M = 129
@@ -666,16 +628,26 @@ _SPLITK_BUFS: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = {}
 
 def _gfx12_sym_config(
     M: int, N: int, K: int, group_size: int, has_zp: bool
-) -> tuple[int, int, int, int] | None:
-    """(BLOCK_M, BLOCK_N, SPLIT_K, num_stages) of the symmetric gfx12 kernel
-    for this GEMM, or None to keep the generic kernel."""
-    if has_zp or group_size < 128 or not _on_gfx12x():
+) -> tuple[tuple[int, int, int, int], bool] | None:
+    """((BLOCK_M, BLOCK_N, SPLIT_K, num_stages), k_rot) of the symmetric gfx12
+    kernel for this GEMM, or None to keep the generic kernel."""
+    # The kernel applies one scale per 128-wide K tile, so tiles must not
+    # straddle groups.
+    if has_zp or group_size % 128 or not _on_gfx12x():
         return None
     if M <= 32:
-        configs = _GFX12_SYM_DECODE_CONFIGS.get((K, N))
-        return None if configs is None else configs[M > 16]
+        block_m = 16 if M <= 16 else 32
+        block_n = 64
+        tiles = triton.cdiv(M, block_m) * triton.cdiv(N, block_n)
+        # About 160 programs per launch, at most 4 splits, at least 8 K tiles
+        # each.
+        split_k = max(min(160 // tiles, 4, K // 128 // 8), 1)
+        # At these packed row strides the rows of a tile alias in memory, and
+        # without rotation all programs would hit the same column together.
+        k_rot = (K // 2) % _WEIGHT_CLIFF_BYTES == 0
+        return (block_m, block_n, split_k, 2), k_rot
     if M >= _GFX12_SYM_PREFILL_MIN_M:
-        return _GFX12_SYM_PREFILL_CONFIG
+        return _GFX12_SYM_PREFILL_CONFIG, False
     return None
 
 
@@ -705,6 +677,7 @@ def _gfx12_sym_gemm(
     group_size: int,
     zp_bias: int,
     config: tuple[int, int, int, int],
+    k_rot: bool = False,
 ) -> torch.Tensor:
     """Symmetric W4A16 GEMM on gfx12 with the deferred scale and zero point.
 
@@ -756,6 +729,7 @@ def _gfx12_sym_gemm(
         BLOCK_M=BLOCK_M,
         BLOCK_N=BLOCK_N,
         BLOCK_K=BLOCK_K,
+        K_ROT=k_rot,
         num_warps=4,
         num_stages=num_stages,
         **extra_kwargs,
@@ -833,7 +807,10 @@ def triton_w4a16_skinny_fmt_gemm(
 
     sym_config = _gfx12_sym_config(M, N, K, group_size, has_zp)
     if sym_config is not None:
-        return _gfx12_sym_gemm(a, b_q, scales, c, group_size, zp_bias, sym_config)
+        config, k_rot = sym_config
+        return _gfx12_sym_gemm(
+            a, b_q, scales, c, group_size, zp_bias, config, k_rot=k_rot
+        )
 
     # num_stages stays None unless the tile table sets it, so the generic
     # heuristics fall back to Triton's default pipeline depth.

@@ -367,11 +367,14 @@ def test_triton_prefill_gemm_matches_reference(dtype, zp_mode, M, K, N, G):
 @pytest.mark.parametrize(
     "M,K,N",
     [
-        (3, 17408, 5120),  # 16-col tile
-        (6, 5120, 14336),  # split-K 2, 16-row tile, uneven M
-        (12, 4096, 4096),  # split-K 4
-        (24, 6144, 5120),  # split-K 2, 32-row tile
-        (17, 4096, 6144),  # split-K 4, 64-col tile
+        (3, 17408, 5120),  # split-K 2
+        (6, 5120, 14336),  # no split-K, uneven M
+        (12, 4096, 4096),  # split-K 2, rotated K
+        (12, 8192, 2560),  # split-K 4, rotated K
+        (12, 9728, 2560),  # split-K 4
+        (24, 3072, 3072),  # split-K 3, 32-row tile
+        (17, 4096, 6144),  # rotated K without split-K
+        (16, 5120, 1000),  # split-K 4, uneven N
         (32, 2560, 19456),
         (129, 5120, 6144),  # precomputed row sums, uneven M
         (1100, 5120, 1000),  # uneven M and N
@@ -397,16 +400,19 @@ def test_gfx12_sym_gemm_matches_reference(dtype, M, K, N):
 @pytest.mark.parametrize(
     "M,K,N,G,has_zp,expected",
     [
-        (16, 5120, 34816, 128, False, (16, 128, 1, 2)),
-        (32, 5120, 34816, 128, False, (32, 128, 1, 2)),
-        (129, 5120, 1000, 128, False, (64, 128, 1, 1)),
-        # An untuned decode shape, or a bucket without a config.
-        (16, 5120, 1000, 128, False, None),
-        (16, 2560, 3840, 128, False, None),
+        (16, 5120, 34816, 128, False, ((16, 64, 1, 2), False)),
+        (32, 5120, 34816, 128, False, ((32, 64, 1, 2), False)),
+        (32, 17408, 5120, 128, False, ((32, 64, 2, 2), False)),
+        (16, 8192, 2560, 128, False, ((16, 64, 4, 2), True)),
+        # Short K limits the split count.
+        (16, 1024, 1024, 128, False, ((16, 64, 1, 2), False)),
+        (129, 5120, 1000, 128, False, ((64, 128, 1, 1), False)),
         # Between 33 and 128 rows the generic kernel is kept.
         (64, 5120, 34816, 128, False, None),
         (128, 5120, 34816, 128, False, None),
-        # Group sizes below 128 and asymmetric layers keep the generic kernel.
+        # Asymmetric layers and group sizes that are not a multiple of 128
+        # keep the generic kernel.
+        (16, 5000, 5120, 5000, False, None),
         (16, 5120, 34816, 64, False, None),
         (256, 5120, 34816, 32, False, None),
         (16, 5120, 34816, 128, True, None),
