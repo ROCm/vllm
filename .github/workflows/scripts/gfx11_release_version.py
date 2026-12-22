@@ -50,15 +50,21 @@ def rocm_label(constraints: str) -> str:
     for line in constraints.splitlines():
         if line.startswith("torch=="):
             local = Version(line.removeprefix("torch==")).local or ""
-            # Dotted keeps the minor a numeric local segment; a fused rocm1010
-            # would sort below rocm102 because PEP 440 compares it as a string.
+            # The major stays inside the alphanumeric "rocmXX" segment, which
+            # PEP 440 compares as a string (rocm9 > rocm10), so it must be 2
+            # digits; the 1-digit minor keeps every label the same rocmXX.Y shape.
             major, minor, *_ = local.removeprefix("rocm").split(".") + [""]
-            if not (local.startswith("rocm") and major.isdigit() and minor.isdigit()):
+            if not (
+                local.startswith("rocm")
+                and len(major) == 2
+                and len(minor) == 1
+                and (major + minor).isdigit()
+            ):
                 raise ValueError(
-                    f"torch pin {line!r}: expected +rocm<X>.<Y>.<...> local version"
+                    f"torch pin {line!r}: expected +rocm<XX>.<Y>.<...> local version"
                 )
             return f"rocm{major}.{minor}"
-    raise ValueError("no torch==<ver>+rocm<X>.<Y>.<...> pin in constraints")
+    raise ValueError("no torch==<ver>+rocm<XX>.<Y>.<...> pin in constraints")
 
 
 def main() -> None:
