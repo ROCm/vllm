@@ -1,5 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Token-sharded Kimi prefill on a shared four-rank TP and DCP group."""
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Token-sharded Kimi prefill on a shared four-rank TP and DCP group.
+
+With k3_sp_prefill and rocm_fused_ar_attn_res enabled, KIMI_SP4_RX=post
+folds attention partials into the MoE input. KIMI_SP4_RX=both also folds
+MoE partials into eligible next-layer attention inputs. Both modes need
+AITER's gfx1250 SP4 kernels. Unset keeps the existing SP4 implementation.
+"""
+
+import os
 
 import torch
 import torch.nn.functional as F
@@ -15,6 +24,7 @@ MAX_ROWS = 8192
 
 class Rows:
     def __init__(self, tp, tokens: int, exchange):
+        self.rx_mode = 0
         self.exchange = exchange
         self.tp = tp
         self.tokens = tokens
@@ -28,6 +38,127 @@ class Rows:
 
     def gather(self, local):
         return self.tp.all_gather(local.contiguous(), dim=0)[: self.tokens]
+
+    def reduce_local(self, partial):
+        from aiter.ops.triton.fusions.sp4_attn_res import sp4_reduce_local
+
+        return sp4_reduce_local(partial.contiguous(), self.exchange)
+
+
+class _Pending:
+    """One full partial. No exchange buffer slot is live across layers."""
+
+    def __init__(self, partial):
+        self.partial = partial
+
+    def take(self):
+        partial, self.partial = self.partial, None
+        if partial is None:
+            raise RuntimeError("Repeated SP4 receive")
+        return partial.contiguous()
+
+
+def _receive_site(lin, layer):
+    return (
+        not layer.is_block_write_layer
+        and isinstance(layer.mlp, lin.KimiMoE)
+        and 2 <= layer.prev_valid_blocks <= 8
+    )
+
+
+def _publish_res(
+    rows, h, residual, proj, norm, depth, *, delta, output_norm, block_write_idx=-1
+):
+    from aiter.ops.triton.fusions.sp4_attn_res import sp4_attn_res
+
+    partial = None
+    if isinstance(delta, _Pending):
+        partial, delta = delta.take(), None
+    return sp4_attn_res(
+        h,
+        residual,
+        norm.weight,
+        proj.weight.squeeze(0),
+        output_norm.weight,
+        depth,
+        norm.variance_epsilon,
+        output_norm.variance_epsilon,
+        exchange=rows.exchange,
+        tokens=rows.tokens,
+        partial=partial,
+        delta=delta,
+        block_write_idx=block_write_idx,
+    )
+
+
+def _ordered_layer(rows, lin, layer, positions, h, residual, delta, *, defer=False):
+    write = layer.is_block_write_layer
+    inputs = _publish_res(
+        rows,
+        h,
+        residual,
+        layer.self_attention_res_proj,
+        layer.self_attention_res_norm,
+        layer.prev_valid_blocks,
+        delta=delta,
+        output_norm=layer.input_layernorm,
+        block_write_idx=layer.block_write_idx if write else -1,
+    )
+    att = layer._run_self_attn(positions, inputs)
+    if _receive_site(lin, layer):
+        delta = _Pending(att)
+    else:
+        att_local = rows.reduce_local(att)
+        if write:
+            h, delta = att_local, None
+        else:
+            delta = att_local
+    if isinstance(layer.mlp, lin.KimiMoE):
+        # Keep the original full-token projection and routing shapes. The MoE
+        # joins shared-expert readers before the next exchange reuses this view.
+        shared = _publish_res(
+            rows,
+            h,
+            residual,
+            layer.mlp_res_proj,
+            layer.mlp_res_norm,
+            layer.prev_valid_blocks + int(write),
+            delta=delta,
+            output_norm=layer.post_attention_layernorm,
+        )
+        out = layer.mlp(shared)
+        return h, _Pending(out) if defer else rows.reduce_local(out)
+    y = lin._apply_attn_res(
+        h,
+        residual,
+        layer.mlp_res_proj,
+        layer.mlp_res_norm,
+        layer.prev_valid_blocks + int(write),
+        delta=delta,
+        output_norm=layer.post_attention_layernorm,
+    )
+    out = layer.mlp(rows.gather(y))
+    return h, rows.local(out)
+
+
+def _can_order(model, lin):
+    try:
+        from aiter.ops.triton.fusions.sp4_attn_res import (
+            sp4_attn_res,
+            sp4_reduce_local,
+        )
+    except ImportError:
+        return False
+    return (
+        callable(sp4_attn_res)
+        and callable(sp4_reduce_local)
+        and cdiv(model.end_layer, model.config.attn_res_block_size) == 8
+        and all(
+            layer.fused_ar_attn_res
+            and (not isinstance(layer.mlp, lin.KimiMoE) or layer.mlp_output_is_partial)
+            for layer in model.layers
+        )
+    )
 
 
 def _moe_inputs(rows, moe, y):
@@ -98,7 +229,10 @@ def _compatible(model, lin, ep):
             return False
         moe = layer.mlp
         if not isinstance(moe, lin.KimiMoE):
-            if not isinstance(moe, lin.KimiMLP) or moe.get_input_quant_key() is not None:
+            if (
+                not isinstance(moe, lin.KimiMLP)
+                or moe.get_input_quant_key() is not None
+            ):
                 return False
             continue
         runner = moe.experts
@@ -149,6 +283,28 @@ class SPPrefill:
             raise ValueError("Unsupported Kimi SP4 prefill configuration")
         self.tp = None
         self.exchange = None
+        self._order_ok = {}
+        self._rx_mode = 0
+
+    def _same_reduction(self, rows, device):
+        """Collective first-use check for each active size. Keep sampler RNG intact."""
+        from vllm.models.kimi_k3.amd.specialized_decode.runtime.peer import tp_agree
+
+        if rows.tokens not in self._order_ok:
+            rng = torch.Generator(device=device)
+            rng.manual_seed(5129 + rows.tp.rank_in_group + 4 * rows.tokens)
+            x = torch.randn(
+                (rows.tokens, 7168), dtype=torch.bfloat16, device=device, generator=rng
+            )
+            got = rows.reduce_local(x)
+            ref = rows.local(rows.tp.all_reduce(x))
+            ok = torch.equal(got.view(torch.int16), ref.view(torch.int16))
+            self._order_ok[rows.tokens] = tp_agree(ok, rows.tp.cpu_group)
+            if not self._order_ok[rows.tokens]:
+                logger.warning(
+                    "Using standard SP4 for %d rows after AR mismatch", rows.tokens
+                )
+        return self._order_ok[rows.tokens]
 
     def eligible(self, hidden, positions, intermediate_tensors, step):
         return (
@@ -182,6 +338,13 @@ class SPPrefill:
                 raise RuntimeError("Kimi SP4 rank, weight, or expert layout mismatch")
             from vllm.models.kimi_k3.amd.ops.sp_exchange import Exchange
 
+            # All ranks agree on a single receive mode before any peer writes.
+            mode = os.getenv("KIMI_SP4_RX", "")
+            if tp_agree(not self.ep and mode in ("post", "both"), tp.cpu_group):
+                if tp_agree(_can_order(model, lin), tp.cpu_group):
+                    self._rx_mode = 2 if tp_agree(mode == "both", tp.cpu_group) else 1
+                else:
+                    logger.warning_once("Ordered SP4 unavailable, using standard SP4")
             self.exchange = Exchange(tp, hidden.device)
             self.tp = tp
             logger.info_once(
@@ -190,13 +353,28 @@ class SPPrefill:
                 hidden.shape[0],
             )
         rows = Rows(self.tp, hidden.shape[0], self.exchange)
-        h = rows.local(hidden)
+        if self._rx_mode and self._same_reduction(rows, hidden.device):
+            rows.rx_mode = self._rx_mode
+        h = rows.local(hidden).contiguous()
         nblocks = cdiv(model.end_layer, model.config.attn_res_block_size)
         residual = model._new_block_residual(h, nblocks)
         delta = None
         aux = model._maybe_add_hidden_state([], model.start_layer, hidden, None)
         for idx, layer in enumerate(model.layers):
-            h, delta = _layer(rows, lin, layer, positions, h, residual, delta)
+            if rows.rx_mode:
+                # Block writes, auxiliary captures and the final output all
+                # require the materialized delta before advancing.
+                defer = (
+                    rows.rx_mode == 2
+                    and idx + 1 < len(model.layers)
+                    and idx + 1 not in model.aux_hidden_state_layers
+                    and _receive_site(lin, model.layers[idx + 1])
+                )
+                h, delta = _ordered_layer(
+                    rows, lin, layer, positions, h, residual, delta, defer=defer
+                )
+            else:
+                h, delta = _layer(rows, lin, layer, positions, h, residual, delta)
             if idx + 1 in model.aux_hidden_state_layers:
                 model._maybe_add_hidden_state(
                     aux, idx + 1, rows.gather(h + delta), residual
