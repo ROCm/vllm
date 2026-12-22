@@ -7,6 +7,10 @@ Production upload (PEP 503 index):
     python upload_wheel_s3.py --bucket BUCKET --package vllm --wheel-dir dist/ \
         --index-prefix whl-multi-arch-staging/vllm-gfx11-dev
 
+Release upload (fails instead of replacing a published wheel):
+    python upload_wheel_s3.py --bucket BUCKET --package vllm --wheel-dir dist/ \
+        --index-prefix whl-multi-arch-staging/vllm-gfx11-dev --no-overwrite
+
 Staging upload (per-run, for testing PR builds):
     python upload_wheel_s3.py --bucket BUCKET --package vllm --wheel-dir dist/ \
         --staging-run-id 28383971650
@@ -30,9 +34,11 @@ on the AMD frameworks buckets), never by this script.
 import argparse
 import glob
 import os
+import sys
 from datetime import UTC, datetime, timedelta
 
 import boto3
+from botocore.exceptions import ClientError
 
 
 def upload_wheels(
@@ -42,6 +48,7 @@ def upload_wheels(
     wheel_dir: str,
     staging_run_id: str = None,
     index_prefix: str = "simple",
+    no_overwrite: bool = False,
 ) -> None:
     wheel_names = []
     # An empty prefix would key the wheel at /<package>/, which S3 accepts
@@ -55,12 +62,30 @@ def upload_wheels(
         else:
             key = f"{index_root}{package}/{name}"
         print(f"Uploading {key}")
-        s3.upload_file(
-            whl,
-            bucket,
-            key,
-            ExtraArgs={"ContentType": "application/zip"},
-        )
+        if no_overwrite:
+            # Conditional PUT: atomic, and needs no s3:GetObject/ListBucket
+            # (without ListBucket a HEAD on a missing key is a 403, not 404).
+            # The managed upload_file() does not pass IfNoneMatch through.
+            try:
+                with open(whl, "rb") as f:
+                    s3.put_object(
+                        Bucket=bucket,
+                        Key=key,
+                        Body=f,
+                        ContentType="application/zip",
+                        IfNoneMatch="*",
+                    )
+            except ClientError as e:
+                if e.response["Error"]["Code"] != "PreconditionFailed":
+                    raise
+                sys.exit(f"{key} is already published; release a new version")
+        else:
+            s3.upload_file(
+                whl,
+                bucket,
+                key,
+                ExtraArgs={"ContentType": "application/zip"},
+            )
         wheel_names.append(name)
 
     if staging_run_id and wheel_names:
@@ -125,6 +150,11 @@ def main():
         help="Upload to staging/<run-id>/ instead of <index-prefix>/<package>/",
     )
     parser.add_argument(
+        "--no-overwrite",
+        action="store_true",
+        help="Fail if a wheel with the same name is already in the index",
+    )
+    parser.add_argument(
         "--cleanup-staging-days",
         type=int,
         help="Delete staging runs older than this many days",
@@ -149,6 +179,7 @@ def main():
             args.wheel_dir,
             staging_run_id=args.staging_run_id,
             index_prefix=args.index_prefix,
+            no_overwrite=args.no_overwrite,
         )
 
 
