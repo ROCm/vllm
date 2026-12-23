@@ -7,10 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       rc_tag:
-        description: 'Approved RC tag to promote, not necessarily the newest (e.g. gfx11-v0.30.1rc2)'
-        required: true
-      release_tag:
-        description: 'Release tag on the RC''s commit, pushed beforehand (a dry run only warns if missing); keeps the RC''s X.Y.Z, optionally plus .N (e.g. gfx11-v0.30.1 or gfx11-v0.30.1.1)'
+        description: 'Approved RC tag to promote, not necessarily the newest (e.g. gfx11-v0.30.1rc2). It becomes the next release of its X.Y.Z line (0.30.1, then 0.30.1.1, ...), whose tag must already be pushed on the RC''s commit; a dry run names the tag to push'
         required: true
       dry_run:
         description: 'Run every check and the promotion, but do not publish'
@@ -25,7 +22,6 @@ concurrency:
 
 env:
   RC_TAG: ${{ inputs.rc_tag }}
-  RELEASE_TAG: ${{ inputs.release_tag }}
   DRY_RUN: ${{ inputs.dry_run }}
   INDEX_URL: https://rocm.frameworks-nightlies.amd.com/whl-multi-arch-staging/vllm-gfx11-dev/
 
@@ -44,7 +40,7 @@ jobs:
           fetch-depth: 0
           fetch-tags: true
 
-      - name: Check the RC and release tags
+      - name: Find the release tag
         id: tags
         run: |
           fail() {
@@ -62,6 +58,10 @@ jobs:
           BRANCH="gfx11-release/v$(echo "${RC_VERSION%rc*}" | cut -d. -f1-3)"
           git merge-base --is-ancestor "$RC_SHA" "origin/$BRANCH" ||
             fail "$RC_TAG is not on $BRANCH"
+          pip install packaging
+          RELEASE_TAG=$(python .github/workflows/scripts/gfx11_promote_package.py \
+            next-tag --rc-tag "$RC_TAG" --index-url "$INDEX_URL")
+          echo "RELEASE_TAG=$RELEASE_TAG" >> "$GITHUB_ENV"
           # People push release tags, not CI, so whoever may push gfx11-v*
           # tags decides what gets released.
           if git show-ref --verify --quiet "refs/tags/$RELEASE_TAG"; then
@@ -78,7 +78,6 @@ jobs:
 
       - name: Promote RC wheel
         run: |
-          pip install packaging
           python .github/workflows/scripts/gfx11_promote_package.py promote \
             --tag "$RELEASE_TAG" --rc-tag "$RC_TAG" \
             --index-url "$INDEX_URL" --out-dir dist/

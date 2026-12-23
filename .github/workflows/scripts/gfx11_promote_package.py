@@ -19,6 +19,10 @@ path (ROCm/llvm-project#5813).
     python gfx11_promote_package.py promote --tag gfx11-v0.30.1 \\
         --rc-tag gfx11-v0.30.1rc4 --out-dir dist/ --rc-wheel vllm-0.30.1rc4+...whl
 
+    # Print the release tag gfx11-v0.30.1rc4 would be promoted to
+    python gfx11_promote_package.py next-tag --rc-tag gfx11-v0.30.1rc4 \\
+        --index-url https://rocm.frameworks-nightlies.amd.com/whl-multi-arch-staging/vllm-gfx11-dev/
+
     # List the files whose contents differ between two wheels
     python gfx11_promote_package.py compare a.whl b.whl
 
@@ -44,7 +48,7 @@ import zipfile
 from collections.abc import Iterable
 from pathlib import Path
 
-from gfx11_release_version import parse_tag
+from gfx11_release_version import TAG_PREFIX, parse_tag
 from packaging.utils import parse_wheel_filename
 from packaging.version import Version
 
@@ -286,27 +290,24 @@ def check_release(final: Version, rc: Version) -> None:
         raise ValueError(f"{final} is older than {rc}")
 
 
-def check_next_release(final: Version, published: Iterable[Version]) -> None:
+def next_release(xyz: tuple[int, ...], published: Iterable[Version]) -> Version:
     """Each X.Y.Z line releases X.Y.Z, then X.Y.Z.1, X.Y.Z.2, ... with no gaps;
     other lines (an older line's hotfix, say) are independent."""
     line = [
-        v.release
-        for v in published
-        if not v.is_prerelease and v.release[:3] == final.release[:3]
+        v.release for v in published if not v.is_prerelease and v.release[:3] == xyz
     ]
+    if not line:
+        return Version(".".join(map(str, xyz)))
+    newest = max(line)
+    patch = newest[3] + 1 if len(newest) > 3 else 1
+    return Version(".".join(map(str, (*xyz, patch))))
+
+
+def check_next_release(final: Version, published: Iterable[Version]) -> None:
+    expected = next_release(final.release[:3], published)
     # Compare release tuples: Version treats 0.30.1.0 and 0.30.1 as equal.
-    newest = max(line, default=None)
-    expected = (
-        final.release[:3]
-        if newest is None
-        else (*newest[:3], (newest[3] if len(newest) > 3 else 0) + 1)
-    )
-    if final.release != expected:
-        after = "" if newest is None else f" after {'.'.join(map(str, newest))}"
-        raise ValueError(
-            f"{final} is not the next release: expected "
-            f"{'.'.join(map(str, expected))}{after}"
-        )
+    if final.release != expected.release:
+        raise ValueError(f"{final} is not the next release: expected {expected}")
 
 
 def promote(args: argparse.Namespace) -> None:
@@ -327,6 +328,16 @@ def promote(args: argparse.Namespace) -> None:
                 raise ValueError(f"{rc_path.name} is not a {args.rc_tag} wheel")
             out = promote_wheel(rc, final_public, Path(args.out_dir))
             print(f"Promoted {rc_path.name} -> {out.name}")
+
+
+def next_tag(args: argparse.Namespace) -> None:
+    rc_public = parse_tag(args.rc_tag)
+    wheels = index_wheels(args.index_url)
+    final = next_release(
+        rc_public.release[:3], {wheel_public_version(w) for w in wheels}
+    )
+    check_release(final, rc_public)
+    print(f"{TAG_PREFIX}{final}")
 
 
 def compare(args: argparse.Namespace) -> None:
@@ -360,6 +371,11 @@ def main() -> None:
     source.add_argument("--rc-wheel", nargs="+", help="Local RC wheel(s)")
     p.add_argument("--out-dir", required=True, help="Where to write final wheels")
     p.set_defaults(func=promote)
+
+    n = sub.add_parser("next-tag", help="Print the release tag an RC promotes to")
+    n.add_argument("--rc-tag", required=True, help="RC tag, e.g. gfx11-v0.30.1rc2")
+    n.add_argument("--index-url", required=True, help="PEP 503 index of releases")
+    n.set_defaults(func=next_tag)
 
     c = sub.add_parser(
         "compare",
