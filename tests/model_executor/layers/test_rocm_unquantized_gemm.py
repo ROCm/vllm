@@ -249,6 +249,85 @@ def test_maybe_pad_weight_avoid_cache_aliasing_skips(monkeypatch, weight):
     )
 
 
+def test_pad_activation_avoid_cache_aliasing_pads_large_k(monkeypatch):
+    # Mistral-Small-24B down_proj: K=32768 -> 64 KiB activation rows, 96 tokens.
+    monkeypatch.setattr(utils.current_platform, "is_rocm", lambda: True)
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx115x", lambda: True)
+
+    x = torch.randn(96, 32768, dtype=torch.bfloat16)
+    weight = _row_stride_padded(torch.randn(128, 32768, dtype=torch.bfloat16), 64)
+
+    x_pad = utils.pad_activation_avoid_cache_aliasing(x, weight)
+
+    assert x_pad is not None
+    assert x_pad.shape == x.shape
+    assert x_pad.stride() == (32768 + 64, 1)
+    assert torch.equal(x_pad, x)
+
+
+@pytest.mark.parametrize(
+    "n,k,contiguous,weight_padded",
+    [
+        (95, 32768, True, True),  # below 96 rows
+        (96, 5120, True, True),  # 10 KiB rows, under 16 KiB
+        (96, 16390, True, True),  # 32780 B rows, not a multiple of 2048 B
+        (96, 32768, False, True),  # not contiguous
+        (96, 32768, True, False),  # weight not row-padded
+    ],
+)
+def test_pad_activation_avoid_cache_aliasing_skips(
+    monkeypatch, n, k, contiguous, weight_padded
+):
+    monkeypatch.setattr(utils.current_platform, "is_rocm", lambda: True)
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx115x", lambda: True)
+
+    x = torch.randn(n, k, dtype=torch.bfloat16)
+    if not contiguous:
+        x = torch.randn(k, n, dtype=torch.bfloat16).t()
+    weight = torch.randn(128, k, dtype=torch.bfloat16)
+    if weight_padded:
+        weight = _row_stride_padded(weight, 64)
+
+    assert utils.pad_activation_avoid_cache_aliasing(x, weight) is None
+
+
+def test_pad_activation_avoid_cache_aliasing_skips_non_gfx115x(monkeypatch):
+    # Discrete gfx11 (gfx1100 and friends) is excluded.
+    monkeypatch.setattr(utils.current_platform, "is_rocm", lambda: True)
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx11", lambda: True)
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx115x", lambda: False)
+
+    x = torch.randn(96, 32768, dtype=torch.bfloat16)
+    weight = _row_stride_padded(torch.randn(128, 32768, dtype=torch.bfloat16), 64)
+
+    assert utils.pad_activation_avoid_cache_aliasing(x, weight) is None
+
+
+def test_rocm_unquantized_gemm_padded_activation_matches_linear(monkeypatch):
+    # The large-K branch must give the same result as F.linear on the same operands.
+    monkeypatch.setattr(utils.envs, "VLLM_ROCM_USE_SKINNY_GEMM", False)
+    monkeypatch.setattr(utils, "use_aiter_triton_gemm", lambda *args: False)
+    monkeypatch.setattr(utils.rocm_aiter_ops, "is_tgemm_enabled", lambda: False)
+    monkeypatch.setattr(utils.current_platform, "is_rocm", lambda: True)
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx11", lambda: True)
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx115x", lambda: True)
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx1x", lambda: False)
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx9", lambda: False)
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx950", lambda: False)
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx1250", lambda: False)
+    monkeypatch.setattr(utils, "num_compute_units", lambda: 40)
+
+    x = torch.randn(96, 32768, dtype=torch.bfloat16)
+    weight = _row_stride_padded(torch.randn(64, 32768, dtype=torch.bfloat16), 64)
+    assert utils.pad_activation_avoid_cache_aliasing(x, weight) is not None
+
+    out = utils.rocm_unquantized_gemm_impl(x, weight, None)
+    ref = torch.nn.functional.linear(x, weight, None)
+
+    assert out.shape == ref.shape
+    torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
+
+
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm-only kernel test")
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_rocm_unquantized_gemm_noncontiguous_activation_real_kernel(monkeypatch, dtype):

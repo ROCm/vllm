@@ -428,6 +428,49 @@ def maybe_pad_weight_avoid_cache_aliasing(weight: torch.Tensor) -> torch.Tensor:
     return torch.nn.functional.pad(weight, (0, pad))[..., :-pad]
 
 
+# Large-K GEMMs with many tokens also alias on the activation rows, which share the
+# same L2/MALL hash. Those rows are re-strided by one 128 B cache line per call.
+_ACT_PAD_MIN_TOKENS = 96  # measured slower at 64 rows, faster from 96 (gfx1151)
+_ACT_PAD_MIN_ROW_BYTES = 16384
+
+
+def pad_activation_avoid_cache_aliasing(
+    x: torch.Tensor, weight: torch.Tensor
+) -> torch.Tensor | None:
+    """Return the `[n, k]` activation re-strided by one cache line, for a GEMM with
+    `weight` that aliases on its activation rows, or None when the GEMM does not alias.
+
+    Only on gfx115x (the APUs; not measured on discrete gfx11), for at least
+    `_ACT_PAD_MIN_TOKENS` rows, a row of at least 16 KiB whose byte size is a
+    multiple of 2048, and a weight already row-padded by
+    `maybe_pad_weight_avoid_cache_aliasing`.
+    """
+    from vllm.platforms.rocm import on_gfx115x
+
+    if not (current_platform.is_rocm() and on_gfx115x()):
+        return None
+    if x.dim() != 2 or not x.is_contiguous():
+        return None
+    n, k = x.shape
+    row_bytes = k * x.element_size()
+    if (
+        n < _ACT_PAD_MIN_TOKENS
+        or row_bytes < _ACT_PAD_MIN_ROW_BYTES
+        or row_bytes % 2048 != 0
+    ):
+        return None
+    # A weight that stayed unpadded has stride(0) == k, so it doesn't reach here.
+    if weight.stride(1) != 1 or weight.stride(0) == k:
+        return None
+    logger.info_once(
+        "Padding GEMM activation rows of K=%d to avoid L2 cache aliasing on gfx115x.", k
+    )
+    pad = 128 // x.element_size()
+    x_pad = torch.empty((n, k + pad), dtype=x.dtype, device=x.device)[:, :k]
+    x_pad.copy_(x)
+    return x_pad
+
+
 _skinny_guard_warned: set[tuple[tuple[int, ...], int]] = set()
 
 # Cap used when the L3 size cannot be read: the MI355X value, the part
@@ -688,7 +731,11 @@ def rocm_unquantized_gemm_impl(
 
         return tgemm.mm(x, weight, bias)
 
+    x_pad = pad_activation_avoid_cache_aliasing(x.reshape(-1, x.size(-1)), weight)
     with record_function_or_nullcontext(f"BLAS {n}x{m}x{k}"):
+        if x_pad is not None:
+            out = torch.nn.functional.linear(x_pad, weight, bias)
+            return out.reshape(*x.shape[:-1], weight.shape[0])
         return torch.nn.functional.linear(x, weight, bias)
 
 
