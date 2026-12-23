@@ -20,6 +20,11 @@ TAG_PREFIX = "gfx11-v"
 
 
 def release_version(tag: str, constraints: str) -> str:
+    return f"{parse_tag(tag)}+gfx11.{rocm_label(constraints)}"
+
+
+def parse_tag(tag: str) -> Version:
+    """gfx11-v0.30.1rc1 -> Version('0.30.1rc1'), rejecting anything else."""
     if not tag.startswith(TAG_PREFIX):
         raise ValueError(f"{tag!r} does not start with {TAG_PREFIX!r}")
     public = tag.removeprefix(TAG_PREFIX)
@@ -41,8 +46,7 @@ def release_version(tag: str, constraints: str) -> str:
         raise ValueError(f"{public!r}: only X.Y.Z[.N][rcM] is allowed")
     if version.pre and version.pre[0] != "rc":
         raise ValueError(f"{public!r}: only rc pre-releases are allowed")
-
-    return f"{public}+gfx11.{rocm_label(constraints)}"
+    return version
 
 
 def rocm_label(constraints: str) -> str:
