@@ -13,12 +13,9 @@
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 
-#include <stdexcept>
 #include <algorithm>
-#include <cstddef>  // std::byte
-#include <memory>   // std::assume_aligned
-#include <utility>  // std::in_range
 #include <type_traits>
+#include <utility>  // std::in_range
 
 #include "core/cuda_compat.h"
 #include "skinny_gemms_int4.h"
@@ -81,16 +78,16 @@ inline bool on_target_int4(const char (&target)[L]) {
       .starts_with(target);
 }
 
-// inline, not static: the five N_in units then share one cached answer, as they
+// inline, not static: the per-N_in units then share one cached answer, as they
 // did when this was a single translation unit.
-inline bool on_gfx1151_int4() {
-  static const bool result = on_target_int4("gfx1151");
+inline bool on_gfx115x_int4() {
+  static const bool result = on_target_int4("gfx115");
   return result;
 }
 
-// gfx1150/gfx1152/gfx1153: callers match gfx1151 first.
-inline bool on_gfx115x_int4() {
-  static const bool result = on_target_int4("gfx115");
+// Callers check it before on_gfx115x_int4(), which matches gfx1151 too.
+inline bool on_gfx1151_int4() {
+  static const bool result = on_target_int4("gfx1151");
   return result;
 }
 
@@ -157,8 +154,82 @@ struct scalar<c10::BFloat16> {
                                          *((bf16x2_t*)(&(V3))), V0, false); \
   }
 
+// DPP-based wave32 reduction for GFX1X (matches skinny_gemms.cuh).
+// row_shr within 16-lane rows, then cross-row __shfl_xor.
+// Result accumulates in lane (THRDS - 1).
+#if defined(__HIP__GFX1X__)
+  #define REDUCE_SUM_DPP_WAVE32(val)                                        \
+    do {                                                                    \
+      val += __builtin_amdgcn_mov_dpp(val, 0x118, 0xf, 0xf, 1); /* shr8  */ \
+      val += __builtin_amdgcn_mov_dpp(val, 0x114, 0xf, 0xf, 1); /* shr4  */ \
+      val += __builtin_amdgcn_mov_dpp(val, 0x112, 0xf, 0xf, 1); /* shr2  */ \
+      val += __builtin_amdgcn_mov_dpp(val, 0x111, 0xf, 0xf, 1); /* shr1  */ \
+      val += __shfl_xor(val, 16);                                           \
+    } while (0)
+#endif
+
 __device__ inline unsigned int min__(uint32_t a, uint32_t b) {
   return min(a, b);
+}
+
+// Reads row `row` of packed zero points [M/8, num_groups] uint32.
+//
+// The parameters must be signed and the indexing must use shift/mask: with
+// unsigned parameters and row/8, row%8, the (A_CHUNK=32, UNRL=8)
+// instantiation needs 256 VGPRs and 68 bytes of scratch instead of 239.
+__device__ __forceinline__ uint32_t zp_nibble(const uint32_t* zp_packed,
+                                              const int row, const int group,
+                                              const int num_groups) {
+  const uint32_t w = zp_packed[(row >> 3) * num_groups + group];
+  return (w >> (4 * (row & 7))) & 0xFu;
+}
+
+// A_CHUNK halves per lane is two 16-byte LDS accesses. Laid out linearly lane
+// i's first piece lands on banks (8i..8i+3) mod 32, so every fourth lane
+// collides and LDS read bandwidth halves. The chunked band therefore stores
+// piece-major within a block of THRDS lanes -- piece p of lane i at
+// p * THRDS + i -- which tiles all 32 banks across eight lanes. The block
+// stride is unchanged, so the permutation stays inside one block.
+constexpr uint32_t ACT_LDS_PIECE = 8;  // halves per 16-byte LDS access
+struct alignas(16) lds_piece {
+  float f[ACT_LDS_PIECE / 2];
+};
+
+// Copies A[kBase, kBase + chunkSpan) of every activation row into a
+// KFIT-strided LDS band, so the compute body reads every row from LDS even
+// when the whole activation does not fit.
+//
+// Strides by the runtime _WvPrGrp: the waves above it have already returned,
+// so the compile-time WvPrGrp rows are not all there to help. The caller owns
+// the barriers. Requires K % A_CHUNK == 0, which the host checks.
+template <typename scalar_t, int THRDS, int A_CHUNK, int N, uint32_t KFIT>
+__device__ __forceinline__ void load_act_chunk_into_lds(
+    scalar_t* s, const scalar_t* __restrict__ A, const int K,
+    const uint32_t kBase, const uint32_t chunkSpan, const int _WvPrGrp) {
+  const uint32_t span = min__(chunkSpan, static_cast<uint32_t>(K) - kBase);
+  const uint32_t step = THRDS * A_CHUNK * _WvPrGrp;
+  const uint32_t off = (threadIdx.y * THRDS + threadIdx.x) * A_CHUNK;
+  for (uint32_t k = 0; k < span; k += step) {
+    uint32_t k_in = k + off;
+    if (k_in >= span) break;
+    // k is a multiple of THRDS * A_CHUNK, so the block base is
+    // k + threadIdx.y * THRDS * A_CHUNK and this thread owns lane
+    // threadIdx.x of it -- no division needed.
+    const uint32_t blk = k + threadIdx.y * (THRDS * A_CHUNK);
+#pragma unroll
+    for (int n = 0; n < N; n++) {
+      // Both sides are 16-byte aligned: k_in and KFIT are multiples of
+      // A_CHUNK, kBase of KFIT, and K of 16. Unstated, the accesses degrade to
+      // pairs of 2addr_b32.
+      const auto* src = (const lds_piece*)__builtin_assume_aligned(
+          &A[static_cast<uint32_t>(K) * n + kBase + k_in], 16);
+      auto* dst = (lds_piece*)__builtin_assume_aligned(
+          &s[n * KFIT + blk + threadIdx.x * ACT_LDS_PIECE], 16);
+#pragma unroll
+      for (uint32_t p = 0; p < A_CHUNK / ACT_LDS_PIECE; p++)
+        dst[p * THRDS] = src[p];
+    }
+  }
 }
 
 // HBM->LDS preload of the activation slice consumed by the compute bodies
@@ -185,73 +256,6 @@ __device__ __forceinline__ void load_act_into_lds(
     *((bigTypeA*)(&s[k_in])) = *((bigTypeA*)(&A[k_in]));
   }
   __syncthreads();
-}
-
-// LDS layout for the CHUNKED activation band.
-//
-// The compute body reads A_CHUNK halves per lane, but LDS can only move 16
-// bytes per lane per cycle, so a 32-byte-per-lane chunk is issued as two
-// ds_load_b128.  Laid out linearly, lane i's first piece starts at byte 32*i
-// and covers banks (8i..8i+3) mod 32, so lanes 0/4/8/... all land on banks
-// 0-3: a 4-way conflict that halves LDS read bandwidth.
-//
-// So store piece-major *within* a block of THRDS lanes: piece p of lane i
-// goes to p*THRDS + i, i.e. byte 16*i within its piece plane.  Now lane i
-// covers banks (4i..4i+3) mod 32 and eight consecutive lanes tile all 32
-// banks exactly.  The block stride is unchanged at THRDS*A_CHUNK, so the
-// permutation stays inside one block and the writer and reader agree lane by
-// lane even when the final block is only partly filled.
-
-// One 16-byte LDS access, the widest the hardware offers (ds_load_b128 /
-// ds_store_b128).
-struct alignas(16) lds_piece {
-  std::byte bytes[16];
-};
-
-// Chunked variant of load_act_into_lds, for wvSplitK_int4_compute_sml_'s
-// CHUNKED mode: copies A[kBase, kBase+chunkSpan) of *every* one of the N
-// activation rows into a KFIT-strided LDS band, so the compute body reads
-// every row from LDS even when the whole activation does not fit.  Row n
-// lives at s[n * KFIT + (k - kBase)].  KFIT is the band stride and is
-// compile-time; chunkSpan (<= KFIT) is how much is actually copied, and is
-// balanced across the chunks by the caller.
-//
-// Two differences from load_act_into_lds, both load-bearing:
-//   * strides by the *runtime* _WvPrGrp.  CHUNKED returns the waves above
-//     _WvPrGrp before the first barrier, so the compile-time WvPrGrp rows are
-//     no longer all present to cover the copy.
-//   * no trailing __syncthreads() -- the caller owns the barrier on both sides
-//     of the reload.
-//
-// Requires K % A_CHUNK == 0 (host-gated): the final chunk's span is K - kBase,
-// and a non-multiple would read past the end of the last row.
-template <typename scalar_t, int THRDS, int A_CHUNK, int N, uint32_t KFIT>
-__device__ __forceinline__ void load_act_chunk_into_lds(
-    scalar_t* s, const scalar_t* __restrict__ A, const uint32_t K,
-    const uint32_t kBase, const uint32_t chunkSpan, const int _WvPrGrp) {
-  // Activation elements one lds_piece covers.
-  constexpr uint32_t PIECE = sizeof(lds_piece) / sizeof(scalar_t);
-  const uint32_t span = min__(chunkSpan, K - kBase);
-  const uint32_t step = THRDS * A_CHUNK * _WvPrGrp;
-  const uint32_t off = (threadIdx.y * THRDS + threadIdx.x) * A_CHUNK;
-  for (uint32_t k = 0; k < span; k += step) {
-    uint32_t k_in = k + off;
-    if (k_in >= span) break;
-    // Piece-major within a block, see the lds_piece comment.  k is a multiple
-    // of THRDS*A_CHUNK, so the block base is k + threadIdx.y*THRDS*A_CHUNK and
-    // this thread owns lane threadIdx.x of it -- no division needed.
-    const uint32_t blk = k + threadIdx.y * (THRDS * A_CHUNK);
-  #pragma unroll
-    for (int n = 0; n < N; n++) {
-      const auto* src = std::assume_aligned<alignof(lds_piece)>(
-          reinterpret_cast<const lds_piece*>(&A[K * n + kBase + k_in]));
-      auto* dst =
-          std::assume_aligned<alignof(lds_piece)>(reinterpret_cast<lds_piece*>(
-              &s[n * KFIT + blk + threadIdx.x * PIECE]));
-  #pragma unroll
-      for (uint32_t p = 0; p < A_CHUNK / PIECE; p++) dst[p * THRDS] = src[p];
-    }
-  }
 }
 
 // Variant of load_act_into_lds that fuses the silu_and_mul preamble.
@@ -300,28 +304,18 @@ __device__ __forceinline__ void load_act_into_lds_silu_mul(
 }
 #endif  // defined(__HIP__GFX9__) || defined(__HIP__GFX1X__)
 
-// Zero-points stay packed 4-bit: [N/8, num_groups] uint32, row n's nibble at
-// word[n/8] bits 4*(n%8).  This is the layout that
-// unpack_quantized_values_into_int32(packed_dim=0) inverts.
-//
-// Keep the shift/mask spelling and the signed parameters.  Writing row/8 and
-// row%8 needs unsigned parameters to be equivalent, and that signature change
-// is enough to push the (A_CHUNK=32, UNRL=8) tuple from 239 VGPRs to 256 and
-// 68 bytes of scratch -- it sits right at the register ceiling.
-__device__ __forceinline__ uint32_t zp_nibble(const uint32_t* zp_packed,
-                                              const int row, const int group,
-                                              const int num_groups) {
-  const uint32_t w = zp_packed[(row >> 3) * num_groups + group];
-  return (w >> (4 * (row & 7))) & 0xFu;
-}
-
 // W4A16 skinny GEMM kernel: packed int4 weights, fp16/bf16 activations
-// Targets the "sml" case where activations fit in LDS.
+// Targets the "sml" case, where the activation fits in LDS, and with CHUNKED
+// the deep-K case, where it is staged there a chunk at a time.
 // A_CHUNK: number of K-elements processed per thread per step.
 // Weights are packed as 2 int4 values per byte: [M, K/2] bytes.
 // GROUP_SIZE: 0 = per-channel scale [M], >0 = per-group scale [M,
 // K/GROUP_SIZE].
 //   Requires GROUP_SIZE % A_CHUNK == 0 when GROUP_SIZE > 0.
+// B_row_stride_bytes is the per-row byte stride of the packed weights.
+// CHUNKED walks K in LDS-sized chunks so all N activation rows stay in LDS
+// even when K * N exceeds it. LDS_LEN is deduced from the caller's s[] so the
+// band stride is constant and folds into the LDS address immediate.
 // Device function: compute body shared by original and MoE kernels.
 // All pointers are for a single expert; the caller offsets them.
 // `s` is the LDS staging buffer; the caller is responsible for its
@@ -330,24 +324,14 @@ __device__ __forceinline__ uint32_t zp_nibble(const uint32_t* zp_packed,
 #if defined(__HIP__GFX9__) || defined(__HIP__GFX1X__)
 template <typename scalar_t, int THRDS, int YTILE, int WvPrGrp, int A_CHUNK,
           int UNRL, int N, int GROUP_SIZE = 0, bool HAS_ZERO_POINTS = false,
-          bool CHUNKED = false, size_t LDS_ELEMS = 0>
+          bool CHUNKED = false, size_t LDS_LEN = 0>
 __device__ __forceinline__ void wvSplitK_int4_compute_sml_(
     const int K, const int M, const int Bx, const int By,
     const uint8_t* B_packed, const scalar_t* __restrict__ A,
     const scalar_t* scale, const uint32_t* zero_points,
     const scalar_t* __restrict__ BIAS, scalar_t* C, const int _WvPrGrp,
-    const int CuCount, scalar_t (&s)[LDS_ELEMS], const int B_row_stride_bytes,
+    const int CuCount, scalar_t (&s)[LDS_LEN], const int B_row_stride_bytes,
     const int group_stride) {
-  // B_row_stride_bytes is the per-row byte stride of the packed weights;
-  // pass K/2 for the contiguous default, or K/2 + pad for the padded layout
-  // (see gfx1151 K%2048 cliff workaround).
-  //
-  // CHUNKED walks K in LDS-sized chunks so that all N activation rows can be
-  // read from LDS even when K*N exceeds it.  LDS_ELEMS is deduced from the
-  // caller's array -- the MoE caller stages a quarter of what the plain kernel
-  // does -- so kFit below is a compile-time constant that matches the buffer
-  // actually passed, and kFit*n folds into the LDS address immediate.
-
   union bigTypeA {
     scalar_t h[A_CHUNK];
     float f[A_CHUNK / 2];
@@ -367,13 +351,10 @@ __device__ __forceinline__ void wvSplitK_int4_compute_sml_(
           : kInt4KAlign * sizeof(scalar_t);
   static_assert(kActLdsAlign >= 16, "LDS activation loads must stay b128");
 
-  // CHUNKED puts __syncthreads() *inside* the m-loop, and s_barrier is untagged
-  // on gfx11 (split barriers are gfx12+).  A wave parked at the trailing
-  // barrier of the guarded section below would satisfy a reload barrier and
-  // silently break the LDS write->read ordering, so remove the inactive waves
-  // from the barrier population up front instead -- the same thing the fp16
-  // wvSplitK_hf_big_ does.  Safe because CHUNKED is never combined with the
-  // re-entrant MoE caller, which passes CHUNKED=false explicitly.
+  // CHUNKED fills s[] per chunk, and needs the waves above _WvPrGrp gone
+  // before the first barrier: s_barrier is untagged on gfx11, so a wave parked
+  // at a barrier it does not own would satisfy a reload barrier. The MoE
+  // caller, which needs the trailing barrier below, passes CHUNKED=false.
   if constexpr (CHUNKED) {
     if (threadIdx.y >= _WvPrGrp) return;
   }
@@ -387,63 +368,54 @@ __device__ __forceinline__ void wvSplitK_int4_compute_sml_(
   if (threadIdx.y < _WvPrGrp) {
     uint32_t m = (blockIdx.x * _WvPrGrp + (threadIdx.y % _WvPrGrp)) * YTILE;
 
-    // For per-group, precompute num_groups and scale stride
-    // num_groups is only ever used as the scale/zero-point *row stride*, so
-    // take it from the caller: the packing pads it away from a power-of-two
-    // byte stride (see _group_stride_pad in hybrid_w4a16.py).
-    [[maybe_unused]] const int num_groups = (GROUP_SIZE > 0) ? group_stride : 0;
-
-    float sum[N][YTILE];
-
-    // Per-row LDS window for CHUNKED, rounded *down* to a whole number of k1
-    // steps so a chunk boundary can only ever fall between two iterations.
-    constexpr uint32_t TUC = THRDS * UNRL * A_CHUNK;
-    constexpr uint32_t kFit = (LDS_ELEMS / N) - (LDS_ELEMS / N) % TUC;
-    static_assert(!CHUNKED || kFit >= TUC,
-                  "CHUNKED needs at least one k1 step of LDS per row");
-    static_assert(!CHUNKED || (uint64_t)kFit * N <= LDS_ELEMS,
-                  "CHUNKED LDS band overruns the caller's s[]");
+    // Per-row LDS band stride for CHUNKED, a whole number of K_STEP steps.
+    constexpr uint32_t K_STEP = THRDS * A_CHUNK * UNRL;
+    constexpr uint32_t kFit = (LDS_LEN / N) - (LDS_LEN / N) % K_STEP;
+    static_assert(
+        !CHUNKED || kFit >= K_STEP,
+        "CHUNKED needs at least one K_STEP of LDS per activation row");
+    static_assert(!CHUNKED || static_cast<uint64_t>(kFit) * N <= LDS_LEN,
+                  "CHUNKED LDS band overruns s[]");
     [[maybe_unused]] uint32_t kBase = 0;
 
-    // kFit is the LDS *band stride*, so it has to stay compile-time for
-    // kFit*n to fold into the ds_load offset.  How much is actually copied
-    // per chunk does not, and taking kFit every time leaves a short final
-    // chunk whose inner k1 loop is too brief to amortise its own setup:
-    // K=21504 splits 8192/8192/5120, and that last 5-iteration loop costs
-    // more than the balanced split saves.  Spread K evenly instead --
-    // 7168/7168/7168 -- for the same chunk count and the same total copied.
+    // How much is copied per chunk need not be the band stride, and taking kFit
+    // every time leaves a short final chunk whose k1 loop cannot amortise its
+    // own setup. Spread K evenly instead, still in whole K_STEP steps so a
+    // chunk boundary falls between two k1 iterations.
     [[maybe_unused]] uint32_t chunkSpan = kFit;
     if constexpr (CHUNKED) {
-      const uint32_t nch = ((uint32_t)K + kFit - 1) / kFit;
-      chunkSpan = ((((uint32_t)K + nch - 1) / nch) + TUC - 1) / TUC * TUC;
+      const uint32_t n_chunks = (static_cast<uint32_t>(K) + kFit - 1) / kFit;
+      const uint32_t even =
+          (static_cast<uint32_t>(K) + n_chunks - 1) / n_chunks;
+      chunkSpan = (even + K_STEP - 1) / K_STEP * K_STEP;
     }
 
-    // Live waves must run the m-loop the same number of times, or the ones
-    // that finish early would stop arriving at the reload barriers.  Rounding
-    // M up to a whole YTILE*_WvPrGrp cannot split a workgroup's window: within
-    // a workgroup m0 is in [bx*YW, bx*YW + YW - YTILE], the stride is
-    // CuCount*YW, and Mrndp mod that stride is a multiple of YW, so the
-    // rounded bound never lands strictly inside the window.
+    // Live waves must run the m loop the same number of times or they stop
+    // arriving at the reload barriers. Rounding M up to a whole
+    // YTILE * _WvPrGrp cannot split a workgroup's window, since the m stride is
+    // a multiple of it.
     uint32_t mEnd = M;
     if constexpr (CHUNKED) {
       const uint32_t YW = YTILE * _WvPrGrp;
       mEnd = (M % YW == 0) ? M : (M - M % YW + YW);
     }
 
+    // Scale and zero-point rows carry their own row stride, which the caller
+    // may pad beyond K / GROUP_SIZE.
+    [[maybe_unused]] const int num_groups = (GROUP_SIZE > 0) ? group_stride : 0;
+
+    float sum[N][YTILE];
+
     while (m < mEnd) {
       for (int i = 0; i < YTILE; i++)
         for (int n = 0; n < N; n++) sum[n][i] = 0;
 
-      // K is a runtime value, so `k_ >= K` (k_ depends on threadIdx.x) is a
-      // divergent condition the compiler must honour on every unrolled step:
-      // it wraps each k2 in its own exec-mask block, which stops it clausing
-      // the UNRL*YTILE weight loads together and forces full vmcnt(0) drains
-      // between them.  Instantiate the body twice -- unchecked for the whole
-      // blocks, checked for the single ragged tail block.
-      // Split into issue and consume halves so the driver below can keep one
-      // block's weight loads in flight while the previous block is being
-      // reduced.  Without that, the loop ends on a vmcnt(0) drain and no
-      // memory request survives into the next iteration.
+      bigTypeW bigB[YTILE][UNRL];
+
+      // Load and compute halves, each instantiated twice on a constexpr CHECK
+      // flag. Whole K_STEP blocks take the unchecked one, where the UNRL weight
+      // loads clause together instead of being split by a divergent branch
+      // that drains vmcnt per step; only the ragged tail pays the check.
       auto k_load = [&](auto CHECK_T, bigTypeW(&bigB)[YTILE][UNRL],
                         uint32_t k1) {
         constexpr bool CHECK = decltype(CHECK_T)::value;
@@ -482,16 +454,14 @@ __device__ __forceinline__ void wvSplitK_int4_compute_sml_(
             // Only the LDS address is chunk-relative; the scale and zero-point
             // lookups below stay on the absolute k_.
             if constexpr (CHUNKED) {
-              // Piece-major band, see the lds_piece comment.  k (not k_) is the
-              // block base; the lane offset moves in 16-byte pieces instead of
+              // Piece-major band, see ACT_LDS_PIECE. k, not k_, is the block
+              // base: the lane offset moves in 16-byte pieces instead of
               // A_CHUNK, and successive pieces sit a whole lane-plane apart.
-              constexpr uint32_t PIECE = sizeof(lds_piece) / sizeof(scalar_t);
-              const auto* src = std::assume_aligned<alignof(lds_piece)>(
-                  reinterpret_cast<const lds_piece*>(
-                      &s[kFit * n + (k - kBase) + threadIdx.x * PIECE]));
-              auto* dst = reinterpret_cast<lds_piece*>(&bigA[n][k2]);
+              const auto* src = (const lds_piece*)__builtin_assume_aligned(
+                  &s[kFit * n + (k - kBase) + threadIdx.x * ACT_LDS_PIECE], 16);
+              auto* dst = (lds_piece*)&bigA[n][k2];
   #pragma unroll
-              for (uint32_t p = 0; p < A_CHUNK / PIECE; p++)
+              for (uint32_t p = 0; p < A_CHUNK / ACT_LDS_PIECE; p++)
                 dst[p] = src[p * THRDS];
             } else {
               bigA[n][k2] = *((const bigTypeA*)__builtin_assume_aligned(
@@ -517,12 +487,11 @@ __device__ __forceinline__ void wvSplitK_int4_compute_sml_(
               if constexpr (std::is_same_v<scalar_t, half>) {
                 constexpr uint32_t FP16_MAGIC = 0x64006400u;
                 constexpr uint32_t SCALE16 = 0x2C002C00u;
-                // The unpack already subtracts a constant, so the zero-point
-                // rides along in that constant instead of costing a separate
-                // A_CHUNK-wide subtract afterwards.  Both edits are exact in
-                // fp16: 1024+zp has ulp 1 (0x6400+zp) and 64+zp has ulp 1/16
-                // (0x5400+(zp<<4)), with the sign bit already set for the
-                // negation in BIAS_HI.
+                // The unpack already subtracts a constant, so the zero point
+                // rides along in it rather than costing a second A_CHUNK-wide
+                // pass: it is uniform over a group and A_CHUNK never straddles
+                // one. Exact in fp16, since one ulp is 1 at 1024 and 1/16 at
+                // 64.
                 uint32_t BIAS_LO = HAS_ZERO_POINTS ? 0x64006400u : 0x64086408u;
                 uint32_t BIAS_HI = HAS_ZERO_POINTS ? 0xD400D400u : 0xD480D480u;
                 if constexpr (HAS_ZERO_POINTS && GROUP_SIZE > 0) {
@@ -589,8 +558,8 @@ __device__ __forceinline__ void wvSplitK_int4_compute_sml_(
                   }
                   if constexpr (HAS_ZERO_POINTS) {
                     uint32_t group_idx_zp = k_ / GROUP_SIZE;
-                    float zp_f = (float)zp_nibble(zero_points, m + y,
-                                                  group_idx_zp, num_groups);
+                    float zp_f = static_cast<float>(zp_nibble(
+                        zero_points, m + y, group_idx_zp, num_groups));
                     partial -= (128.0f + zp_f) * act_sum;
                   } else {
                     partial -= 136.0f * act_sum;
@@ -620,17 +589,7 @@ __device__ __forceinline__ void wvSplitK_int4_compute_sml_(
         }
       };
 
-      constexpr uint32_t K_STEP = THRDS * A_CHUNK * UNRL;
-      // Whole blocks normally go through the unchecked instantiation, which
-      // is what lets the compiler clause the entire UNRL*YTILE weight burst.
-      //
-      // N=3 at UNRL=4 is the one combination that loses by it -- 6 to 17% on
-      // every shape reaching that tuple -- so it keeps the bound-checked loop
-      // over the whole K range.  The bound is as narrow as it is because it
-      // was measured, not guessed: N=1, 2, 4 and 5 all prefer the unchecked
-      // form (forcing the checked one costs up to 7% at N=5), and so does
-      // N=3 at UNRL=2 (about 3%).  Widening this predicate in either
-      // direction gives some of the regression back.
+      // Wide-unroll N = 3 performs better with checked K loads.
       constexpr bool CHECKED_K_LOOP = (N == 3) && (UNRL >= 4);
       const uint32_t K_whole = K - K % K_STEP;
 
@@ -655,22 +614,18 @@ __device__ __forceinline__ void wvSplitK_int4_compute_sml_(
         if constexpr (PRIO) __builtin_amdgcn_s_setprio(0);
       };
 
-      bigTypeW bigB[YTILE][UNRL];
       if constexpr (CHUNKED) {
-        // The refill has to stay *outside* the k1 loop.  Folding it in behind
-        // a wave-uniform predicate cost 420 inner-loop instructions against
-        // 294 for the unchunked twin and 32 s_waitcnt against 15: the compiler
-        // has to be conservative about lgkmcnt/vmcnt across a barrier it
-        // cannot prove absent, even on the ~7 of 8 iterations that skip it.
-        // So drive the chunks explicitly and keep the inner loop barrier-free.
-        for (uint32_t kb = 0; kb < (uint32_t)K; kb += chunkSpan) {
+        // The refill stays outside the k1 loop: folded in behind a predicate,
+        // the compiler stays conservative about lgkmcnt/vmcnt across a barrier
+        // it cannot prove absent, even where it is skipped.
+        for (uint32_t kb = 0; kb < static_cast<uint32_t>(K); kb += chunkSpan) {
           __syncthreads();
           load_act_chunk_into_lds<scalar_t, THRDS, A_CHUNK, N, kFit>(
               s, A, K, kb, chunkSpan, _WvPrGrp);
           __syncthreads();
           kBase = kb;
-          // Waves past the real M still had to reach the barriers above; from
-          // here on they have no rows to reduce.
+          // Waves past the real M had to reach the barriers above, but have
+          // no rows to reduce.
           if (m >= M) continue;
           const uint32_t kStop = min__(K_whole, kb + chunkSpan);
           for (uint32_t k1 = kb; k1 < kStop; k1 += K_STEP) {
@@ -679,21 +634,18 @@ __device__ __forceinline__ void wvSplitK_int4_compute_sml_(
             prio_lo();
             k_compute(std::false_type{}, bigB, k1);
           }
-          // chunkSpan is a multiple of K_STEP, so the ragged k1 tail
-          // [K_whole, K) always falls inside the final chunk.
-          if (kb + chunkSpan >= (uint32_t)K && K_whole < (uint32_t)K) {
+          // chunkSpan is a multiple of K_STEP, so the ragged tail falls in
+          // the final chunk.
+          if (kb + chunkSpan >= static_cast<uint32_t>(K) &&
+              K_whole < static_cast<uint32_t>(K)) {
             prio_hi();
             k_load(std::true_type{}, bigB, K_whole);
             prio_lo();
             k_compute(std::true_type{}, bigB, K_whole);
           }
         }
-        if (m >= M) {
-          m += CuCount * _WvPrGrp * YTILE;
-          continue;
-        }
       } else if constexpr (CHECKED_K_LOOP) {
-        for (uint32_t k1 = 0; k1 < (uint32_t)K; k1 += K_STEP) {
+        for (uint32_t k1 = 0; k1 < K; k1 += K_STEP) {
           prio_hi();
           k_load(std::true_type{}, bigB, k1);
           prio_lo();
@@ -715,20 +667,17 @@ __device__ __forceinline__ void wvSplitK_int4_compute_sml_(
         }
       }
 
-  #if defined(__HIP__GFX1X__)
-      for (int n = 0; n < N; n++) {
-        for (int y = 0; y < YTILE; y++) {
-          sum[n][y] += __builtin_amdgcn_mov_dpp(sum[n][y], 0x118, 0xf, 0xf,
-                                                1);  // row_shr8
-          sum[n][y] += __builtin_amdgcn_mov_dpp(sum[n][y], 0x114, 0xf, 0xf,
-                                                1);  // row_shr4
-          sum[n][y] += __builtin_amdgcn_mov_dpp(sum[n][y], 0x112, 0xf, 0xf,
-                                                1);  // row_shr2
-          sum[n][y] += __builtin_amdgcn_mov_dpp(sum[n][y], 0x111, 0xf, 0xf,
-                                                1);  // row_shr1
-          sum[n][y] += __shfl_xor(sum[n][y], 16);
+      if constexpr (CHUNKED) {
+        if (m >= M) {
+          m += CuCount * _WvPrGrp * YTILE;
+          kBase = 0;
+          continue;
         }
       }
+
+  #if defined(__HIP__GFX1X__)
+      for (int n = 0; n < N; n++)
+        for (int y = 0; y < YTILE; y++) REDUCE_SUM_DPP_WAVE32(sum[n][y]);
 
       if (threadIdx.x == (THRDS - 1)) {
         for (int n = 0; n < N; n++) {
@@ -826,25 +775,25 @@ __global__ void wvSplitK_int4_hf_sml_(
 }
 #endif  // defined(__HIP__GFX9__) || defined(__HIP__GFX1X__)
 
-// W4A16 skinny GEMM "medium" kernel: activation matrix marginally exceeds LDS.
-// Loads as much of A into LDS as fits; overflowing rows fall back to global
-// memory.  Also handles M not divisible by YTILE via commitColumn tracking.
+// W4A16 skinny GEMM "medium" kernel: the activation exceeds LDS. Loads as
+// much of A into LDS as fits; overflowing rows fall back to global memory.
+// Also handles M not divisible by YTILE via commitColumn tracking.
 // Device function: compute body for medium kernel (activation partially in
 // LDS).
 #if defined(__HIP__GFX9__) || defined(__HIP__GFX1X__)
 template <typename scalar_t, int THRDS, int YTILE, int WvPrGrp, int A_CHUNK,
           int UNRL, int N, int GROUP_SIZE = 0, bool HAS_ZERO_POINTS = false,
-          size_t LDS_ELEMS = 0>
+          size_t LDS_LEN = 0>
 __device__ __forceinline__ void wvSplitK_int4_compute_(
     const int K, const int M, const int Bx, const int By,
     const uint8_t* B_packed, const scalar_t* __restrict__ A,
     const scalar_t* scale, const uint32_t* zero_points,
     const scalar_t* __restrict__ BIAS, scalar_t* C, const int _WvPrGrp,
-    const int CuCount, scalar_t (&s)[LDS_ELEMS], const int B_row_stride_bytes,
+    const int CuCount, scalar_t (&s)[LDS_LEN], const int B_row_stride_bytes,
     const int group_stride) {
   // How much of the activation is staged in LDS; the rest is read from global.
   // Deduced from the caller's array so the split cannot drift from it.
-  constexpr int max_lds_len = LDS_ELEMS;
+  constexpr int max_lds_len = LDS_LEN;
 
   union bigTypeA {
     scalar_t h[A_CHUNK];
@@ -886,9 +835,8 @@ __device__ __forceinline__ void wvSplitK_int4_compute_(
   // be populated by load_act_into_lds() in the caller.
   // See wvSplitK_int4_compute_sml_ for the guarded-section rationale.
   if (threadIdx.y < _WvPrGrp) {
-    // num_groups is only ever used as the scale/zero-point *row stride*, so
-    // take it from the caller: the packing pads it away from a power-of-two
-    // byte stride (see _group_stride_pad in hybrid_w4a16.py).
+    // Scale and zero-point rows carry their own row stride, which the caller
+    // may pad beyond K / GROUP_SIZE.
     [[maybe_unused]] const int num_groups = (GROUP_SIZE > 0) ? group_stride : 0;
 
     float sum[N][YTILE];
@@ -946,12 +894,8 @@ __device__ __forceinline__ void wvSplitK_int4_compute_(
               if constexpr (std::is_same_v<scalar_t, half>) {
                 constexpr uint32_t FP16_MAGIC = 0x64006400u;
                 constexpr uint32_t SCALE16 = 0x2C002C00u;
-                // The unpack already subtracts a constant, so the zero-point
-                // rides along in that constant instead of costing a separate
-                // A_CHUNK-wide subtract afterwards.  Both edits are exact in
-                // fp16: 1024+zp has ulp 1 (0x6400+zp) and 64+zp has ulp 1/16
-                // (0x5400+(zp<<4)), with the sign bit already set for the
-                // negation in BIAS_HI.
+                // Zero point folded into the unpack constants, as in
+                // wvSplitK_int4_compute_sml_.
                 uint32_t BIAS_LO = HAS_ZERO_POINTS ? 0x64006400u : 0x64086408u;
                 uint32_t BIAS_HI = HAS_ZERO_POINTS ? 0xD400D400u : 0xD480D480u;
                 if constexpr (HAS_ZERO_POINTS && GROUP_SIZE > 0) {
@@ -1018,8 +962,8 @@ __device__ __forceinline__ void wvSplitK_int4_compute_(
                   }
                   if constexpr (HAS_ZERO_POINTS) {
                     uint32_t group_idx_zp = k_ / GROUP_SIZE;
-                    float zp_f = (float)zp_nibble(zero_points, m + y,
-                                                  group_idx_zp, num_groups);
+                    float zp_f = static_cast<float>(zp_nibble(
+                        zero_points, m + y, group_idx_zp, num_groups));
                     partial -= (128.0f + zp_f) * act_sum;
                   } else {
                     partial -= 136.0f * act_sum;
@@ -1050,19 +994,8 @@ __device__ __forceinline__ void wvSplitK_int4_compute_(
       }
 
   #if defined(__HIP__GFX1X__)
-      for (int n = 0; n < N; n++) {
-        for (int y = 0; y < YTILE; y++) {
-          sum[n][y] += __builtin_amdgcn_mov_dpp(sum[n][y], 0x118, 0xf, 0xf,
-                                                1);  // row_shr8
-          sum[n][y] += __builtin_amdgcn_mov_dpp(sum[n][y], 0x114, 0xf, 0xf,
-                                                1);  // row_shr4
-          sum[n][y] += __builtin_amdgcn_mov_dpp(sum[n][y], 0x112, 0xf, 0xf,
-                                                1);  // row_shr2
-          sum[n][y] += __builtin_amdgcn_mov_dpp(sum[n][y], 0x111, 0xf, 0xf,
-                                                1);  // row_shr1
-          sum[n][y] += __shfl_xor(sum[n][y], 16);
-        }
-      }
+      for (int n = 0; n < N; n++)
+        for (int y = 0; y < YTILE; y++) REDUCE_SUM_DPP_WAVE32(sum[n][y]);
 
       if (threadIdx.x == (THRDS - 1)) {
         for (int n = 0; n < N; n++) {
@@ -1211,10 +1144,10 @@ torch::Tensor wvSplitK_int4_g_impl(VLLM_SKINNY_INT4_SIG) {
   TORCH_CHECK(actual_weight_bytes == expected_weight_bytes,
               "Weight tensor must contain M*K/2 bytes for int4 packing");
   const int64_t b_row_stride_bytes = in_a.stride(0) * in_a.element_size();
-  TORCH_CHECK(b_row_stride_bytes >= K_in / 2, "B row stride (",
+  TORCH_CHECK(b_row_stride_bytes >= K_in / 2, "Weight row stride (",
               b_row_stride_bytes, " bytes) must hold at least K/2=", K_in / 2,
               " bytes per row");
-  TORCH_CHECK(std::in_range<int>(b_row_stride_bytes), "B row stride (",
+  TORCH_CHECK(std::in_range<int>(b_row_stride_bytes), "Weight row stride (",
               b_row_stride_bytes, " bytes) exceeds int range");
   const int b_row_stride_bytes_i32 = static_cast<int>(b_row_stride_bytes);
   TORCH_CHECK(
@@ -1268,8 +1201,7 @@ torch::Tensor wvSplitK_int4_g_impl(VLLM_SKINNY_INT4_SIG) {
                 "Scale must be [M, K/group_size] = [", M_in, ", ", num_groups,
                 "] but got [", in_scale.size(0), ", ", in_scale.size(1), "]");
     if (in_zero_points.has_value()) {
-      // Row m's nibble sits at word[m/8] bits 4*(m%8).  The kernel reads the
-      // words as uint32, so either signedness of 32-bit integer is accepted.
+      // The kernel reads the words as uint32, so either signedness is accepted.
       TORCH_CHECK(in_zero_points->dtype() == at::kInt ||
                       in_zero_points->dtype() == at::kUInt32,
                   "Zero points must be int32 or uint32 (packed 8x uint4 "
@@ -1289,28 +1221,28 @@ torch::Tensor wvSplitK_int4_g_impl(VLLM_SKINNY_INT4_SIG) {
     }
   }
   TORCH_CHECK(K_in % kInt4KAlign == 0, "K must be divisible by ", kInt4KAlign);
-  // load_act_into_lds walks the activation as one flat K*N run, i.e. it
-  // assumes stride(0) == K.
+
+  // Every kernel indexes A linearly, which a non-contiguous activation would
+  // break.
   TORCH_CHECK(in_b.is_contiguous(), "Activation must be contiguous");
 
-  // Scale and packed zero points share one row stride, in groups.  It is not
-  // required to equal num_groups: the layer pads it so the row does not land
-  // on a power-of-two byte stride (see _group_stride_pad).  Rows themselves
-  // must stay contiguous -- the kernel indexes within a row with a plain
-  // offset.
+  // Scale and zero-point rows are indexed by their own stride, so the caller
+  // may pad them past K / group_size. Only dim 0 may be padded; dim 1 must
+  // stay contiguous because the kernel reads consecutive groups.
   const int64_t group_stride = in_scale.stride(0);
-  TORCH_CHECK(in_scale.stride(1) == 1, "Scale rows must be contiguous");
-  TORCH_CHECK(group_stride >= num_groups, "Scale row stride (", group_stride,
-              ") must be at least K/group_size=", num_groups);
-  TORCH_CHECK(std::in_range<int>(group_stride), "Scale row stride (",
-              group_stride, ") exceeds int range");
+  TORCH_CHECK(in_scale.stride(1) == 1, "Scale must be contiguous in dim 1");
+  TORCH_CHECK(group_stride >= num_groups,
+              "Scale row stride must be at least K/group_size=", num_groups,
+              ", got ", group_stride);
+  TORCH_CHECK(std::in_range<int>(group_stride),
+              "Scale row stride overflows int");
   const int group_stride_i32 = static_cast<int>(group_stride);
   if (in_zero_points.has_value()) {
     TORCH_CHECK(in_zero_points->stride(1) == 1,
-                "Zero-point rows must be contiguous");
+                "Zero points must be contiguous in dim 1");
     TORCH_CHECK(in_zero_points->stride(0) == group_stride,
-                "Zero points must share the scale row stride (", group_stride,
-                "), got ", in_zero_points->stride(0));
+                "Zero points must share the scale row stride ", group_stride,
+                ", got ", in_zero_points->stride(0));
   }
 
   // The kernels declare s[LDS_SIZE / sizeof(scalar_t)], so the sml and chunked
@@ -1318,6 +1250,10 @@ torch::Tensor wvSplitK_int4_g_impl(VLLM_SKINNY_INT4_SIG) {
   // allows -- 160 KB on gfx950 -- which would pick the sml body for shapes
   // whose activation does not fit the array that body actually declares.
   const int max_lds_len = static_cast<int>(LDS_SIZE / in_b.element_size());
+
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(in_a));
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
   // No upper bound on K*N: the medium body reads whatever does not fit in LDS
   // straight from global (see the `k_ + K * n < max_lds_len` split in
   // wvSplitK_int4_compute_), so it is correct for any K*N -- just slower the
@@ -1329,21 +1265,8 @@ torch::Tensor wvSplitK_int4_g_impl(VLLM_SKINNY_INT4_SIG) {
 
   dim3 grid(CuCount);
 
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(in_a));
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-
-// Dispatch macros for wvSplitK_int4_g grouped kernel.
-//
-// Required local variables: M_in, K_in, N_in, CuCount, group_size,
-//   wptr, aptr, sptr, zpptr, biasptr, cptr, grid, stream, max_lds_len
-// Required type: fptype
-
-// Like WVSPLITK_INT4G_LAUNCH but the caller picks WvPrGrp and A_CHUNK.
-// The original macro hard-coded both to 16.  Lets a tuned dispatch
-// branch supply sweep-derived (W, AC) without losing template-instance
-// sharing with the default path.  Reproduce sweeps via
-// benchmarks/kernels/sweep_int4g_kernel.py (already exposes all 4 axes
-// through wvSplitK_int4g_sweep).
+// Dispatch macro: _HAS_ZP selects the HAS_ZERO_POINTS template parameter.
+// _W is the workgroup's wave count and _AC the per-thread K chunk.
 #define WVSPLITK_INT4G_LAUNCH_W_AC(_THRDS, _YTILE, _W, _AC, _UNRL, _N, _GS,  \
                                    _HAS_ZP)                                  \
   {                                                                          \
@@ -1361,30 +1284,85 @@ torch::Tensor wvSplitK_int4_g_impl(VLLM_SKINNY_INT4_SIG) {
           __wvPrGrp, CuCount, b_row_stride_bytes_i32, group_stride_i32);     \
   }
 
-// Backwards-compatible wrapper: existing call sites get WvPrGrp=16, AC=16.
 #define WVSPLITK_INT4G_LAUNCH(_THRDS, _YTILE, _UNRL, _N, _GS, _HAS_ZP) \
   WVSPLITK_INT4G_LAUNCH_W_AC(_THRDS, _YTILE, 16, 16, _UNRL, _N, _GS, _HAS_ZP)
 
-// Launch for shapes whose activation does not fit LDS in one go: walk K in
-// LDS-sized chunks so every activation row is still read from LDS, and fall
-// back to the medium kernel when the chunk geometry or M rules it out.
-//
-// Kept as its own macro rather than a third arm of WVSPLITK_INT4G_LAUNCH_W_AC
-// so the CHUNKED=true instantiations exist only for the one tuple the
-// doesn't-fit branch selects, instead of for every tuple in the dispatch.
+#define WVSPLITK_INT4G(_YTILE, _UNRL, _N, _GS, _HAS_ZP)                     \
+  {                                                                         \
+    constexpr bool any32 = std::ranges::any_of(kRocmArchs, is_gfx<11, 12>); \
+    constexpr bool all32 = std::ranges::all_of(kRocmArchs, is_gfx<11, 12>); \
+    if constexpr (any32) {                                                  \
+      if (all32 || on_gfx_int4<11, 12>()) {                                 \
+        WVSPLITK_INT4G_LAUNCH(32, _YTILE, _UNRL, _N, _GS, _HAS_ZP)          \
+      }                                                                     \
+    }                                                                       \
+    if constexpr (!all32) {                                                 \
+      if (!any32 || !on_gfx_int4<11, 12>()) {                               \
+        WVSPLITK_INT4G_LAUNCH(64, _YTILE, _UNRL, _N, _GS, _HAS_ZP)          \
+      }                                                                     \
+    }                                                                       \
+  }
+
+// group_size == -1 (per-channel) maps to the GS=0 template sentinel, gated
+// on !_HAS_ZP: there is no GROUP_SIZE==0 && HAS_ZERO_POINTS kernel arm.
+#define WVSPLIT_INT4G_GS(_YTILE, _UNRL, _N, _HAS_ZP)                      \
+  if (group_size == -1) {                                                 \
+    if constexpr (!(_HAS_ZP)) {                                           \
+      WVSPLITK_INT4G(_YTILE, _UNRL, _N, 0, _HAS_ZP)                       \
+    } else {                                                              \
+      TORCH_CHECK(false,                                                  \
+                  "per-channel (group_size=-1) W4A16 is symmetric-only; " \
+                  "zero points are rejected at the host");                \
+    }                                                                     \
+  } else if (group_size == 32) {                                          \
+    WVSPLITK_INT4G(_YTILE, _UNRL, _N, 32, _HAS_ZP)                        \
+  } else if (group_size == 64) {                                          \
+    WVSPLITK_INT4G(_YTILE, _UNRL, _N, 64, _HAS_ZP)                        \
+  } else if (group_size == 128) {                                         \
+    WVSPLITK_INT4G(_YTILE, _UNRL, _N, 128, _HAS_ZP)                       \
+  } else {                                                                \
+    TORCH_CHECK(false, "Unsupported group_size=", group_size);            \
+  }
+
+#define WVSPLITK_INT4G_W_AC(_YTILE, _UNRL, _W, _AC, _N, _GS, _HAS_ZP) \
+  WVSPLITK_INT4G_LAUNCH_W_AC(32, _YTILE, _W, _AC, _UNRL, _N, _GS, _HAS_ZP)
+
+// THRDS = 32, so every caller gates on gfx11/gfx12.
+#define WVSPLIT_INT4G_GS_W_AC(_YTILE, _UNRL, _W, _AC, _N, _HAS_ZP)        \
+  if (group_size == -1) {                                                 \
+    if constexpr (!(_HAS_ZP)) {                                           \
+      WVSPLITK_INT4G_W_AC(_YTILE, _UNRL, _W, _AC, _N, 0, _HAS_ZP)         \
+    } else {                                                              \
+      TORCH_CHECK(false,                                                  \
+                  "per-channel (group_size=-1) W4A16 is symmetric-only; " \
+                  "zero points are rejected at the host");                \
+    }                                                                     \
+  } else if (group_size == 32) {                                          \
+    WVSPLITK_INT4G_W_AC(_YTILE, _UNRL, _W, _AC, _N, 32, _HAS_ZP)          \
+  } else if (group_size == 64) {                                          \
+    WVSPLITK_INT4G_W_AC(_YTILE, _UNRL, _W, _AC, _N, 64, _HAS_ZP)          \
+  } else if (group_size == 128) {                                         \
+    WVSPLITK_INT4G_W_AC(_YTILE, _UNRL, _W, _AC, _N, 128, _HAS_ZP)         \
+  } else {                                                                \
+    TORCH_CHECK(false, "Unsupported group_size=", group_size);            \
+  }
+
+// Launch for shapes whose activation does not fit LDS in one go, falling back
+// to the medium kernel when M or the chunk geometry rules the chunked path
+// out. Its own macro so the CHUNKED instantiations exist only for the tuples
+// this branch selects.
 #define WVSPLITK_INT4G_LAUNCH_CHUNKED(_THRDS, _YTILE, _W, _AC, _UNRL, _N, _GS, \
                                       _HAS_ZP)                                 \
   {                                                                            \
     dim3 block(_THRDS, _W);                                                    \
     int __wvPrGrp = mindiv_int4(M_in, CuCount * _YTILE, _W);                   \
-    /* Gate on what the kernel allocates, not on the host max_lds_len,         \
-       which is get_lds_size_int4()/2 and larger on gfx950. */                 \
-    constexpr int __ldsElems = LDS_SIZE / sizeof(fptype);                      \
-    constexpr int __tuc = (_THRDS) * (_UNRL) * (_AC);                          \
-    constexpr int __kFit = (__ldsElems / (_N)) - (__ldsElems / (_N)) % __tuc;  \
+    /* Gate on what the kernel allocates, not the host's max_lds_len. */       \
+    constexpr int lds_elems = LDS_SIZE / sizeof(fptype);                       \
+    constexpr int k_step = (_THRDS) * (_UNRL) * (_AC);                         \
+    constexpr int k_fit = (lds_elems / (_N)) - (lds_elems / (_N)) % k_step;    \
     /* K % A_CHUNK: the last chunk's span is K - kBase, and a non-multiple     \
        would make load_act_chunk_into_lds read past the final row. */          \
-    if (M_in % (_YTILE) == 0 && __kFit >= __tuc && K_in % (_AC) == 0)          \
+    if (M_in % (_YTILE) == 0 && k_fit >= k_step && K_in % (_AC) == 0)          \
       wvSplitK_int4_hf_sml_<fptype, _THRDS, _YTILE, _W, _AC, _UNRL, _N, _GS,   \
                             _HAS_ZP, /*CHUNKED=*/true>                         \
           <<<grid, block, 0, stream>>>(K_in, M_in, Bx_in, By_in, wptr, aptr,   \
@@ -1415,8 +1393,7 @@ torch::Tensor wvSplitK_int4_g_impl(VLLM_SKINNY_INT4_SIG) {
     }                                                                       \
   }
 
-// group_size == -1 (per-channel) maps to the GS=0 template sentinel, gated
-// on !_HAS_ZP: there is no GROUP_SIZE==0 && HAS_ZERO_POINTS kernel arm.
+// Same per-channel gating as WVSPLIT_INT4G_GS.
 #define WVSPLIT_INT4G_GS_CHUNKED(_YTILE, _UNRL, _N, _HAS_ZP)              \
   if (group_size == -1) {                                                 \
     if constexpr (!(_HAS_ZP)) {                                           \
@@ -1436,185 +1413,132 @@ torch::Tensor wvSplitK_int4_g_impl(VLLM_SKINNY_INT4_SIG) {
     TORCH_CHECK(false, "Unsupported group_size=", group_size);            \
   }
 
-#define WVSPLITK_INT4G(_YTILE, _UNRL, _N, _GS, _HAS_ZP)                     \
-  {                                                                         \
-    constexpr bool any32 = std::ranges::any_of(kRocmArchs, is_gfx<11, 12>); \
-    constexpr bool all32 = std::ranges::all_of(kRocmArchs, is_gfx<11, 12>); \
-    if constexpr (any32) {                                                  \
-      if (all32 || on_gfx_int4<11, 12>()) {                                 \
-        WVSPLITK_INT4G_LAUNCH(32, _YTILE, _UNRL, _N, _GS, _HAS_ZP)          \
-      }                                                                     \
-    }                                                                       \
-    if constexpr (!all32) {                                                 \
-      if (!any32 || !on_gfx_int4<11, 12>()) {                               \
-        WVSPLITK_INT4G_LAUNCH(64, _YTILE, _UNRL, _N, _GS, _HAS_ZP)          \
-      }                                                                     \
-    }                                                                       \
-  }
-
-// See WVSPLIT_INT4G_GS_CHUNKED above for the per-channel gating.
-#define WVSPLIT_INT4G_GS(_YTILE, _UNRL, _N, _HAS_ZP)                      \
-  if (group_size == -1) {                                                 \
-    if constexpr (!(_HAS_ZP)) {                                           \
-      WVSPLITK_INT4G(_YTILE, _UNRL, _N, 0, _HAS_ZP)                       \
-    } else {                                                              \
-      TORCH_CHECK(false,                                                  \
-                  "per-channel (group_size=-1) W4A16 is symmetric-only; " \
-                  "zero points are rejected at the host");                \
-    }                                                                     \
-  } else if (group_size == 32) {                                          \
-    WVSPLITK_INT4G(_YTILE, _UNRL, _N, 32, _HAS_ZP)                        \
-  } else if (group_size == 64) {                                          \
-    WVSPLITK_INT4G(_YTILE, _UNRL, _N, 64, _HAS_ZP)                        \
-  } else if (group_size == 128) {                                         \
-    WVSPLITK_INT4G(_YTILE, _UNRL, _N, 128, _HAS_ZP)                       \
-  } else {                                                                \
-    TORCH_CHECK(false, "Unsupported group_size=", group_size);            \
-  }
-
-// Like WVSPLIT_INT4G_GS but the caller also picks WvPrGrp and A_CHUNK.
-// Mirrors WVSPLIT_INT4G_GS's 4-way group_size demux so a tuned dispatch
-// branch can supply its (YT, UN, W, AC) tuple in one line without
-// re-implementing the group_size switch.  gfx11 only (THRDS=32 hard-
-// coded -- other arches fall through the default WVSPLIT_INT4G_GS path).
-// Same per-channel gating as WVSPLIT_INT4G_GS above.
-#define WVSPLITK_INT4G_GS_W_AC(_YTILE, _UNRL, _W, _AC, _N, _HAS_ZP)          \
-  if (group_size == -1) {                                                    \
-    if constexpr (!(_HAS_ZP)) {                                              \
-      WVSPLITK_INT4G_LAUNCH_W_AC(32, _YTILE, _W, _AC, _UNRL, _N, 0, _HAS_ZP) \
-    } else {                                                                 \
-      TORCH_CHECK(false,                                                     \
-                  "per-channel (group_size=-1) W4A16 is symmetric-only; "    \
-                  "zero points are rejected at the host");                   \
-    }                                                                        \
-  } else if (group_size == 32) {                                             \
-    WVSPLITK_INT4G_LAUNCH_W_AC(32, _YTILE, _W, _AC, _UNRL, _N, 32, _HAS_ZP)  \
-  } else if (group_size == 64) {                                             \
-    WVSPLITK_INT4G_LAUNCH_W_AC(32, _YTILE, _W, _AC, _UNRL, _N, 64, _HAS_ZP)  \
-  } else if (group_size == 128) {                                            \
-    WVSPLITK_INT4G_LAUNCH_W_AC(32, _YTILE, _W, _AC, _UNRL, _N, 128, _HAS_ZP) \
-  } else {                                                                   \
-    TORCH_CHECK(false, "Unsupported group_size=", group_size);               \
-  }
-
 // Per-target tuples; a case they do not cover falls back to the generic
 // tiles below.  Each returns from the caller once it launches.
-#define WVSPLIT_INT4G_GFX1151(__N, _HAS_ZP)                \
-  if constexpr (__N == 1) {                                \
-    if (K_in <= 8192) {                                    \
-      if (M_in >= 512) {                                   \
-        WVSPLITK_INT4G_GS_W_AC(2, 1, 32, 32, __N, _HAS_ZP) \
-      } else {                                             \
-        WVSPLITK_INT4G_GS_W_AC(1, 2, 16, 32, __N, _HAS_ZP) \
-      }                                                    \
-      return;                                              \
-    }                                                      \
-  } else if constexpr (__N == 2) {                         \
-    if (K_in <= 1536 || M_in >= 4096) {                    \
-      WVSPLITK_INT4G_GS_W_AC(2, 1, 32, 16, __N, _HAS_ZP)   \
-      return;                                              \
-    }                                                      \
-  } else if constexpr (__N == 3 || __N == 4) {             \
-    if (M_in >= 256) {                                     \
-      if (M_in >= 512) {                                   \
-        WVSPLITK_INT4G_GS_W_AC(2, 1, 32, 16, __N, _HAS_ZP) \
-      } else {                                             \
-        WVSPLITK_INT4G_GS_W_AC(1, 2, 16, 16, __N, _HAS_ZP) \
-      }                                                    \
-      return;                                              \
-    }                                                      \
-  } else if constexpr (__N == 5 && !(_HAS_ZP)) {           \
-    if (M_in >= 2048) {                                    \
-      WVSPLITK_INT4G_GS_W_AC(2, 1, 32, 16, __N, _HAS_ZP)   \
-      return;                                              \
-    }                                                      \
+#define WVSPLIT_INT4G_GFX1151(__N, _HAS_ZP)               \
+  if constexpr (__N == 1) {                               \
+    if (K_in <= 8192) {                                   \
+      if (M_in >= 512) {                                  \
+        WVSPLIT_INT4G_GS_W_AC(2, 1, 32, 32, __N, _HAS_ZP) \
+      } else {                                            \
+        WVSPLIT_INT4G_GS_W_AC(1, 2, 16, 32, __N, _HAS_ZP) \
+      }                                                   \
+      return;                                             \
+    }                                                     \
+  } else if constexpr (__N == 2) {                        \
+    if (K_in <= 1536 || M_in >= 4096) {                   \
+      WVSPLIT_INT4G_GS_W_AC(2, 1, 32, 16, __N, _HAS_ZP)   \
+      return;                                             \
+    }                                                     \
+  } else if constexpr (__N == 3 || __N == 4) {            \
+    if (M_in >= 256) {                                    \
+      if (M_in >= 512) {                                  \
+        WVSPLIT_INT4G_GS_W_AC(2, 1, 32, 16, __N, _HAS_ZP) \
+      } else {                                            \
+        WVSPLIT_INT4G_GS_W_AC(1, 2, 16, 16, __N, _HAS_ZP) \
+      }                                                   \
+      return;                                             \
+    }                                                     \
+  } else if constexpr (__N == 5 && !(_HAS_ZP)) {          \
+    if (M_in >= 2048) {                                   \
+      WVSPLIT_INT4G_GS_W_AC(2, 1, 32, 16, __N, _HAS_ZP)   \
+      return;                                             \
+    }                                                     \
   }
 
 #define WVSPLIT_INT4G_GFX115X(__N, _HAS_ZP)                              \
   if constexpr (__N == 1) {                                              \
     if (K_in >= 512 && K_in <= ((_HAS_ZP) && bf16_int4 ? 3584 : 8192)) { \
       if (M_in >= 1024) {                                                \
-        WVSPLITK_INT4G_GS_W_AC(2, 2, 32, 32, __N, _HAS_ZP)               \
+        WVSPLIT_INT4G_GS_W_AC(2, 2, 32, 32, __N, _HAS_ZP)                \
         return;                                                          \
       } else if (K_in <= 4096 || (_HAS_ZP)) {                            \
-        WVSPLITK_INT4G_GS_W_AC(1, 2, 16, 32, __N, _HAS_ZP)               \
+        WVSPLIT_INT4G_GS_W_AC(1, 2, 16, 32, __N, _HAS_ZP)                \
         return;                                                          \
       }                                                                  \
     }                                                                    \
   } else if constexpr (__N == 2 && !bf16_int4) {                         \
     if (K_in >= 1024 && K_in <= 2048) {                                  \
       if (K_in > 1536) {                                                 \
-        WVSPLITK_INT4G_GS_W_AC(4, 2, 12, 32, __N, _HAS_ZP)               \
+        WVSPLIT_INT4G_GS_W_AC(4, 2, 12, 32, __N, _HAS_ZP)                \
       } else {                                                           \
-        WVSPLITK_INT4G_GS_W_AC(4, 1, 32, 16, __N, _HAS_ZP)               \
+        WVSPLIT_INT4G_GS_W_AC(4, 1, 32, 16, __N, _HAS_ZP)                \
       }                                                                  \
       return;                                                            \
     }                                                                    \
   } else if constexpr (__N == 3 && !bf16_int4) {                         \
     if (M_in >= 256 && M_in < 2048) {                                    \
-      WVSPLITK_INT4G_GS_W_AC(2, 2, 16, 32, __N, _HAS_ZP)                 \
+      WVSPLIT_INT4G_GS_W_AC(2, 2, 16, 32, __N, _HAS_ZP)                  \
       return;                                                            \
     }                                                                    \
   } else if constexpr (__N == 4 && !((_HAS_ZP) && bf16_int4)) {          \
     if (M_in >= 256 && K_in >= 512 && K_in <= 2048) {                    \
       if (M_in >= 2048) {                                                \
-        WVSPLITK_INT4G_GS_W_AC(2, 1, 32, 16, __N, _HAS_ZP)               \
+        WVSPLIT_INT4G_GS_W_AC(2, 1, 32, 16, __N, _HAS_ZP)                \
       } else {                                                           \
-        WVSPLITK_INT4G_GS_W_AC(2, 1, 12, 32, __N, _HAS_ZP)               \
+        WVSPLIT_INT4G_GS_W_AC(2, 1, 12, 32, __N, _HAS_ZP)                \
       }                                                                  \
       return;                                                            \
     }                                                                    \
   } else if constexpr (__N == 5) {                                       \
     if (M_in >= 1024 && K_in >= 1024) {                                  \
-      WVSPLITK_INT4G_GS_W_AC(4, 1, 12, 16, __N, _HAS_ZP)                 \
+      WVSPLIT_INT4G_GS_W_AC(4, 1, 12, 16, __N, _HAS_ZP)                  \
       return;                                                            \
     }                                                                    \
   }
 
-#define WVSPLIT_INT4G_TILE(_sYT, __N, _HAS_ZP)                         \
-  {                                                                    \
-    [[maybe_unused]] constexpr bool bf16_int4 =                        \
-        std::is_same_v<fptype, __hip_bfloat16>;                        \
-    /* Grouped weights fitting LDS: per-target tuples first. */        \
-    if (K_in * N_in <= max_lds_len && group_size > 0) {                \
-      if (on_gfx1151_int4()) {                                         \
-        WVSPLIT_INT4G_GFX1151(__N, _HAS_ZP)                            \
-      } else if (on_gfx115x_int4()) {                                  \
-        WVSPLIT_INT4G_GFX115X(__N, _HAS_ZP)                            \
-      }                                                                \
-    }                                                                  \
-    if (K_in * N_in > max_lds_len) {                                   \
-      if (_sYT < 30)                                                   \
-        WVSPLIT_INT4G_GS_CHUNKED(4, 2, __N, _HAS_ZP)                   \
-      else if (mindiv_int4(M_in, CuCount * 4, 16) < 16)                \
-        WVSPLIT_INT4G_GS_CHUNKED(2, 2, __N, _HAS_ZP)                   \
-      else                                                             \
-        WVSPLIT_INT4G_GS_CHUNKED(4, 1, __N, _HAS_ZP)                   \
-    } else if (__N >= 3 && _sYT >= 40 && K_in >= 4096 &&               \
-               mindiv_int4(M_in, CuCount * 4, 16) < 16)                \
-      /* YTILE=2 where YTILE=4 would leave wave slots idle. */         \
-      WVSPLIT_INT4G_GS(2, 2, __N, _HAS_ZP)                             \
-    else if (__N >= 4 && _sYT >= 480)                                  \
-      WVSPLIT_INT4G_GS(4, 1, __N, _HAS_ZP)                             \
-    else if (__N >= 3 && _sYT >= 40)                                   \
-      WVSPLIT_INT4G_GS(4, 1, __N, _HAS_ZP)                             \
-    else if (__N >= 3 && _sYT < 40 && (K_in <= 2048 || K_in >= 4096))  \
-      WVSPLIT_INT4G_GS(2, 4, __N, _HAS_ZP)                             \
-    else if (__N >= 3 && _sYT < 40)                                    \
-      WVSPLIT_INT4G_GS(2, 2, __N, _HAS_ZP)                             \
-    else if (__N >= 2)                                                 \
-      WVSPLIT_INT4G_GS(2, 2, __N, _HAS_ZP)                             \
-    else if constexpr (__N == 1) {                                     \
-      /* N>=2 never gets here: the N=1 tuples are not built for it. */ \
-      if (on_gfx_int4<11, 12>() && K_in == 4096)                       \
-        /* AC=32 amortizes on K=4096 rows; W=16 avoids spills. */      \
-        WVSPLITK_INT4G_GS_W_AC(1, 4, 16, 32, __N, _HAS_ZP)             \
-      else if (on_gfx_int4<11, 12>() && K_in % (32 * 32 * 8) == 0)     \
-        /* K a multiple of this tuple's 8192-element K step. */        \
-        WVSPLITK_INT4G_GS_W_AC(2, 8, 16, 32, __N, _HAS_ZP)             \
-      else /* N=1: YTILE=2 beats YTILE=1 across all CuCount values */  \
-        WVSPLIT_INT4G_GS(2, 4, __N, _HAS_ZP)                           \
-    }                                                                  \
+#define WVSPLIT_INT4G_TILE(_sYT, __N, _HAS_ZP)                              \
+  {                                                                         \
+    [[maybe_unused]] constexpr bool bf16_int4 =                             \
+        std::is_same_v<fptype, __hip_bfloat16>;                             \
+    /* Grouped weights fitting LDS: per-target tuples first. */             \
+    if (K_in * N_in <= max_lds_len && group_size > 0) {                     \
+      if (on_gfx1151_int4()) {                                              \
+        WVSPLIT_INT4G_GFX1151(__N, _HAS_ZP)                                 \
+      } else if (on_gfx115x_int4()) {                                       \
+        WVSPLIT_INT4G_GFX115X(__N, _HAS_ZP)                                 \
+      }                                                                     \
+    }                                                                       \
+    if (K_in * N_in > max_lds_len) {                                        \
+      if (_sYT < 30)                                                        \
+        WVSPLIT_INT4G_GS_CHUNKED(4, 2, __N, _HAS_ZP)                        \
+      else if (mindiv_int4(M_in, CuCount * 4, 16) < 16)                     \
+        WVSPLIT_INT4G_GS_CHUNKED(2, 2, __N, _HAS_ZP)                        \
+      else                                                                  \
+        WVSPLIT_INT4G_GS_CHUNKED(4, 1, __N, _HAS_ZP)                        \
+    } else if (__N >= 3 && _sYT >= 40 && K_in >= 4096 &&                    \
+               mindiv_int4(M_in, CuCount * 4, 16) < 16)                     \
+      /* YTILE = 4 is better here, but mindiv_int4 can trim WvPrGrp         \
+         harder at YTILE = 4 than at YTILE = 2, and idle wave rows          \
+         cost more than the tile gains. The K bound keeps this off          \
+         shallow rows, where the k1 loop cannot amortise the extra          \
+         m-tiles. */                                                        \
+      WVSPLIT_INT4G_GS(2, 2, __N, _HAS_ZP)                                  \
+    else if (__N >= 4 && _sYT >= 480)                                       \
+      WVSPLIT_INT4G_GS(4, 1, __N, _HAS_ZP)                                  \
+    else if (__N >= 3 && _sYT >= 40)                                        \
+      WVSPLIT_INT4G_GS(4, 1, __N, _HAS_ZP)                                  \
+    else if (__N >= 3 && _sYT < 40 && (K_in <= 2048 || K_in >= 4096))       \
+      WVSPLIT_INT4G_GS(2, 4, __N, _HAS_ZP)                                  \
+    else if (__N >= 3 && _sYT < 40)                                         \
+      WVSPLIT_INT4G_GS(2, 2, __N, _HAS_ZP)                                  \
+    else if (__N >= 2)                                                      \
+      WVSPLIT_INT4G_GS(2, 2, __N, _HAS_ZP)                                  \
+    else if constexpr (__N == 1) {                                          \
+      /* N >= 2 never gets here, so these tiles are not built for it. */    \
+      if (on_gfx_int4<11, 12>() && K_in == 4096)                            \
+        /* A_CHUNK = 32 doubles the per-thread load granularity, and a      \
+           K = 4096 row has the work to amortise it. _W stays at 16         \
+           because A_CHUNK = 32 with _W = 32 spills. */                     \
+        WVSPLIT_INT4G_GS_W_AC(1, 4, 16, 32, __N, _HAS_ZP)                   \
+      else if (on_gfx_int4<11, 12>() && K_in % (32 * 32 * 8) == 0)          \
+        /* Deep-K rows dividing this tuple's K step exactly, where UNRL = 8 \
+           gives each row a 4 KB contiguous run. A K leaving a large ragged \
+           tail has too few k1 iterations to hide it. */                    \
+        WVSPLIT_INT4G_GS_W_AC(2, 8, 16, 32, __N, _HAS_ZP)                   \
+      else /* N=1: YTILE=2 beats YTILE=1 across all CuCount values */       \
+        WVSPLIT_INT4G_GS(2, 4, __N, _HAS_ZP)                                \
+    }                                                                       \
   }
 
 // Inner dispatch: shared by both symmetric and asymmetric paths. N is the
@@ -1649,7 +1573,8 @@ torch::Tensor wvSplitK_int4_g_impl(VLLM_SKINNY_INT4_SIG) {
       });
 
 #undef WVSPLITK_INT4G_LAUNCH_W_AC
-#undef WVSPLITK_INT4G_GS_W_AC
+#undef WVSPLITK_INT4G_W_AC
+#undef WVSPLIT_INT4G_GS_W_AC
 #undef WVSPLITK_INT4G_LAUNCH
 #undef WVSPLITK_INT4G
 #undef WVSPLIT_INT4G_GS
