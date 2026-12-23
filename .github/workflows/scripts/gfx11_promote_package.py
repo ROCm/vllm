@@ -9,12 +9,13 @@ guaranteed to reproduce them: AMDGPU codegen has been nondeterministic
 (ROCm/llvm-project#4513), and GPU code objects embed the compiler's install
 path (ROCm/llvm-project#5813).
 
-    # Fetch gfx11-v0.30.1rc4's wheels from the index and write 0.30.1 wheels
+    # Fetch gfx11-v0.30.1rc4's wheels from the index and write 0.30.1 wheels;
+    # refused unless 0.30.1 is the line's next release (0.30.1, then 0.30.1.1, ...)
     python gfx11_promote_package.py promote --tag gfx11-v0.30.1 \\
         --rc-tag gfx11-v0.30.1rc4 --out-dir dist/ \\
         --index-url https://rocm.frameworks-nightlies.amd.com/whl-multi-arch-staging/vllm-gfx11-dev/
 
-    # Same, from a local RC wheel
+    # Same, from a local RC wheel (no index, so no next-release check)
     python gfx11_promote_package.py promote --tag gfx11-v0.30.1 \\
         --rc-tag gfx11-v0.30.1rc4 --out-dir dist/ --rc-wheel vllm-0.30.1rc4+...whl
 
@@ -40,6 +41,7 @@ import tempfile
 import urllib.parse
 import urllib.request
 import zipfile
+from collections.abc import Iterable
 from pathlib import Path
 
 from gfx11_release_version import parse_tag
@@ -234,43 +236,91 @@ class _Links(html.parser.HTMLParser):
             self.hrefs.append(href)
 
 
-def fetch_rc_wheels(index_url: str, rc_public: Version, dest: Path) -> list[Path]:
+def index_wheels(index_url: str) -> dict[str, str]:
+    """Wheel filename -> download URL, for every vllm wheel on the index."""
     page_url = urllib.parse.urljoin(index_url.rstrip("/") + "/", f"{PACKAGE}/")
     links = _Links()
     with urllib.request.urlopen(page_url) as response:
         links.feed(response.read().decode())
-    wheels = []
+    wheels = {}
     for href in links.hrefs:
         url = urllib.parse.urljoin(page_url, href).partition("#")[0]
         filename = urllib.parse.unquote(url.rsplit("/", 1)[-1])
-        if not filename.endswith(".whl"):
-            continue
-        _, version, _, _ = parse_wheel_filename(filename)
-        if Version(version.public) != rc_public:
+        if filename.endswith(".whl"):
+            wheels[filename] = url
+    return wheels
+
+
+def wheel_public_version(filename: str) -> Version:
+    return Version(parse_wheel_filename(filename)[1].public)
+
+
+def download_rc_wheels(
+    wheels: dict[str, str], rc_public: Version, dest: Path
+) -> list[Path]:
+    paths = []
+    for filename, url in wheels.items():
+        if wheel_public_version(filename) != rc_public:
             continue
         path = dest / filename
         with urllib.request.urlopen(url) as response, open(path, "wb") as f:
             shutil.copyfileobj(response, f, 1 << 20)
         print(f"Downloaded {filename}")
-        wheels.append(path)
-    if not wheels:
-        raise ValueError(f"no {PACKAGE} {rc_public} wheels at {page_url}")
-    return wheels
+        paths.append(path)
+    if not paths:
+        raise ValueError(f"no {PACKAGE} {rc_public} wheels on the index")
+    return paths
+
+
+def check_release(final: Version, rc: Version) -> None:
+    """The release keeps the RC's X.Y.Z and may add a 4th field: 0.30.1rc2
+    can become 0.30.1 or 0.30.1.1, but never 0.30.2.
+    """
+    if final.is_prerelease:
+        raise ValueError(f"{final} is an RC; promote to a final version")
+    if not rc.is_prerelease:
+        raise ValueError(f"{rc} is not an RC")
+    if final.release[:3] != rc.release[:3]:
+        raise ValueError(f"{final} does not keep {rc}'s X.Y.Z")
+    if final <= rc:
+        raise ValueError(f"{final} is older than {rc}")
+
+
+def check_next_release(final: Version, published: Iterable[Version]) -> None:
+    """Each X.Y.Z line releases X.Y.Z, then X.Y.Z.1, X.Y.Z.2, ... with no gaps;
+    other lines (an older line's hotfix, say) are independent."""
+    line = [
+        v.release
+        for v in published
+        if not v.is_prerelease and v.release[:3] == final.release[:3]
+    ]
+    # Compare release tuples: Version treats 0.30.1.0 and 0.30.1 as equal.
+    newest = max(line, default=None)
+    expected = (
+        final.release[:3]
+        if newest is None
+        else (*newest[:3], (newest[3] if len(newest) > 3 else 0) + 1)
+    )
+    if final.release != expected:
+        after = "" if newest is None else f" after {'.'.join(map(str, newest))}"
+        raise ValueError(
+            f"{final} is not the next release: expected "
+            f"{'.'.join(map(str, expected))}{after}"
+        )
 
 
 def promote(args: argparse.Namespace) -> None:
     final_public = parse_tag(args.tag)
     rc_public = parse_tag(args.rc_tag)
-    if final_public.is_prerelease:
-        raise ValueError(f"{args.tag} is an RC tag; promote to a final tag")
-    if not rc_public.is_prerelease or rc_public.base_version != str(final_public):
-        raise ValueError(f"{args.rc_tag} is not an RC of {args.tag}")
+    check_release(final_public, rc_public)
 
     with tempfile.TemporaryDirectory() as tmp:
         if args.rc_wheel:
             rc_paths = [Path(p) for p in args.rc_wheel]
         else:
-            rc_paths = fetch_rc_wheels(args.index_url, rc_public, Path(tmp))
+            wheels = index_wheels(args.index_url)
+            check_next_release(final_public, {wheel_public_version(w) for w in wheels})
+            rc_paths = download_rc_wheels(wheels, rc_public, Path(tmp))
         for rc_path in rc_paths:
             rc = Wheel(rc_path)
             if Version(rc.version.public) != rc_public:
@@ -297,9 +347,13 @@ def main() -> None:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p = sub.add_parser("promote", help="Rewrite RC wheels to the final version")
-    p.add_argument("--tag", required=True, help="Final release tag, e.g. gfx11-v0.30.1")
     p.add_argument(
-        "--rc-tag", required=True, help="Approved RC tag, e.g. gfx11-v0.30.1rc4"
+        "--tag",
+        required=True,
+        help="Release tag, e.g. gfx11-v0.30.1 or gfx11-v0.30.1.1",
+    )
+    p.add_argument(
+        "--rc-tag", required=True, help="Approved RC tag, e.g. gfx11-v0.30.1rc2"
     )
     source = p.add_mutually_exclusive_group(required=True)
     source.add_argument("--index-url", help="PEP 503 index the RC was published to")

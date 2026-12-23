@@ -6,7 +6,7 @@ on:
       - gfx11
       - 'gfx11-release/**'
     tags:
-      # Final tags are promoted from their RC by promote-gfx11-release.yml.
+      # Releases are promoted from an RC by dispatching promote-gfx11-release.yml.
       - 'gfx11-v*rc*'
   pull_request:
   workflow_dispatch:

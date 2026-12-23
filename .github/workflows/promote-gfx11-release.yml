@@ -1,35 +1,41 @@
 name: Promote gfx11 release wheel
 
-# A final release tag ships the approved RC's wheel with only its version
-# rewritten, so the binaries are the ones QA tested; a rebuild can produce
-# different GPU code. RC tags are built by build-rocm-wheels.yml.
+# A release ships an approved RC's wheel with only its version rewritten, so
+# the binaries are the ones QA tested; a rebuild can produce different GPU
+# code. RC tags are built by build-rocm-wheels.yml.
 on:
-  push:
-    tags:
-      - 'gfx11-v*'
-      - '!gfx11-v*rc*'
   workflow_dispatch:
     inputs:
-      release_tag:
-        description: 'Dry run, never publishes: final tag to promote (e.g. gfx11-v0.30.1). Run it from the approved RC tag: the newest gfx11-v0.30.1rc* tag on that commit is promoted.'
+      rc_tag:
+        description: 'Approved RC tag to promote, not necessarily the newest (e.g. gfx11-v0.30.1rc2)'
         required: true
+      release_tag:
+        description: 'Release tag on the RC''s commit, pushed beforehand (a dry run only warns if missing); keeps the RC''s X.Y.Z, optionally plus .N (e.g. gfx11-v0.30.1 or gfx11-v0.30.1.1)'
+        required: true
+      dry_run:
+        description: 'Run every check and the promotion, but do not publish'
+        type: boolean
+        default: true
 
 concurrency:
-  group: promote-gfx11-release-${{ github.ref }}
+  # Serialized so two promotions can't both pass the next-release check
+  # against the same index.
+  group: promote-gfx11-release
   cancel-in-progress: false
+
+env:
+  RC_TAG: ${{ inputs.rc_tag }}
+  RELEASE_TAG: ${{ inputs.release_tag }}
+  DRY_RUN: ${{ inputs.dry_run }}
+  INDEX_URL: https://rocm.frameworks-nightlies.amd.com/whl-multi-arch-staging/vllm-gfx11-dev/
 
 jobs:
   promote-gfx11-release:
-    # A dispatch is a dry run: nothing is published and the branch guard only warns.
-    if: github.event_name == 'workflow_dispatch' || github.repository_owner == 'ROCm'
+    if: github.repository_owner == 'ROCm' || inputs.dry_run
     runs-on: ubuntu-latest
     permissions:
       id-token: write
       contents: read
-    env:
-      RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || github.event.inputs.release_tag }}
-      DRY_RUN: ${{ github.event_name != 'push' }}
-      INDEX_URL: https://rocm.frameworks-nightlies.amd.com/whl-multi-arch-staging/vllm-gfx11-dev/
 
     steps:
       - name: Checkout code
@@ -38,36 +44,43 @@ jobs:
           fetch-depth: 0
           fetch-tags: true
 
-      - name: Find the approved RC
-        id: rc
+      - name: Check the RC and release tags
+        id: tags
         run: |
-          if [[ "$RELEASE_TAG" == *rc* ]]; then
-            echo "::error::$RELEASE_TAG is an RC tag; build it with build-rocm-wheels.yml"
+          fail() {
+            echo "::error::$1"
             exit 1
+          }
+          # Any ref can dry-run, but a release must run the promotion code
+          # that was reviewed into gfx11.
+          if [ "$DRY_RUN" != true ] && [ "$GITHUB_REF" != refs/heads/gfx11 ]; then
+            fail "publishing runs only from gfx11, not $GITHUB_REF"
           fi
-          BRANCH="gfx11-release/v$(echo "${RELEASE_TAG#gfx11-v}" | cut -d. -f1-3)"
-          if ! git merge-base --is-ancestor HEAD "origin/$BRANCH" 2>/dev/null; then
-            if [ "$DRY_RUN" = true ]; then
-              echo "::warning::$RELEASE_TAG is not on $BRANCH"
-            else
-              echo "::error::$RELEASE_TAG is not on $BRANCH"
-              exit 1
-            fi
+          git show-ref --verify --quiet "refs/tags/$RC_TAG" || fail "no tag $RC_TAG"
+          RC_SHA=$(git rev-parse "refs/tags/$RC_TAG^{commit}")
+          RC_VERSION=${RC_TAG#gfx11-v}
+          BRANCH="gfx11-release/v$(echo "${RC_VERSION%rc*}" | cut -d. -f1-3)"
+          git merge-base --is-ancestor "$RC_SHA" "origin/$BRANCH" ||
+            fail "$RC_TAG is not on $BRANCH"
+          # People push release tags, not CI, so whoever may push gfx11-v*
+          # tags decides what gets released.
+          if git show-ref --verify --quiet "refs/tags/$RELEASE_TAG"; then
+            RELEASE_SHA=$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")
+            [ "$RELEASE_SHA" = "$RC_SHA" ] ||
+              fail "$RELEASE_TAG is on $RELEASE_SHA, not $RC_TAG's commit $RC_SHA"
+          elif [ "$DRY_RUN" = true ]; then
+            echo "::warning::$RELEASE_TAG does not exist yet; push it on $RC_SHA to publish"
+          else
+            fail "push $RELEASE_TAG on $RC_TAG's commit $RC_SHA first"
           fi
-          # QA approves an RC; the final tag goes on that RC's commit.
-          RC_TAG=$(git tag --points-at HEAD --list "${RELEASE_TAG}rc*" | sort -V | tail -1)
-          if [ -z "$RC_TAG" ]; then
-            echo "::error::no ${RELEASE_TAG}rc* tag on this commit"
-            exit 1
-          fi
-          echo "Promoting $RC_TAG"
-          echo "rc_tag=$RC_TAG" >> "$GITHUB_OUTPUT"
+          echo "Promoting $RC_TAG ($RC_SHA) to $RELEASE_TAG"
+          echo "rc_sha=$RC_SHA" >> "$GITHUB_OUTPUT"
 
       - name: Promote RC wheel
         run: |
           pip install packaging
           python .github/workflows/scripts/gfx11_promote_package.py promote \
-            --tag "$RELEASE_TAG" --rc-tag "${{ steps.rc.outputs.rc_tag }}" \
+            --tag "$RELEASE_TAG" --rc-tag "$RC_TAG" \
             --index-url "$INDEX_URL" --out-dir dist/
           # pip rejects a wheel whose filename and metadata disagree.
           pip install --no-deps --no-compile --target "$RUNNER_TEMP/promoted" dist/*.whl
@@ -102,5 +115,5 @@ jobs:
             echo ""
             echo "**Index**: [\`${INDEX_URL}\`](${INDEX_URL})"
             echo ""
-            echo "Promoted from \`${{ steps.rc.outputs.rc_tag }}\`: same files apart from the version. Pin the same torch/ROCm stack as that RC."
+            echo "Promoted from \`${RC_TAG}\` (\`${{ steps.tags.outputs.rc_sha }}\`): same files apart from the version. Pin the same torch/ROCm stack as that RC."
           } >> "$GITHUB_STEP_SUMMARY"
