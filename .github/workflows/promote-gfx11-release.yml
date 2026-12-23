@@ -1,0 +1,106 @@
+name: Promote gfx11 release wheel
+
+# A final release tag ships the approved RC's wheel with only its version
+# rewritten, so the binaries are the ones QA tested; a rebuild can produce
+# different GPU code. RC tags are built by build-rocm-wheels.yml.
+on:
+  push:
+    tags:
+      - 'gfx11-v*'
+      - '!gfx11-v*rc*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Dry run, never publishes: final tag to promote (e.g. gfx11-v0.30.1). Run it from the approved RC tag: the newest gfx11-v0.30.1rc* tag on that commit is promoted.'
+        required: true
+
+concurrency:
+  group: promote-gfx11-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  promote-gfx11-release:
+    # A dispatch is a dry run: nothing is published and the branch guard only warns.
+    if: github.event_name == 'workflow_dispatch' || github.repository_owner == 'ROCm'
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || github.event.inputs.release_tag }}
+      DRY_RUN: ${{ github.event_name != 'push' }}
+      INDEX_URL: https://rocm.frameworks-nightlies.amd.com/whl-multi-arch-staging/vllm-gfx11-dev/
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Find the approved RC
+        id: rc
+        run: |
+          if [[ "$RELEASE_TAG" == *rc* ]]; then
+            echo "::error::$RELEASE_TAG is an RC tag; build it with build-rocm-wheels.yml"
+            exit 1
+          fi
+          BRANCH="gfx11-release/v$(echo "${RELEASE_TAG#gfx11-v}" | cut -d. -f1-3)"
+          if ! git merge-base --is-ancestor HEAD "origin/$BRANCH" 2>/dev/null; then
+            if [ "$DRY_RUN" = true ]; then
+              echo "::warning::$RELEASE_TAG is not on $BRANCH"
+            else
+              echo "::error::$RELEASE_TAG is not on $BRANCH"
+              exit 1
+            fi
+          fi
+          # QA approves an RC; the final tag goes on that RC's commit.
+          RC_TAG=$(git tag --points-at HEAD --list "${RELEASE_TAG}rc*" | sort -V | tail -1)
+          if [ -z "$RC_TAG" ]; then
+            echo "::error::no ${RELEASE_TAG}rc* tag on this commit"
+            exit 1
+          fi
+          echo "Promoting $RC_TAG"
+          echo "rc_tag=$RC_TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Promote RC wheel
+        run: |
+          pip install packaging
+          python .github/workflows/scripts/gfx11_promote_package.py promote \
+            --tag "$RELEASE_TAG" --rc-tag "${{ steps.rc.outputs.rc_tag }}" \
+            --index-url "$INDEX_URL" --out-dir dist/
+          # pip rejects a wheel whose filename and metadata disagree.
+          pip install --no-deps --no-compile --target "$RUNNER_TEMP/promoted" dist/*.whl
+
+      - name: Configure AWS credentials via OIDC
+        if: env.DRY_RUN != 'true'
+        uses: aws-actions/configure-aws-credentials@8df5847569e6427dd6c4fb1cf565c83acfa8afa7 # v6.0.0
+        with:
+          role-to-assume: arn:aws:iam::661452401056:role/framework-vllm-nightlies
+          aws-region: us-east-1
+
+      - name: Publish release wheel
+        if: env.DRY_RUN != 'true'
+        run: |
+          pip install boto3
+          python .github/workflows/scripts/upload_wheel_s3.py \
+            --bucket framework-whls-nightlies \
+            --index-prefix whl-multi-arch-staging/vllm-gfx11-dev \
+            --package vllm \
+            --wheel-dir dist/ \
+            --no-overwrite
+
+      - name: Summary
+        run: |
+          WHEEL_NAME=$(find dist -name '*.whl' -printf '%f\n' | head -1)
+          VERSION=$(echo "$WHEEL_NAME" | cut -d- -f2)
+          {
+            if [ "$DRY_RUN" = true ]; then echo "**Dry run: not published.**"; echo ""; fi
+            echo "## Release wheel \`${VERSION}\`"
+            echo ""
+            echo "**Wheel**: \`${WHEEL_NAME}\`"
+            echo ""
+            echo "**Index**: [\`${INDEX_URL}\`](${INDEX_URL})"
+            echo ""
+            echo "Promoted from \`${{ steps.rc.outputs.rc_tag }}\`: same files apart from the version. Pin the same torch/ROCm stack as that RC."
+          } >> "$GITHUB_STEP_SUMMARY"
