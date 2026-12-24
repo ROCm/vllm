@@ -437,6 +437,32 @@ def prefault_on(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize(
+    ("is_rocm", "is_integrated", "expected"),
+    [(False, True, True), (False, False, False), (True, True, False)],
+    ids=["cuda-integrated", "cuda-discrete", "rocm-integrated"],
+)
+def test_copy_weight_prefault_is_not_taken_on_rocm(
+    monkeypatch: pytest.MonkeyPatch, is_rocm: bool, is_integrated: bool, expected: bool
+) -> None:
+    """On a ROCm integrated GPU the copy is faster without the touch."""
+    from types import SimpleNamespace
+
+    import vllm.model_executor.utils as utils
+
+    monkeypatch.setattr(
+        utils,
+        "current_platform",
+        SimpleNamespace(
+            is_rocm=lambda: is_rocm, is_integrated_gpu=lambda device_id: is_integrated
+        ),
+    )
+    # Bypass the cache, it would keep the answer of the real platform.
+    is_integrated_gpu = utils._is_integrated_gpu.__wrapped__
+    assert is_integrated_gpu(torch.device("cuda", 0)) is expected
+    assert is_integrated_gpu(torch.device("cpu")) is False
+
+
+@pytest.mark.parametrize(
     "src",
     [
         torch.tensor(0.5),
