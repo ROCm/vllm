@@ -86,6 +86,9 @@ _ROCM_DEVICE_ID_NAME_MAP: dict[str, str] = {
     "0x7550": "AMD_Radeon_RX9070XT",  # gfx1201
     "0x7551": "AMD_Radeon_R9700",  # gfx1201
 }
+# Bit of amdsmi's ASIC flags (`ids_flags` of the amdgpu driver, see
+# AMDGPU_IDS_FLAGS_FUSION in amdgpu_drm.h): the GPU is integrated in an APU.
+_AMDGPU_IDS_FLAGS_FUSION = 0x1
 
 
 @lru_cache(maxsize=8)
@@ -176,7 +179,13 @@ def _amdsmi_gcn_arch(handle) -> str:
     return amdsmi_get_gpu_asic_info(handle).get("target_graphics_version", "")
 
 
-def _amdsmi_total_memory(handle) -> int:
+def _amdsmi_total_memory(handle) -> int | None:
+    """Total VRAM of a discrete GPU, None for an integrated one.
+
+    On an APU, HIP may allocate from GTT instead of the reserved VRAM.
+    """
+    if amdsmi_get_gpu_asic_info(handle).get("flags", 0) & _AMDGPU_IDS_FLAGS_FUSION:
+        return None
     return amdsmi_get_gpu_memory_total(handle, AmdSmiMemoryType.VRAM)
 
 
@@ -1174,9 +1183,15 @@ class RocmPlatform(Platform):
         # the parent process).
         try:
             visible_device_id = cls.logical_device_id_to_visible_device_id(device_id)
-            return _query_visible_gpu_from_amdsmi(
+            total_memory = _query_visible_gpu_from_amdsmi(
                 _amdsmi_total_memory, visible_device_id
             )
+            if total_memory is None:
+                # Ask HIP which pool the APU can allocate from.
+                total_memory = _get_visible_gpu_properties(
+                    visible_device_id, ("total_memory",)
+                )[0]
+            return int(total_memory)
         except Exception as e:
             logger.debug("Failed to get total memory via amdsmi: %s", e)
             logger.warning_once(
