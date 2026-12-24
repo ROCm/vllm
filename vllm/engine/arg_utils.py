@@ -3154,11 +3154,19 @@ class EngineArgs:
             # GB10 (DGX Spark, cc 12.1) has the memory but not the compute of
             # a large discrete GPU, keep it on the small tier.
             is_gb10 = current_platform.is_device_capability((12, 1))
+            # So does an AMD APU, whose device memory size is a firmware
+            # setting. The device is only asked when the tier depends on it.
+            is_amd_apu = (
+                current_platform.is_rocm()
+                and 70 * GiB_bytes <= device_memory < 160 * GiB_bytes
+                and current_platform.is_integrated_gpu()
+            )
         except Exception:
             # This is only used to set default_max_num_batched_tokens
             device_memory = 0
             device_name = ""
             is_gb10 = False
+            is_amd_apu = False
 
         # NOTE(Kuntai): Setting large `max_num_batched_tokens` for A100 reduces
         # throughput, see PR #17885 for more details.
@@ -3177,6 +3185,7 @@ class EngineArgs:
             device_memory >= 70 * GiB_bytes
             and "a100" not in device_name
             and not is_gb10
+            and not is_amd_apu
         ):
             # For GPUs like H100 and H200, use larger offline defaults.
             default_max_num_batched_tokens = {
