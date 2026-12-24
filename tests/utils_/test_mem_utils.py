@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import os
+import mmap
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -217,6 +217,34 @@ def test_memory_snapshot_integrated_gpu_accounting(
         assert snapshot.non_torch_memory == snapshot.cuda_memory - 8 * GiB
 
 
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm only")
+@pytest.mark.parametrize("apu_first", [True, False])
+def test_rocm_apu_total_uses_visible_hip_pool(monkeypatch, apu_first):
+    """An APU with 1 GiB reserved can expose a 62 GiB GTT pool to HIP."""
+    from vllm.platforms import rocm
+
+    handles = ["apu", "discrete"] if apu_first else ["discrete", "apu"]
+    monkeypatch.setattr(rocm, "amdsmi_get_processor_handles", lambda: handles)
+    monkeypatch.setattr(
+        rocm, "amdsmi_get_gpu_asic_info", lambda h: {"flags": int(h == "apu")}
+    )
+    monkeypatch.setattr(
+        rocm,
+        "amdsmi_get_gpu_memory_total",
+        lambda h, _: (1 if h == "apu" else 16) * GiB,
+    )
+
+    def properties(device, names, init_cuda=False):
+        assert device == 0
+        assert not init_cuda
+        values = {"total_memory": 62 * GiB, "is_integrated": True}
+        return tuple(values[k] for k in names)
+
+    monkeypatch.setattr(rocm, "cuda_get_device_properties", properties)
+    assert current_platform.get_device_total_memory(0) == 62 * GiB
+    assert current_platform.is_integrated_gpu(0)
+
+
 # Cases measured on a 128 GiB Strix Halo (gfx1151). HIP reports the GTT limit
 # while it serves allocations from GTT, and the carve-out otherwise.
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm only")
@@ -303,7 +331,7 @@ def test_rocm_apu_allocates_from_gtt(
     props = MagicMock(pci_domain_id=0, pci_bus_id=0xC3, pci_device_id=0)
 
     ttm_path = tmp_path / "pages_limit"
-    page_size = os.sysconf("SC_PAGE_SIZE")
+    page_size = mmap.PAGESIZE
     pages = 0 if ttm_limit is None else int(ttm_limit * GiB) // page_size
     ttm_path.write_text(f"{pages}\n")
 

@@ -91,7 +91,11 @@ def set_weight_attrs(
 
 @functools.cache
 def _is_integrated_gpu(device: torch.device) -> bool:
-    return device.type == "cuda" and current_platform.is_integrated_gpu(device.index)
+    return (
+        device.type == "cuda"
+        and not current_platform.is_rocm()
+        and current_platform.is_integrated_gpu(device.index)
+    )
 
 
 # 1-byte dtypes whose bytes are the value (raw bytes, MX scales, packed FP4)
@@ -116,6 +120,9 @@ def copy_weight_(dst: torch.Tensor, src: torch.Tensor) -> torch.Tensor:
     PyTorch already stages non-contiguous and dtype-converting copies through
     a CPU temporary. Sources with at most one element are skipped: they count
     as contiguous with any stride, which `view(torch.uint8)` rejects.
+
+    ROCm is left out: on an integrated GPU there the copy is faster without
+    the touch.
     """
     if (
         src.dtype != dst.dtype

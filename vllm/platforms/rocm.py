@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import importlib.metadata
+import mmap
+import multiprocessing
 import os
 import platform
 import threading
@@ -18,6 +20,7 @@ from torch.distributed.distributed_c10d import is_nccl_available
 
 import vllm.envs as envs
 from vllm.logger import init_logger
+from vllm.utils.platform_utils import cuda_get_device_properties
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from . import rocm_device_memory
@@ -184,10 +187,27 @@ def _query_gcn_arch_from_amdsmi() -> str:
     raise RuntimeError("amdsmi did not return valid GCN arch")
 
 
+# amdgpu_drm.h, ASIC flags reported by amdsmi.
+_AMDGPU_IDS_FLAGS_FUSION = 0x1
+
+
+def _hip_property(device_id: int | None, name: str):
+    # Daemonic workers cannot fork a subprocess to query HIP.
+    return cuda_get_device_properties(
+        device_id, (name,), init_cuda=multiprocessing.current_process().daemon
+    )[0]
+
+
 @with_amdsmi_context
-def _query_total_memory_from_amdsmi(physical_device_id: int) -> int:
-    """Query total VRAM (bytes) from amdsmi. Raises if not available."""
+def _query_total_memory_from_amdsmi(physical_device_id: int) -> int | None:
+    """Use HIP on APU hosts, where the allocatable pool may be GTT."""
     handles = amdsmi_get_processor_handles()
+    # amdsmi and HIP can enumerate a mixed host in different orders.
+    if any(
+        amdsmi_get_gpu_asic_info(h).get("flags", 0) & _AMDGPU_IDS_FLAGS_FUSION
+        for h in handles
+    ):
+        return None
     handle = handles[physical_device_id]
     return amdsmi_get_gpu_memory_total(handle, AmdSmiMemoryType.VRAM)
 
@@ -234,7 +254,7 @@ def _query_ttm_limit() -> int | None:
         pages = int(_TTM_PAGES_LIMIT_PATH.read_text())
     except Exception:
         return None
-    return pages * os.sysconf("SC_PAGE_SIZE") if pages > 0 else None
+    return pages * mmap.PAGESIZE if pages > 0 else None
 
 
 # HIP reports the backing pool's size exactly; allow a little slack.
@@ -1166,26 +1186,20 @@ class RocmPlatform(Platform):
 
     @classmethod
     def get_device_total_memory(cls, device_id: int = 0) -> int:
-        # Query total VRAM via amdsmi so we don't initialize a HIP context in
-        # the calling process. torch.cuda.get_device_properties() creates a
-        # HIP context, which makes vLLM fall back from `fork` to `spawn` for
-        # worker processes. Keeping this query context-free preserves `fork`
-        # where it is otherwise valid (e.g. out-of-tree models registered in
-        # the parent process).
         try:
-            physical_device_id = cls.device_id_to_physical_device_id(device_id)
-            return _query_total_memory_from_amdsmi(physical_device_id)
+            physical_id = cls.device_id_to_physical_device_id(device_id)
+            total = _query_total_memory_from_amdsmi(physical_id)
+            if total is not None:
+                return total
         except Exception as e:
             logger.debug("Failed to get total memory via amdsmi: %s", e)
-            logger.warning_once(
-                "Failed to get total memory via amdsmi, falling back to "
-                "torch.cuda. This will initialize CUDA."
-            )
-        return torch.cuda.get_device_properties(device_id).total_memory
+
+        visible_id = cls.logical_device_id_to_visible_device_id(device_id)
+        return int(_hip_property(visible_id, "total_memory"))
 
     @classmethod
     def is_integrated_gpu(cls, device_id: int | None = 0) -> bool:
-        return bool(torch.cuda.get_device_properties(device_id).is_integrated)
+        return bool(_hip_property(device_id, "is_integrated"))
 
     @classmethod
     def pre_register_and_update(

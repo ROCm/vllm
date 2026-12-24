@@ -1279,6 +1279,7 @@ def test_get_batch_defaults_gb10_stays_on_small_tier(
         get_device_total_memory=lambda: mem_gib * GiB_bytes,
         get_device_name=lambda: name,
         is_device_capability=lambda cap: cap == capability,
+        is_rocm=lambda: False,
         is_tpu=lambda: False,
         is_cpu=lambda: False,
     )
@@ -1286,3 +1287,58 @@ def test_get_batch_defaults_gb10_stays_on_small_tier(
     tokens, seqs = EngineArgs.get_batch_defaults(1)
     assert tokens[UsageContext.OPENAI_API_SERVER] == expected_api_tokens
     assert seqs[UsageContext.OPENAI_API_SERVER] == expected_api_seqs
+
+
+@pytest.mark.parametrize(
+    (
+        "mem_gib",
+        "integrated",
+        "device_queries",
+        "expected_api_tokens",
+        "expected_api_seqs",
+    ),
+    [
+        (96, True, 1, 2048, 256),
+        (96, False, 1, 8192, 1024),
+        (62, True, 0, 2048, 256),
+        (70, True, 1, 2048, 256),
+        (160, True, 0, 16384, 1024),
+    ],
+    ids=["apu-96g", "discrete-96g", "apu-62g", "apu-70g", "apu-160g"],
+)
+def test_get_batch_defaults_amd_apu_stays_on_small_tier(
+    monkeypatch,
+    mem_gib,
+    integrated,
+    device_queries,
+    expected_api_tokens,
+    expected_api_seqs,
+):
+    """The device memory of an AMD APU is a firmware setting and can reach
+    70 GiB without the compute of a large discrete GPU."""
+    from types import SimpleNamespace
+
+    from vllm.usage.usage_lib import UsageContext
+    from vllm.utils.mem_constants import GiB_bytes
+
+    queries = []
+
+    def is_integrated_gpu():
+        queries.append(1)
+        return integrated
+
+    stub = SimpleNamespace(
+        get_device_total_memory=lambda: mem_gib * GiB_bytes,
+        get_device_name=lambda: "amd radeon",
+        is_device_capability=lambda cap: False,
+        is_rocm=lambda: True,
+        is_integrated_gpu=is_integrated_gpu,
+        is_tpu=lambda: False,
+        is_cpu=lambda: False,
+    )
+    monkeypatch.setattr("vllm.engine.arg_utils.current_platform", stub)
+    tokens, seqs = EngineArgs.get_batch_defaults(1)
+    assert tokens[UsageContext.OPENAI_API_SERVER] == expected_api_tokens
+    assert seqs[UsageContext.OPENAI_API_SERVER] == expected_api_seqs
+    # Asking the device costs a subprocess in the front-end.
+    assert len(queries) == device_queries

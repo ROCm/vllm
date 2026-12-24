@@ -105,6 +105,14 @@ This policy has two benefits:
 
 ### Performance Tuning with Chunked Prefill
 
+On AMD integrated GPUs, the memory pool reported by HIP can come from system
+RAM (GTT) or firmware-reserved VRAM. vLLM bounds GTT by host memory and uses
+the HIP figures directly for reserved VRAM. For an APU with 70 GiB to less
+than 160 GiB, `vllm serve` starts with the same batch defaults as a smaller
+GPU (2,048 tokens and 256 sequences). Model-specific settings can adjust
+these defaults. Use `--max-num-batched-tokens` and `--max-num-seqs` to
+choose limits for your workload.
+
 You can tune the performance by adjusting `max_num_batched_tokens`:
 
 - Smaller values (e.g., 2048) achieve better ITL because there are fewer prefills slowing down decodes.
