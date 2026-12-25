@@ -1418,6 +1418,14 @@ class GroupCoordinator:
         return self.device_communicator.recv(size, dtype, src)
 
     def destroy(self):
+        if hasattr(self, "_k31_merge_inbox"):
+            inbox = self._k31_merge_inbox
+            torch.cuda.synchronize(inbox.rounds.device)
+            torch.distributed.barrier(group=self.cpu_group)
+            inbox.pool.close_peer_buffers()
+            torch.distributed.barrier(group=self.cpu_group)
+            inbox.pool.close()
+            del self._k31_merge_inbox
         # Device communicators can own collective workspaces whose teardown
         # uses these process groups (for example FlashInfer PCIe IPC barriers).
         # Release them before destroying the groups they depend on.

@@ -468,6 +468,11 @@ def _topk(
     if rows == 0:
         return
     kernel_rows = rows if step_rows is None else step_rows
+    from vllm.models.kimi_k3.amd.hip_kernels import hip_kernel
+
+    if (kernel := hip_kernel("topk_decode")) is not None:
+        if kernel.try_top_k_decode(logits, 1, lengths.reshape(-1), out, k):
+            return
     if (
         gluon
         and kernel_rows <= 64

@@ -151,6 +151,7 @@ def _merge_dcp_topk_global(
     logits_dtype: torch.dtype = torch.float32,
     num_positions: int | None = None,
     direct_max_rows: int = 0,
+    packed: torch.Tensor | None = None,
 ) -> None:
     """Merge each DCP rank's local top-K into the global top-K.
 
@@ -180,10 +181,21 @@ def _merge_dcp_topk_global(
             select_dcp_candidates,
         )
 
-        packed = pack_dcp_candidates(
-            logits, topk_indices, dcp_rank, dcp_world_size, cp_interleave, row_starts
-        )
+        # packed: the top-k kernel has packed its winners, topk_indices has no ids yet
+        if packed is None:
+            packed = pack_dcp_candidates(
+                logits,
+                topk_indices,
+                dcp_rank,
+                dcp_world_size,
+                cp_interleave,
+                row_starts,
+            )
         gathered = get_dcp_group().all_gather(packed, dim=1)
+        from vllm.models.kimi_k3.amd.hip_kernels import hip_kernel
+
+        if (kernel := hip_kernel("dcp_merge")) is not None:
+            select_dcp_candidates = kernel.select_dcp_candidates
         select_dcp_candidates(gathered, topk_indices)
         return
 

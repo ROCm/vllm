@@ -138,6 +138,10 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             )
 
             self._fused_qkv_conv_fn = causal_conv1d_split_qkv_triton_tile_fn
+            from vllm.models.kimi_k3.amd.hip_kernels import hip_kernel
+
+            if (kernel := hip_kernel("kda_conv")) is not None:
+                self._fused_qkv_conv_fn = kernel.causal_conv1d_split_qkv
 
         # Keep f_a before the narrow beta shard, then pad each TP-local row to
         # select the aligned BF16 GEMM path. The padding also avoids an Inductor
@@ -421,9 +425,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         skip_o_proj: bool = False,
     ) -> torch.Tensor:
         if self._kda_persist is not None and isinstance(hidden_states, torch.Tensor):
-            persist_out = self._forward_persist(
-                hidden_states, skip_o_proj=skip_o_proj
-            )
+            persist_out = self._forward_persist(hidden_states, skip_o_proj=skip_o_proj)
             if persist_out is not None:
                 if skip_o_proj:
                     return persist_out
@@ -520,7 +522,9 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             or w_in.dtype != torch.bfloat16
             or w_fb.dtype != torch.bfloat16
             or w_o.dtype != torch.bfloat16
-            or not (w_in.is_contiguous() and w_fb.is_contiguous() and w_o.is_contiguous())
+            or not (
+                w_in.is_contiguous() and w_fb.is_contiguous() and w_o.is_contiguous()
+            )
             or w_in.shape != (self._kda_persist.N_IN, self.hidden_size)
             or w_fb.shape != (self.local_projection_size, self.head_dim)
             or w_o.shape != (self.hidden_size, self.local_projection_size)

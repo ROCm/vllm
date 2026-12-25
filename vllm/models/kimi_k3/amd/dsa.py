@@ -228,7 +228,7 @@ def _indexer(
         )
     # the Gluon kernel is faster than the radix kernel up to 64 rows only
     if gluon_topk and rows <= 64:
-        from aiter.ops.triton.topk_decode import top_k_per_row_decode_gluon
+        from vllm.models.kimi_k3.amd.hip_kernels import top_k_per_row_decode_gluon
 
         top_k_per_row_decode_gluon(
             logits, 1, ends, out[:rows], out.shape[1], values=scores[:rows]
@@ -342,6 +342,11 @@ def _fp4_prologue(
 def _select(logits, lengths, out, values=None):
     rows, width = logits.shape
     k = out.shape[1]
+    from vllm.models.kimi_k3.amd.hip_kernels import hip_kernel
+
+    if (kernel := hip_kernel("topk_decode")) is not None:
+        if kernel.try_top_k_decode(logits, 1, lengths, out, k, values):
+            return
     if values is not None:
         from aiter.ops.topk import top_k_per_row_decode
 

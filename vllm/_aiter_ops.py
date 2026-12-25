@@ -3605,6 +3605,14 @@ class rocm_aiter_ops:
         """
         from aiter.ops.topk import top_k_per_row_decode
 
+        from vllm.models.kimi_k3.amd.hip_kernels import hip_kernel
+
+        # This kernel always takes the smallest index of equal scores, so it serves both values of `stable`
+        if (kernel := hip_kernel("topk_decode")) is not None:
+            if kernel.try_top_k_decode(
+                logits, next_n, seq_lens, topk_indices, topk_tokens, values
+            ):
+                return
         top_k_per_row_decode(
             logits,
             next_n,
@@ -4702,6 +4710,11 @@ class rocm_aiter_ops:
 
         from aiter.ops.triton.attention.sparse_mla import sparse_mla_fwd
 
+        if kv_format == "fp8_k3_mla_640" and return_lse and not has_invalid:
+            from vllm.models.kimi_k3.amd.hip_kernels import hip_kernel
+
+            if (kernel := hip_kernel("sparse_prefill")) is not None:
+                sparse_mla_fwd = kernel.sparse_mla_fwd
         _, lse = sparse_mla_fwd(
             q,
             kv_buffer,

@@ -1702,7 +1702,10 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
             if self.k3_fused_q:
                 q_pair, q = q, ql_nope
             elif self.kv_cache_dtype == "fp8_k3_mla_640":
-                q = rocm_aiter_ops.k3_mla_640().k3_mla_640_q_pack(ql_nope, q_pe)
+                from vllm.models.kimi_k3.amd.hip_kernels import hip_kernel
+
+                pack = hip_kernel("q_pack") or rocm_aiter_ops.k3_mla_640()
+                q = pack.k3_mla_640_q_pack(ql_nope, q_pe)
             elif fp8_attention and not fp8_ds_mla_cache:
                 q = layer._decode_concat_quant_fp8_op(  # type: ignore[attr-defined]
                     ql_nope, q_pe, layer._q_scale
@@ -1770,6 +1773,33 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                     )
                     .view(torch.float32)
                 )
+                if (
+                    self.dcp_world_size in (2, 4, 8)
+                    and self.kv_cache_dtype == "fp8_k3_mla_640"
+                    and q_pair is None
+                    and self.kv_lora_rank == 512
+                    and self.qk_rope_head_dim == 64
+                    and attn_metadata.topk_tokens == 2048
+                    and attn_metadata.attn_out_dtype == torch.bfloat16
+                ):
+                    from vllm.models.kimi_k3.amd.hip_kernels import hip_kernel
+
+                    if (kernel := hip_kernel("sparse_decode")) is not None:
+                        result = kernel.run(
+                            q,
+                            kv_c_and_k_pe_cache,
+                            scores,
+                            self.topk_indices_buffer[:num_actual_toks],
+                            attn_metadata.req_id_per_token[:num_actual_toks],
+                            attn_metadata.block_table,
+                            self.dcp_rank,
+                            attn_metadata.block_size,
+                            block_stride_rows,
+                            self.scale,
+                            True,
+                        )
+                        if result is not None:
+                            return result
                 token_pages = attn_metadata._dcp_token_pages
                 if token_pages is None or token_pages.shape[0] != num_actual_toks:
                     token_pages = attn_metadata.block_table[

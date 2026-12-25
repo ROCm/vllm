@@ -463,7 +463,11 @@ def _cp_lse_common(
     lses = cp_group.all_gather(cp_attn_lse, dim=0).reshape(
         (cp_group.world_size,) + cp_attn_lse.shape
     )
-    out, lse = correct_attn_out(
+    from vllm.models.kimi_k3.amd.hip_kernels import hip_kernel
+
+    kernel = hip_kernel("lse_correction")
+    correct = correct_attn_out if kernel is None else kernel.correct_attn_out
+    out, lse = correct(
         cp_attn_out,
         lses,
         cp_group.rank_in_group,

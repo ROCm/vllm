@@ -430,6 +430,24 @@ def dsa_sparse_mla_fwd(
     return (out, lse) if return_lse else out
 
 
+def _k31_dcp_output(
+    group, partial, lse, seq_lens, qsl, rank, base_e, num_decodes=None, page_size=None
+):
+    from .hip_kernels.exchange import on, try_exchange
+    from .ops.dsa_mono_dcp import dsa_correct_attn_out_hm, dsa_mask_empty_shards_
+
+    if on():
+        out = try_exchange(
+            group, partial, lse, seq_lens, qsl, rank, base_e, num_decodes, page_size
+        )
+        if out is not None:
+            return out
+    dsa_mask_empty_shards_(lse, seq_lens, qsl)
+    lses = group.all_gather(lse, dim=0).view(group.world_size, *lse.shape)
+    corr_hm = dsa_correct_attn_out_hm(partial, lses, rank, is_base_e=base_e)
+    return group.reduce_scatter(corr_hm, dim=0)
+
+
 class KimiK3DSADecodeMono:
     """Decode-only DSA layer chain; `forward` returns None for any other step."""
 
@@ -600,9 +618,7 @@ class KimiK3DSADecodeMono:
             and 1
             <= rows
             <= (
-                _PERSIST_DSA_DCP1_MAX_ROWS
-                if dcp_ws == 1
-                else _PERSIST_DSA_DCP_MAX_ROWS
+                _PERSIST_DSA_DCP1_MAX_ROWS if dcp_ws == 1 else _PERSIST_DSA_DCP_MAX_ROWS
             )
             and N == 24
             and P == 128
@@ -792,18 +808,50 @@ class KimiK3DSADecodeMono:
                         q_is_ag = False
 
                     # DCP-L2a: Fused score merge + native block_size slot map + q_ag unpack/FP8 + Sparse MLA + Reduce + Empty-Shard Mask
-                    att_partial, lse_partial = run_persist_dsa_dcp_mla(
-                        scores_rm=scores_rm,
-                        local_topk=local_topk,
-                        q_src=q_src,
-                        mla_cache=mla_cache_u8,
-                        mla_bt=mla_bt,
-                        dcp_rank=attn.impl.dcp_rank,
-                        next_n=p_next_n,
-                        mla_sm_scale=attn.impl.scale,
-                        is_lse_base_e=dcp_mgr.is_lse_base_on_e,
-                        q_is_ag=q_is_ag,
-                    )
+                    partial = None
+                    if (
+                        dcp_ws in (2, 4, 8)
+                        and q_is_ag
+                        and dcp_mgr.is_lse_base_on_e
+                        and not dcp_mgr.use_a2a
+                        and attn_metadata.block_size == mla_cache_u8.shape[1]
+                        and attn_metadata.req_id_per_token is not None
+                    ):
+                        from .hip_kernels import hip_kernel
+
+                        kernel = hip_kernel("sparse_decode")
+                        if kernel is not None:
+                            flat, phys = flat_kv_row_view(
+                                mla_cache_u8, attn_metadata.block_size
+                            )
+                            partial = kernel.run(
+                                q_src,
+                                flat,
+                                scores_rm,
+                                local_topk,
+                                attn_metadata.req_id_per_token[:rows],
+                                mla_bt[:p_batch],
+                                attn.impl.dcp_rank,
+                                attn_metadata.block_size,
+                                phys,
+                                attn.impl.scale,
+                                prod=False,
+                                next_n=p_next_n,
+                            )
+                    if partial is None:
+                        partial = run_persist_dsa_dcp_mla(
+                            scores_rm=scores_rm,
+                            local_topk=local_topk,
+                            q_src=q_src,
+                            mla_cache=mla_cache_u8,
+                            mla_bt=mla_bt,
+                            dcp_rank=attn.impl.dcp_rank,
+                            next_n=p_next_n,
+                            mla_sm_scale=attn.impl.scale,
+                            is_lse_base_e=dcp_mgr.is_lse_base_on_e,
+                            q_is_ag=q_is_ag,
+                        )
+                    att_partial, lse_partial = partial
 
                     # Collective 3 & 4: LSE combine + head reduce-scatter (or A2A combine)
                     if not dcp_mgr.use_a2a:
@@ -940,7 +988,7 @@ class KimiK3DSADecodeMono:
                 out_values=dcp_scores,
             )
         else:
-            from aiter.ops.triton.topk_decode import top_k_per_row_decode_gluon
+            from vllm.models.kimi_k3.amd.hip_kernels import top_k_per_row_decode_gluon
 
             lengths = decode.seq_lens.reshape(-1)
             index_cache = idx.k_cache.kv_cache.unsqueeze(-2)
@@ -980,7 +1028,9 @@ class KimiK3DSADecodeMono:
                 from .ops.dsa_split_logits import launch_split_logits
 
                 logits = _decode_logits_workspace(rows, logits_width)
-                launch_split_logits(q_idx, qs_idx, index_cache, weights, lengths, bt, logits)
+                launch_split_logits(
+                    q_idx, qs_idx, index_cache, weights, lengths, bt, logits
+                )
             else:
                 logits = rocm_mxfp4_paged_mqa_logits(
                     payload.reshape(batch, -1, H, D // 2),
@@ -1073,8 +1123,22 @@ class KimiK3DSADecodeMono:
                 .view(torch.float32)
                 .view(dcp_ws, rows, idx.topk_tokens)
             )
-            _, blk_stride_rows = flat_kv_row_view(kv_cache, attn_metadata.block_size)
-            packed_slots, kv_indptr = dsa_dcp_merge_scores(
+            from .hip_kernels import hip_kernel
+
+            flat_kv, blk_stride_rows = flat_kv_row_view(
+                kv_cache, attn_metadata.block_size
+            )
+            local_mla = None
+            if (
+                dcp_ws in (2, 4, 8)
+                and idx.topk_tokens == 2048
+                and hidden.dtype == torch.bfloat16
+                and not dcp_mgr.use_a2a
+                and dcp_mgr.direct_query_gather_max_tokens == 0
+                and dcp_mgr.query_storage_heads is None
+            ):
+                local_mla = hip_kernel("sparse_decode")
+            merge_args = (
                 scores_rm,
                 topk,
                 attn_metadata.req_id_per_token[:rows],
@@ -1083,6 +1147,9 @@ class KimiK3DSADecodeMono:
                 attn_metadata.block_size,
                 blk_stride_rows,
             )
+            fused_partial = None
+            if local_mla is None:
+                packed_slots, kv_indptr = dsa_dcp_merge_scores(*merge_args)
 
             # 6: in-place W_UK absorb into [M, N, L+R] + DCP query all-gather
             mqa_q_local = q.new_empty((rows, N, L + R))
@@ -1099,30 +1166,44 @@ class KimiK3DSADecodeMono:
                 q_ag = dcp_group.all_gather(mqa_q_local, dim=0).view(
                     dcp_ws, rows, N, L + R
                 )
-                mqa_q = dsa_q_ag_unpack(q_ag)
+                if local_mla is not None:
+                    fused_partial = local_mla.run(
+                        q_ag,
+                        flat_kv,
+                        *merge_args,
+                        attn.impl.scale,
+                        False,
+                    )
+                    if fused_partial is None:
+                        packed_slots, kv_indptr = dsa_dcp_merge_scores(*merge_args)
+                if fused_partial is None:
+                    mqa_q = dsa_q_ag_unpack(q_ag)
             else:
                 assert dcp_mgr.query_gather is not None
                 mqa_q = dcp_mgr.query_gather(mqa_q_local)
 
             # 7: tuned fp8_k3_mla_640 sparse MLA (H = dcp_ws * N, return_lse=True)
-            att_partial = hidden.new_empty((rows, dcp_ws * N, L))
-            att_partial, lse_partial = cast(
-                tuple[torch.Tensor, torch.Tensor],
-                dsa_sparse_mla_fwd(
-                    mqa_q[..., :L],
-                    mqa_q[..., L:],
-                    kv_cache,
-                    kv_indptr,
-                    attn.impl.scale,
-                    packed_slots,
-                    attn_metadata.req_id_per_token[:rows],
-                    attn_metadata.block_table,
-                    att_partial,
-                    return_lse=True,
-                    keys_per_row=-(-attn_metadata.topk_tokens // dcp_ws),
-                    req_topk=False,
-                ),
-            )
+            if fused_partial is not None:
+                att_partial, lse_partial = fused_partial
+            else:
+                att_partial = hidden.new_empty((rows, dcp_ws * N, L))
+                att_partial, lse_partial = cast(
+                    tuple[torch.Tensor, torch.Tensor],
+                    dsa_sparse_mla_fwd(
+                        mqa_q[..., :L],
+                        mqa_q[..., L:],
+                        kv_cache,
+                        kv_indptr,
+                        attn.impl.scale,
+                        packed_slots,
+                        attn_metadata.req_id_per_token[:rows],
+                        attn_metadata.block_table,
+                        att_partial,
+                        return_lse=True,
+                        keys_per_row=-(-attn_metadata.topk_tokens // dcp_ws),
+                        req_topk=False,
+                    ),
+                )
 
             # 8a: DCP empty-shard mask + LSE combine + head reduce-scatter
             decode_meta = attn_metadata.decode
@@ -1133,17 +1214,17 @@ class KimiK3DSADecodeMono:
             )
             qsl = attn_metadata.query_start_loc[: attn_metadata.num_decodes + 1]
             if not dcp_mgr.use_a2a:
-                dsa_mask_empty_shards_(lse_partial, seq_lens, qsl)
-                lses = dcp_group.all_gather(lse_partial, dim=0).view(
-                    dcp_ws, rows, dcp_ws * N
-                )
-                corr_hm = dsa_correct_attn_out_hm(
+                att = _k31_dcp_output(
+                    dcp_group,
                     att_partial,
-                    lses,
+                    lse_partial,
+                    seq_lens,
+                    qsl,
                     attn.impl.dcp_rank,
-                    is_base_e=dcp_mgr.is_lse_base_on_e,
-                )
-                att = dcp_group.reduce_scatter(corr_hm, dim=0).transpose(0, 1)
+                    dcp_mgr.is_lse_base_on_e,
+                    attn_metadata.num_decodes,
+                    attn_metadata.block_size,
+                ).transpose(0, 1)
             else:
                 att = dcp_mgr.combine(
                     att_partial,

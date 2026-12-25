@@ -58,4 +58,8 @@ def load_kda_mono(build_directory: str | None = None, save_temps: bool = False):
             build_directory=build_directory,
             with_cuda=True,
         )
+        from vllm.models.kimi_k3.amd.hip_kernels import hip_kernel
+
+        if (kernel := hip_kernel("kda_decode")) is not None:
+            _module = kernel.wrap(_module)
     return _module

@@ -167,6 +167,10 @@ def _gluon_prefill_top_k_fn():
         from aiter.ops.triton.topk_prefill import top_k_per_row_prefill
     except ImportError:
         return None
+    from vllm.models.kimi_k3.amd.hip_kernels import hip_kernel
+
+    if (kernel := hip_kernel("topk_prefill")) is not None:
+        return kernel.top_k_per_row_prefill
     return top_k_per_row_prefill
 
 
@@ -1492,6 +1496,16 @@ def exchange_shardq_topk(
     topk_buffer[:, :width].index_copy_(0, rows, gathered)
 
 
+def _k31_prefill_mqa_fn():
+    from vllm.models.kimi_k3.amd.hip_kernels import hip_kernel
+
+    if (kernel := hip_kernel("mqa_prefill")) is not None:
+        return kernel.mxfp4_mqa_logits
+    from aiter.ops.triton.attention.mqa_logits_mxfp4 import mxfp4_mqa_logits
+
+    return mxfp4_mqa_logits
+
+
 def rocm_mxfp4_paged_mqa_logits(
     q: torch.Tensor,
     q_scale: torch.Tensor,
@@ -1525,6 +1539,20 @@ def rocm_mxfp4_paged_mqa_logits(
         q_scale = q_scale.reshape(rows // per_req, per_req, *q_scale.shape[2:])
         block_table = block_table[::per_req]
     out = _decode_logits_workspace(rows, max_model_len)
+    from vllm.models.kimi_k3.amd.hip_kernels import hip_kernel
+
+    uneven = {}
+    if (kernel := hip_kernel("mqa_decode")) is not None:
+        mxfp4_paged_mqa_logits = kernel.mxfp4_paged_mqa_logits
+        starts = decode_metadata.query_start_loc
+        if (
+            next_n == 1
+            and not decode_metadata.decode_is_uniform
+            and block_table.shape[0] == rows
+            and starts is not None
+        ):
+            # The rows of one request share its key loads
+            uneven = {"starts": starts, "rows_per_request": per_req}
     return mxfp4_paged_mqa_logits(
         q,
         q_scale,
@@ -1534,6 +1562,7 @@ def rocm_mxfp4_paged_mqa_logits(
         block_table,
         max_model_len,
         out=out,
+        **uneven,
     )
 
 
@@ -1793,9 +1822,7 @@ def rocm_aiter_sparse_attn_indexer(
                     cache_layout=resolved_cache_layout,
                 )
             if prefill_q_scale is not None:
-                from aiter.ops.triton.attention.mqa_logits_mxfp4 import (
-                    mxfp4_mqa_logits,
-                )
+                mxfp4_mqa_logits = _k31_prefill_mqa_fn()
 
                 logits = mxfp4_mqa_logits(
                     prefill_q[chunk.token_start : chunk.token_end],
@@ -1846,8 +1873,19 @@ def rocm_aiter_sparse_attn_indexer(
             ]
 
             num_rows = logits.shape[0]
+            packed = None
+            from vllm.models.kimi_k3.amd.hip_kernels import takes_prefill_top_k
 
-            if rocm_aiter_ops.is_indexer_top_k_supported(
+            if not takes_prefill_top_k(
+                logits,
+                chunk.cu_seqlen_ks,
+                chunk.cu_seqlen_ke,
+                topk_indices,
+                topk_tokens,
+                dcp_rank,
+                dcp_world_size,
+                cp_interleave,
+            ) and rocm_aiter_ops.is_indexer_top_k_supported(
                 is_prefill=True,
                 compress_ratio=compress_ratio,
                 num_rows=num_rows,
@@ -1864,13 +1902,29 @@ def rocm_aiter_sparse_attn_indexer(
             elif (
                 gluon_topk := _gluon_prefill_top_k(topk_tokens, chunk.max_seqlen_k)
             ) is not None:
-                gluon_topk(
-                    logits,
-                    chunk.cu_seqlen_ks,
-                    chunk.cu_seqlen_ke,
-                    topk_indices,
-                    topk_tokens,
-                )
+                from vllm.models.kimi_k3.amd.hip_kernels import hip_kernel
+
+                if (
+                    dcp_world_size > 1
+                    and (kernel := hip_kernel("topk_pack")) is not None
+                ):
+                    packed = kernel.top_k_and_pack(
+                        logits,
+                        chunk.cu_seqlen_ks,
+                        chunk.cu_seqlen_ke,
+                        topk_tokens,
+                        dcp_rank,
+                        dcp_world_size,
+                        cp_interleave,
+                    )
+                if packed is None:
+                    gluon_topk(
+                        logits,
+                        chunk.cu_seqlen_ks,
+                        chunk.cu_seqlen_ke,
+                        topk_indices,
+                        topk_tokens,
+                    )
             else:
                 # The kernel writes out of bounds when ke < ks.
                 torch.ops._C.top_k_per_row_prefill(
@@ -1891,6 +1945,7 @@ def rocm_aiter_sparse_attn_indexer(
                 dcp_world_size,
                 cp_interleave,
                 chunk.cu_seqlen_ks,
+                packed=packed,
             )
 
         exchange_shardq_topk(
@@ -1999,7 +2054,22 @@ def rocm_aiter_sparse_attn_indexer(
             max_compressed_seq_len = decode_max_model_len
         else:
             max_compressed_seq_len = layer_attn_metadata.max_seq_len // compress_ratio
+        from vllm.models.kimi_k3.amd.hip_kernels import hip_kernel
+
         if (
+            k31
+            and decode_metadata.seq_lens.numel() == num_rows
+            and (kernel := hip_kernel("topk_decode")) is not None
+            and kernel.try_top_k_decode(
+                logits,
+                1,
+                decode_metadata.seq_lens.reshape(-1),
+                topk_indices,
+                topk_tokens,
+            )
+        ):
+            pass  # done by our kernel
+        elif (
             gluon_decode_topk
             and k31
             and num_rows <= 64
@@ -2012,7 +2082,7 @@ def rocm_aiter_sparse_attn_indexer(
             # with smallest-index ties, in ascending index order. Measured
             # faster than the radix kernel up to 64 rows at every context
             # length and slower beyond, so larger steps keep the radix kernel.
-            from aiter.ops.triton.topk_decode import top_k_per_row_decode_gluon
+            from vllm.models.kimi_k3.amd.hip_kernels import top_k_per_row_decode_gluon
 
             top_k_per_row_decode_gluon(
                 logits,
