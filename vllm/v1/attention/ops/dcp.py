@@ -1802,6 +1802,12 @@ class MLADCPManager:
                 cp_group=self.group,
                 is_lse_base_on_e=is_lse_base_on_e,
             )
+        elif not use_pcp:
+            from vllm.models.kimi_k3.amd.hip_kernels.vup_exchange.vupx import attach
+
+            self.v_up_proj_combine = attach(
+                self, num_heads, head_dim, dtype, is_lse_base_on_e
+            )
         combine_fn = (
             dcp_a2a_lse_reduce
             if self.use_a2a

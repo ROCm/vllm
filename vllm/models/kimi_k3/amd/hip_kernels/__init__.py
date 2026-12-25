@@ -32,6 +32,11 @@ KERNELS = {
     "q_pack": ("q_pack.qpack", False),
     "topk_pack": ("topk_pack.topk_pack", False),
     "kda_conv": ("kda_conv.kda_conv", False),
+    "own_select": ("own_select.merge", False),
+    "allreduce": ("allreduce", False),
+    "gather": ("gather", False),
+    "index_step": ("index_step", False),
+    "vup_exchange": ("vup_exchange.vupx", False),
 }
 
 

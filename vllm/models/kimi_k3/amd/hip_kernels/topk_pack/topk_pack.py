@@ -41,9 +41,9 @@ class _Args(ctypes.Structure):
 
 
 @functools.cache
-def _launcher(waves):
+def _launcher(waves, planar=False):
     here = os.path.dirname(os.path.abspath(__file__))
-    name = f"libtopk_pack_w{waves}.so"
+    name = f"libtopk_pack_{'planar_' if planar else ''}w{waves}.so"
     launch = ctypes.CDLL(os.path.join(here, name)).launch_topk_pack
     launch.argtypes = [ctypes.c_int, ctypes.POINTER(_Args), ctypes.c_void_p]
     launch.restype = None
@@ -100,15 +100,22 @@ def takes(logits, row_starts, row_ends, k, rank, world_size, interleave):
     )
 
 
-def top_k_and_pack(logits, row_starts, row_ends, k, rank, world_size, interleave):
+def top_k_and_pack(
+    logits, row_starts, row_ends, k, rank, world_size, interleave, planar=False
+):
     """int64 [rows, k] for the all-gather of the DCP merge, or None.
+
+    planar: int32 [2, rows, k] instead, the high words (scores), then the low words.
 
     Callers must supply 0 <= start <= end <= width for every row, as for the top-k.
     """
     if not takes(logits, row_starts, row_ends, k, rank, world_size, interleave):
         return None
     rows, width = logits.shape
-    packed = torch.empty((rows, K), dtype=torch.int64, device=logits.device)
+    if planar:
+        packed = torch.empty((2, rows, K), dtype=torch.int32, device=logits.device)
+    else:
+        packed = torch.empty((rows, K), dtype=torch.int64, device=logits.device)
     args = _Args(
         *(t.data_ptr() for t in (logits, row_starts, row_ends, packed)),
         logits.stride(0),
@@ -119,5 +126,5 @@ def top_k_and_pack(logits, row_starts, row_ends, k, rank, world_size, interleave
         None,
     )
     stream = torch.cuda.current_stream(logits.device).cuda_stream
-    _launcher(_waves(rows, width))(0, ctypes.byref(args), stream)
+    _launcher(_waves(rows, width), planar)(0, ctypes.byref(args), stream)
     return packed

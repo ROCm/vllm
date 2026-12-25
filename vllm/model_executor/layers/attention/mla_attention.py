@@ -1585,8 +1585,34 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     mqa_q = get_tp_group().all_gather(mqa_q, dim=1)
             else:
                 if isinstance(mqa_q, tuple):
-                    # concatenate mqa_ql_nope and mqa_q_pe -> (B, N, L + P)
-                    mqa_q = torch.cat(mqa_q, dim=-1)
+                    pack = None
+                    if (
+                        self.kv_cache_dtype == "fp8_k3_mla_640"
+                        and not qrep_decode
+                        and self.dcp_manager.direct_query_gather_max_tokens == 0
+                        and self.dcp_manager.query_storage_heads is None
+                    ):
+                        from vllm.models.kimi_k3.amd.hip_kernels import (
+                            hip_kernel,
+                            picked,
+                        )
+
+                        # Switch, rows and capture decide the format, the same on all
+                        # ranks. A rank whose library does not load packs with the
+                        # installed kernel: same bytes. For few rows outside a graph
+                        # the extra call costs the host more than the gather saves.
+                        if "q_pack" in picked() and (
+                            mqa_q[0].shape[0] > 512
+                            or torch.cuda.is_current_stream_capturing()
+                        ):
+                            pack = hip_kernel("q_pack") or rocm_aiter_ops.k3_mla_640()
+                    # Packed records are 640 bytes per head, BF16 is 1,152.
+                    # All ranks need the same switch.
+                    mqa_q = (
+                        torch.cat(mqa_q, dim=-1)
+                        if pack is None
+                        else pack.k3_mla_640_q_pack(*mqa_q)
+                    )
                 if not qrep_decode:
                     assert self.dcp_manager.query_gather is not None
                     mqa_q = self.dcp_manager.query_gather(mqa_q)

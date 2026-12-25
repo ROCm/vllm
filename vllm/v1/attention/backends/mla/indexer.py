@@ -445,6 +445,7 @@ class DeepseekV32IndexerPrefillChunkMetadata:
     max_local_total_seq_lens: int = 0
 
     pcp_deinterleave_idx: torch.Tensor | None = None
+    local_token_to_seq: torch.Tensor | None = None
 
 
 class BuildPrefillChunkMetadataKernel(

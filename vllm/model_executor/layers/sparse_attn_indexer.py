@@ -152,6 +152,7 @@ def _merge_dcp_topk_global(
     num_positions: int | None = None,
     direct_max_rows: int = 0,
     packed: torch.Tensor | None = None,
+    own_only: bool = False,
 ) -> None:
     """Merge each DCP rank's local top-K into the global top-K.
 
@@ -191,6 +192,16 @@ def _merge_dcp_topk_global(
                 cp_interleave,
                 row_starts,
             )
+        from vllm.models.kimi_k3.amd.hip_kernels import hip_kernel
+
+        # own_only: nothing reads the ids of other ranks. All ranks decide alike.
+        if (
+            own_only
+            and (kernel := hip_kernel("own_select")) is not None
+            and kernel.takes(packed.shape[-2], topk_tokens, dcp_world_size)
+        ):
+            kernel.merge(get_dcp_group(), packed, topk_indices, dcp_rank)
+            return
         gathered = get_dcp_group().all_gather(packed, dim=1)
         from vllm.models.kimi_k3.amd.hip_kernels import hip_kernel
 

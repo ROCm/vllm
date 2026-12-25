@@ -1722,8 +1722,38 @@ def rocm_aiter_sparse_attn_indexer(
     has_prefill = layer_attn_metadata.num_prefills > 0
     num_decode_tokens = layer_attn_metadata.num_decode_tokens
     k31 = _ON_GFX1250 and cache_layout == "NORMAL"
+    from vllm.models.kimi_k3.amd.hip_kernels import hip_kernel
+
+    skip_prefill_fill = False
     if not k31 or dcp_world_size > 1:
-        topk_indices_buffer[: hidden_states.shape[0]] = -1
+        clear_rows = hidden_states.shape[0]
+        if (
+            k31
+            and has_prefill
+            and not use_pcp
+            and q_scale is not None
+            and hip_kernel("index_step") is not None
+            and topk_tokens == 2048
+            and topk_indices_buffer.shape[1] == topk_tokens
+            and topk_indices_buffer.is_contiguous()
+            and not (has_decode and layer_attn_metadata.decode.requires_padding)
+        ):
+            # The DCP merge writes every column, including -1 for missing keys.
+            # Only skip a contiguous prefill suffix. Keep the decode prefix,
+            # graph padding, ShardQ layouts and any gaps on the original route.
+            meta = layer_attn_metadata.prefill
+            if meta.shardq_gather_indices is None and meta.shardq_split is None:
+                end = num_decode_tokens
+                for part in meta.chunks:
+                    if part.token_start != end or part.token_end < end:
+                        break
+                    end = part.token_end
+                else:
+                    if end == clear_rows and end > num_decode_tokens:
+                        skip_prefill_fill = True
+                        clear_rows = num_decode_tokens
+        if clear_rows:
+            topk_indices_buffer[:clear_rows] = -1
 
     # during speculative decoding, k may be padded to the CUDA graph batch
     # size while slot_mapping only covers actual tokens.
@@ -1775,25 +1805,30 @@ def rocm_aiter_sparse_attn_indexer(
             prefill_q, prefill_weights = q_fp8[indices], weights[indices]
             if q_scale is not None:
                 prefill_q_scale = q_scale[indices]
+        from vllm.models.kimi_k3.amd.hip_kernels import hip_kernel
+
+        # Without ShardQ each rank reads only its own ids of the merge result.
+        own = hip_kernel("own_select")
+        own_only = (
+            own is not None
+            and own.takes(1, topk_tokens, dcp_world_size)
+            and prefill_metadata.shardq_gather_indices is None
+            and prefill_metadata.shardq_split is None
+        )
         for chunk in prefill_metadata.chunks:
             local_length = chunk.total_seq_lens
             cu_lens, token_to_seq = chunk.cu_seq_lens, chunk.token_to_seq
             if dcp_world_size > 1:
                 local_length = chunk.local_total_seq_lens
                 cu_lens = chunk.local_cu_seq_lens
-                token_to_seq = (
-                    torch.searchsorted(
-                        cu_lens,
-                        torch.arange(local_length, device=q_fp8.device),
-                        right=True,
-                    ).to(torch.int32)
-                    - 1
-                )
                 if local_length == 0:
                     selected = topk_indices_buffer[
                         chunk.token_start : chunk.token_end, :topk_tokens
                     ]
-                    selected.fill_(-1)
+                    # Zero-width pack_dcp_candidates creates all-invalid keys
+                    # without consulting the previous contents of selected.
+                    if not skip_prefill_fill:
+                        selected.fill_(-1)
                     _merge_dcp_topk_global(
                         torch.empty(
                             (selected.shape[0], 0),
@@ -1805,6 +1840,7 @@ def rocm_aiter_sparse_attn_indexer(
                         dcp_rank,
                         dcp_world_size,
                         cp_interleave,
+                        own_only=own_only,
                     )
                     continue
             k_fp8 = k_fp8_full[:local_length]
@@ -1812,6 +1848,20 @@ def rocm_aiter_sparse_attn_indexer(
             # Query-split sub-chunks of one request share the K workspace
             # filled by the first sub-chunk.
             if not chunk.skip_kv_gather:
+                if dcp_world_size > 1:
+                    token_to_seq = chunk.local_token_to_seq
+                    if token_to_seq is None:
+                        token_to_seq = (
+                            torch.searchsorted(
+                                cu_lens,
+                                torch.arange(local_length, device=q_fp8.device),
+                                right=True,
+                                out_int32=True,
+                            )
+                            - 1
+                        )
+                        if hip_kernel("index_step") is not None:
+                            chunk.local_token_to_seq = token_to_seq
                 cp_gather_indexer_k_quant_cache_triton(
                     kv_cache,
                     k_fp8,
@@ -1892,6 +1942,10 @@ def rocm_aiter_sparse_attn_indexer(
                 max_valid_seq_len=chunk.max_seqlen_k,
                 topk_tokens=topk_tokens,
             ):
+                # This dispatcher can select several external kernels.
+                # Preserve padding for partial writes before localization.
+                if skip_prefill_fill:
+                    topk_indices.fill_(-1)
                 _launch_aiter_top_k_per_row_prefill(
                     logits,
                     chunk.cu_seqlen_ks,
@@ -1916,6 +1970,7 @@ def rocm_aiter_sparse_attn_indexer(
                         dcp_rank,
                         dcp_world_size,
                         cp_interleave,
+                        planar=own_only,
                     )
                 if packed is None:
                     gluon_topk(
@@ -1946,6 +2001,7 @@ def rocm_aiter_sparse_attn_indexer(
                 cp_interleave,
                 chunk.cu_seqlen_ks,
                 packed=packed,
+                own_only=own_only,
             )
 
         exchange_shardq_topk(

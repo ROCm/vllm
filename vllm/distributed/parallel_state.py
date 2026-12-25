@@ -1426,6 +1426,9 @@ class GroupCoordinator:
             torch.distributed.barrier(group=self.cpu_group)
             inbox.pool.close()
             del self._k31_merge_inbox
+        if getattr(self, "_k31_vupx", None) is not None:
+            self._k31_vupx.close()
+            del self._k31_vupx
         # Device communicators can own collective workspaces whose teardown
         # uses these process groups (for example FlashInfer PCIe IPC barriers).
         # Release them before destroying the groups they depend on.

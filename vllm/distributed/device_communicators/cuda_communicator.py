@@ -439,6 +439,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
             out = fi_ar_comm.all_reduce(input_)
             assert out is not None
             return out
+        from vllm.models.kimi_k3.amd.hip_kernels.allreduce import packed
+
+        input_ = packed(input_)
         # static shape check, so every rank (and a CUDA graph) picks the same path
         custom_ar_rows_ok = self.custom_ar_max_rows is None or (
             input_.dim() >= 2 and input_.shape[0] <= self.custom_ar_max_rows
@@ -448,7 +451,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             self.use_aiter_allreduce
             and aiter_ar_comm is not None
             and not aiter_ar_comm.disabled
-            and custom_ar_rows_ok
+            and (custom_ar_rows_ok or self._k31_wide_ar(input_))
             and aiter_ar_comm.should_custom_ar(input_)
         ):
             out = aiter_ar_comm.custom_all_reduce(input_)
@@ -496,6 +499,11 @@ class CudaCommunicator(DeviceCommunicatorBase):
             torch.distributed.all_reduce(out, group=self.device_group)
         return out
 
+    def _k31_wide_ar(self, input_: torch.Tensor) -> bool:
+        from vllm.models.kimi_k3.amd.hip_kernels.allreduce import takes
+
+        return takes(self.aiter_ar_comm, input_)
+
     def custom_all_gather(self, input_: torch.Tensor) -> torch.Tensor | None:
         ca_comm = self.ca_comm
         if ca_comm is None:
@@ -528,10 +536,14 @@ class CudaCommunicator(DeviceCommunicatorBase):
         # copy on every step. This is on the hot path for TP forward passes, so
         # keep ROCm on the base-class collective to avoid a decode regression.
         if current_platform.is_rocm():
-            out = self._maybe_aiter_all_gather(input_, dim)
+            from vllm.models.kimi_k3.amd.hip_kernels.gather import try_all_gather, words
+
+            out = try_all_gather(self.aiter_ar_comm, input_, dim)
+            if out is None:
+                out = self._maybe_aiter_all_gather(input_, dim)
             if out is not None:
                 return out
-            return super().all_gather(input_, dim)
+            return super().all_gather(words(input_, dim), dim).view(input_.dtype)
 
         input_size = input_.size()
         output_size = (input_size[0] * self.world_size,) + input_size[1:]

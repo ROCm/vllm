@@ -8,6 +8,8 @@ HIP kernels for the KDA and DSA layers. They replace single kernels of vLLM and 
 export VLLM_K31_HIP_KERNELS=kda_prefill,kda_conv,kda_decode,mqa_prefill,topk_prefill,topk_pack,dcp_merge,q_pack,sparse_prefill,lse_correction,mqa_decode,topk_decode,sparse_decode,exchange
 ```
 
+Five more switches change how the ranks talk to each other: `vup_exchange,allreduce,gather,index_step,own_select`, see "Switches for the exchange between ranks".
+
 - Set it before vLLM is imported, the same on every rank.
 - Unset, empty, `0` or `none`: nothing runs from here. An unknown name stops the worker with a `ValueError`.
 - A library that cannot be loaded gives one warning in the log, and the installed kernel runs.
@@ -98,6 +100,21 @@ One GPU (`exchange`: four), microseconds, median. Before every timed launch 12 o
 
 Seldom, a launch of any kernel takes 2 to 8 ms, the installed ones too: with `kernel.numa_balancing=1` Linux moves memory between NUMA nodes and the driver stops the queues of the process meanwhile. Medians do not change.
 
+## Switches for the exchange between ranks
+
+They need the same value on every rank. The environment, shapes, types and the group size decide which path a call takes, never the state of one rank.
+
+| Switch | What it does | Files | Bench, us, before and after |
+|---|---|---|---|
+| `q_pack` (also above) | Packs the DCP query to 640 bytes before the gather instead of after it. Queries of up to 512 rows outside a captured graph stay in BF16 | `mla_attention.py` | projection, packing and gather of 7,770 rows, with `gather`: 1,368 and 584 |
+| `vup_exchange` | Output exchange, LSE correction and W_UV projection of the prefill in one launch | `dcp.py` | 7,770 rows: 1,794 and 189 |
+| `allreduce` | All-reduce above 128 rows on AITER's kernels, up to their limit of 32 MiB | `cuda_communicator.py` | with the residual, 240 rows: 23.6 and 12.6 |
+| `gather` | All-gather on AITER's kernel up to its limit, above it RCCL with 8-byte elements | `cuda_communicator.py` | query of 7,770 rows in BF16: 995 and 663 |
+| `index_step` | Keeps the token map of a chunk for all index layers and drops fills that the merge overwrites | `backends/mla/indexer.py`, `ops/rocm_aiter_mla_sparse.py` | 0.5 to 1.3 ms less GPU time per prefill step (calculated) |
+| `own_select` | Gathers only the 4-byte scores, every rank finds its own winners. Off with ShardQ | `sparse_attn_indexer.py`, `ops/rocm_aiter_mla_sparse.py` | gather and merge of 3,679 rows: 259 and 147 |
+
+`sparse_prefill` and `q_pack` do their work under DCP only with the query packed before the gather, so `q_pack` turns on both.
+
 ## What the caller must guarantee
 
 The wrappers check types, shapes, strides, alignment and overlap. They do not read values on the GPU.
@@ -120,7 +137,6 @@ Some kernels were built with more options (kernel argument preload, two passes f
 
 ## Known limits
 
-- With DCP the query is gathered in BF16 and packed after the gather. `sparse_prefill` and `q_pack` do their work only when it is packed before the gather.
 - The score rows of the decode have the width `max-model-len` divided by the ranks. It must be a multiple of 4, as with 1,048,576 or 200,000 on 4 ranks. With 145,000 (36,250 keys) the installed decode index and top-k run.
 - Above 256 rows `sparse_decode` needs two rounds on the GPU: 256 rows 22 us, 260 rows 35 us, 512 rows 42 us.
 - `sparse_prefill` is up to 2.5 us slower than the installed kernel for 200 to 400 rows at the very start of a context, where a row has fewer than about 70 keys on a rank.
