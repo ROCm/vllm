@@ -368,6 +368,10 @@ def release_dynamo_tracked_fakes():
     """
     from torch._dynamo import convert_frame
 
+    if not hasattr(convert_frame, 'clear_compile_context_weakrefs'):
+        yield
+        return
+
     original = convert_frame.clear_compile_context_weakrefs
 
     def clear_compile_context_weakrefs(tracer_output, compiler_fn):

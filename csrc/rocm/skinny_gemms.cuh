@@ -71,6 +71,22 @@
 // launchers has something to call.
 #define UNREACHABLE_CODE __builtin_trap()
 
+// gfx1250 async global→LDS load (16 bytes) and its matching wait.
+// gfx950 uses __builtin_amdgcn_global_load_lds; gfx1250 uses the GFX12
+// _async_to_lds variant with explicit address-space pointers.
+#if defined(__gfx1250__)
+  typedef int __attribute__((ext_vector_type(4))) __gfx1250_int4;
+  #define ASYNC_LOAD_LDS_B128(src, dst)                                    \
+    __builtin_amdgcn_global_load_async_to_lds_b128(                        \
+        (__attribute__((address_space(1))) __gfx1250_int4*)(void*)(src),   \
+        (__attribute__((address_space(3))) __gfx1250_int4*)(void*)(dst), 0, 0)
+  #define WAIT_ASYNC_LOAD asm volatile("s_wait_asynccnt 0" ::: "memory")
+#elif defined(__gfx950__)
+  #define ASYNC_LOAD_LDS_B128(src, dst)                                    \
+    __builtin_amdgcn_global_load_lds((int*)(src), (int*)(dst), 16, 0, 0)
+  #define WAIT_ASYNC_LOAD asm volatile("s_waitcnt vmcnt(0)" ::: "memory")
+#endif
+
 // The helpers below keep function-local statics (device properties); because
 // they are inline, the C++ rules make that one object for the whole program
 // instead of one per translation unit, which is what the callers want.
@@ -80,6 +96,15 @@ inline int get_lds_size() {
     const std::string device_arch = dprops->gcnArchName;
     return device_arch.find("gfx95") == std::string::npos ? 64 * 1024
                                                           : 160 * 1024;
+  }();
+  return result;
+}
+
+inline bool on_gfx1250() {
+  static const bool result = [] {
+    const auto* dprops = at::cuda::getCurrentDeviceProperties();
+    const std::string device_arch = dprops->gcnArchName;
+    return device_arch.find("gfx1250") != std::string::npos;
   }();
   return result;
 }
@@ -338,12 +363,26 @@ __global__ void LLGemm1_kernel(const scalar_t* in_a, const scalar_t* in_b,
 #elif defined(__HIP__GFX1X__)
   // gfx1x: v_dot2_f32_f16 and v_dot2_f32_bf16 (VOP3-P, gfx11 and gfx12). The
   // bf16 dot keeps the weights packed instead of widening them to f32.
-  #define DOT2C(V0, V2, V3)                                                \
-    if constexpr (std::is_same_v<scalar_t, half>) {                        \
-      asm("v_dot2_f32_f16 %0, %1, %2, %0" : "+v"(V0) : "v"(V2), "v"(V3));  \
-    } else if constexpr (std::is_same_v<scalar_t, __hip_bfloat16>) {       \
-      asm("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(V0) : "v"(V2), "v"(V3)); \
-    }
+  // gfx1250 lacks v_dot2_f32_f16/bf16; fall back to unpacked mul-add.
+  #if defined(__gfx1250__)
+    #define DOT2C(V0, V2, V3)                                                \
+      if constexpr (std::is_same_v<scalar_t, half>) {                       \
+        float2 sa = __half22float2(*((__half2*)(&(V2))));                    \
+        float2 sb = __half22float2(*((__half2*)(&(V3))));                    \
+        V0 += sa.x * sb.x + sa.y * sb.y;                                    \
+      } else if constexpr (std::is_same_v<scalar_t, __hip_bfloat16>) {      \
+        float2 s = __bfloat1622float2(*((__hip_bfloat162*)(&(V2)))) *        \
+                   __bfloat1622float2(*((__hip_bfloat162*)(&(V3))));         \
+        V0 += (s.x + s.y);                                                  \
+      }
+  #else
+    #define DOT2C(V0, V2, V3)                                                \
+      if constexpr (std::is_same_v<scalar_t, half>) {                       \
+        asm("v_dot2_f32_f16 %0, %1, %2, %0" : "+v"(V0) : "v"(V2), "v"(V3)); \
+      } else if constexpr (std::is_same_v<scalar_t, __hip_bfloat16>) {      \
+        asm("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(V0) : "v"(V2), "v"(V3)); \
+      }
+  #endif
 #endif
 
 // To avoid LLVM silently upcasting to double
@@ -1043,12 +1082,13 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
   //----------------------------------------------------
   for (uint32_t k = (threadIdx.y * THRDS + threadIdx.x) * A_CHUNK;
        k < min__(Kap * N, max_lds_len); k += THRDS * WvPrGrp * A_CHUNK) {
-  #if defined(__gfx950__)
-    __builtin_amdgcn_global_load_lds((int*)(&A[k]), (int*)(&s[k]), 16, 0, 0);
+  #if defined(__gfx950__) || defined(__gfx1250__)
+    ASYNC_LOAD_LDS_B128(&A[k], &s[k]);
   #else
     *((bigType*)(&s[k])) = *((bigType*)(&A[k]));
   #endif
   }
+  WAIT_ASYNC_LOAD;
   __syncthreads();
 
   if (threadIdx.y >= _WvPrGrp) return;
@@ -1284,13 +1324,13 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
 
   for (uint32_t k = (threadIdx.y * THRDS + threadIdx.x) * A_CHUNK;
        k < min__(Kap * N, max_lds_len); k += THRDS * WvPrGrp * A_CHUNK) {
-  #if defined(__gfx950__)
-    __builtin_amdgcn_global_load_lds((int*)(&A[k]), (int*)(&s[k]), 16, 0, 0);
+  #if defined(__gfx950__) || defined(__gfx1250__)
+    ASYNC_LOAD_LDS_B128(&A[k], &s[k]);
   #else
     *((bigType*)(&s[k])) = *((bigType*)(&A[k]));
   #endif
   }
-
+  WAIT_ASYNC_LOAD;
   __syncthreads();
 
   if (threadIdx.y >= _WvPrGrp) return;
@@ -1629,14 +1669,14 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
           for (uint32_t n = 0; n < N; n++) {
             uint32_t k_in = kBase + n * Kap + kOff;
             uint32_t k_ot = n * kFit + kOff;
-    #if defined(__gfx950__)
-            __builtin_amdgcn_global_load_lds((int*)(&A[k_in]), (int*)(&s[k_ot]),
-                                             16, 0, 0);
+    #if defined(__gfx950__) || defined(__gfx1250__)
+            ASYNC_LOAD_LDS_B128(&A[k_in], &s[k_ot]);
     #else
             *((bigType*)(&s[k_ot])) = *((bigType*)(&A[k_in]));
     #endif
           }
         }
+        WAIT_ASYNC_LOAD;
         __syncthreads();
       }
       if (m >= M) continue;
@@ -2348,13 +2388,13 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
 
   for (uint32_t k = (threadIdx.y * THRDS + threadIdx.x) * A_CHUNK;
        k < min__(Kap * N, max_lds_len); k += THRDS * WvPrGrp * A_CHUNK) {
-  #if defined(__gfx950__)
-    __builtin_amdgcn_global_load_lds((int*)(&A[k]), (int*)(&s[k]), 16, 0, 0);
+  #if defined(__gfx950__) || defined(__gfx1250__)
+    ASYNC_LOAD_LDS_B128(&A[k], &s[k]);
   #else
     *((bigType*)(&s[k])) = *((bigType*)(&A[k]));
   #endif
   }
-  asm volatile("s_waitcnt vmcnt(0)");
+  WAIT_ASYNC_LOAD;
   __syncthreads();
 
   if (threadIdx.y >= _WvPrGrp) return;
@@ -2404,12 +2444,24 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
       for (uint32_t k2 = 0; k2 < UNRL; k2++) {
         for (uint32_t n = 0; n < N; n++) {
   #if defined(__GFX12__) || defined(__HIP__GFX117X__)
-          // gfx12: 4 x dot4 per A_CHUNK=16 bytes (4 FP8 per dot4)
+          // gfx12/gfx117x: dot4 or scalar cvt fallback for gfx1250
           for (int y = 0; y < YTILE; ++y) {
     #pragma unroll
             for (int i = 0; i < A_CHUNK / 4; i++) {
+  #if defined(__gfx1250__)
+              sum[n][y] +=
+                  __builtin_amdgcn_cvt_f32_fp8(bigA[n][k2].i[i], 0) *
+                      __builtin_amdgcn_cvt_f32_fp8(bigB[y][k2].i[i], 0) +
+                  __builtin_amdgcn_cvt_f32_fp8(bigA[n][k2].i[i], 1) *
+                      __builtin_amdgcn_cvt_f32_fp8(bigB[y][k2].i[i], 1) +
+                  __builtin_amdgcn_cvt_f32_fp8(bigA[n][k2].i[i], 2) *
+                      __builtin_amdgcn_cvt_f32_fp8(bigB[y][k2].i[i], 2) +
+                  __builtin_amdgcn_cvt_f32_fp8(bigA[n][k2].i[i], 3) *
+                      __builtin_amdgcn_cvt_f32_fp8(bigB[y][k2].i[i], 3);
+  #else
               sum[n][y] = __builtin_amdgcn_dot4_f32_fp8_fp8(
                   bigA[n][k2].i[i], bigB[y][k2].i[i], sum[n][y]);
+  #endif
             }
           }
   #else
@@ -2543,13 +2595,13 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
 
   for (uint32_t k = (threadIdx.y * THRDS + threadIdx.x) * A_CHUNK;
        k < min__(Kap * N, max_lds_len); k += THRDS * WvPrGrp * A_CHUNK) {
-  #if defined(__gfx950__)
-    __builtin_amdgcn_global_load_lds((int*)(&A[k]), (int*)(&s[k]), 16, 0, 0);
+  #if defined(__gfx950__) || defined(__gfx1250__)
+    ASYNC_LOAD_LDS_B128(&A[k], &s[k]);
   #else
     *((bigType*)(&s[k])) = *((bigType*)(&A[k]));
   #endif
   }
-  asm volatile("s_waitcnt vmcnt(0)");
+  WAIT_ASYNC_LOAD;
   __syncthreads();
 
   if (threadIdx.y >= _WvPrGrp) return;
@@ -2601,12 +2653,24 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
       for (uint32_t k2 = 0; k2 < UNRL; k2++) {
         for (uint32_t n = 0; n < N; n++) {
   #if defined(__GFX12__) || defined(__HIP__GFX117X__)
-          // gfx12: 4 x dot4 per A_CHUNK=16 bytes (4 FP8 per dot4)
+          // gfx12/gfx117x: dot4 or scalar cvt fallback for gfx1250
           for (int y = 0; y < YTILE; ++y) {
     #pragma unroll
             for (int i = 0; i < A_CHUNK / 4; i++) {
+  #if defined(__gfx1250__)
+              sum[n][y] +=
+                  __builtin_amdgcn_cvt_f32_fp8(bigA[n][k2].i[i], 0) *
+                      __builtin_amdgcn_cvt_f32_fp8(bigB[y][k2].i[i], 0) +
+                  __builtin_amdgcn_cvt_f32_fp8(bigA[n][k2].i[i], 1) *
+                      __builtin_amdgcn_cvt_f32_fp8(bigB[y][k2].i[i], 1) +
+                  __builtin_amdgcn_cvt_f32_fp8(bigA[n][k2].i[i], 2) *
+                      __builtin_amdgcn_cvt_f32_fp8(bigB[y][k2].i[i], 2) +
+                  __builtin_amdgcn_cvt_f32_fp8(bigA[n][k2].i[i], 3) *
+                      __builtin_amdgcn_cvt_f32_fp8(bigB[y][k2].i[i], 3);
+  #else
               sum[n][y] = __builtin_amdgcn_dot4_f32_fp8_fp8(
                   bigA[n][k2].i[i], bigB[y][k2].i[i], sum[n][y]);
+  #endif
             }
           }
   #else

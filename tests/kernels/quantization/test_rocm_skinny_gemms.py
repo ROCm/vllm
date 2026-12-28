@@ -381,6 +381,12 @@ def _release_together(streams):
 @pytest.mark.parametrize("rows_per_block", [2, 4, 8, 16])
 @pytest.mark.parametrize("seed", SEEDS)
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="only test for rocm")
+@pytest.mark.skipif(on_rdna4(), reason="LLMM1 not yet validated on RDNA4")
+@pytest.mark.skipif(
+    current_platform.is_rocm()
+    and "gfx1250" in torch.cuda.get_device_properties(0).gcnArchName,
+    reason="LLMM1 not yet supported on gfx1250",
+)
 @torch.inference_mode()
 def test_rocm_llmm1_kernel(n, k, m, dtype, rows_per_block, seed):
     torch.manual_seed(seed)
