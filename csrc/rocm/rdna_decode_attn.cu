@@ -234,6 +234,13 @@ struct Decode {
                                            false, false));
   }
 
+  // Elements the padding between output rows moves a token's row by; a batch's
+  // sequence counts here, not in `out`, which builds at their VGPR budget
+  // cannot afford.
+  static __device__ __forceinline__ unsigned pad_offset(int token, int outPad) {
+    return ((kBatched ? blockIdx.y * kMaxQueryLen : 0) + token) * outPad;
+  }
+
   template <typename OutT>
   static __device__ __forceinline__ void dot_body(
       const elem_t* __restrict__ q, const elem_t* __restrict__ kv,
@@ -241,8 +248,8 @@ struct Decode {
       float* __restrict__ partialMax, float* __restrict__ partialSum,
       int* __restrict__ counters, OutT* __restrict__ out, const int seqLen,
       int pageIndices, int blockTableWidth, float scale, int cooperative,
-      char* __restrict__ lds, const int* __restrict__ mmRanges,
-      int mmCapacity) {
+      char* __restrict__ lds, const int* __restrict__ mmRanges, int mmCapacity,
+      int outPad) {
     (void)cooperative;
     if (blockIdx.x >= kDotGrid) return;
     const int thread = threadIdx.x;
@@ -442,7 +449,8 @@ struct Decode {
                        (d / kDimsPerLane) * kSliceStride + d % kDimsPerLane],
               numerator);
         if constexpr (kMaxSegments == 1)
-          out[((size_t)t * kNumQHeads + qHead) * kHeadDim + d] =
+          out[((size_t)t * kNumQHeads + qHead) * kHeadDim + d +
+              pad_offset(t, outPad)] =
               to_elem(numerator * __builtin_amdgcn_rcpf(denominator));
         else
           partialAcc[partialRow * kHeadDim + d] = numerator;
@@ -475,7 +483,8 @@ struct Decode {
             denominator = fmaf(weight, partialSum[row], denominator);
             numerator = fmaf(weight, partialAcc[row * kHeadDim + d], numerator);
           }
-          out[((size_t)t * kNumQHeads + qHead) * kHeadDim + d] =
+          out[((size_t)t * kNumQHeads + qHead) * kHeadDim + d +
+              pad_offset(t, outPad)] =
               to_elem(numerator * __builtin_amdgcn_rcpf(denominator));
         }
       }
@@ -691,8 +700,8 @@ struct Decode {
       float* __restrict__ partialMax, float* __restrict__ partialSum,
       int* __restrict__ counters, OutT* __restrict__ out, const int seqLen,
       int pageIndices, int blockTableWidth, float scale, int cooperative,
-      char* __restrict__ lds, const int* __restrict__ mmRanges,
-      int mmCapacity) {
+      char* __restrict__ lds, const int* __restrict__ mmRanges, int mmCapacity,
+      int outPad) {
     const int thread = threadIdx.x;
     const int lane = thread & (kWaveSize - 1);
     const int wave = __builtin_amdgcn_readfirstlane(thread / kWaveSize);
@@ -1159,7 +1168,7 @@ struct Decode {
             const int token = (rowGroup * kGroupRows + row) % kMaxQueryLen;
             const float inv = __builtin_amdgcn_rcpf(groupSums[rt]);
             OutT* dst = out + ((size_t)token * kNumQHeads + qHead) * kHeadDim +
-                        dimPart * kPartDims;
+                        dimPart * kPartDims + pad_offset(token, outPad);
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
               elem_t x[kLaneDims];
@@ -1214,8 +1223,14 @@ struct Decode {
             const int qHead = kvHead * kQHeadsPerKvHead +
                               (rowGroup * kGroupRows + row) / kMaxQueryLen;
             const int token = (rowGroup * kGroupRows + row) % kMaxQueryLen;
-            *(e8*)(out + ((size_t)token * kNumQHeads + qHead) * kHeadDim +
-                   dim) = values;
+            // A wave that writes one row takes its padding as a scalar.
+            *(e8*)(out + ((size_t)token * kNumQHeads + qHead) * kHeadDim + dim +
+                   pad_offset(kHeadDim % (8 * kWaveSize)
+                                  ? token
+                                  : (rowGroup * kGroupRows + firstRow +
+                                     __builtin_amdgcn_readfirstlane(tileRow)) %
+                                        kMaxQueryLen,
+                              outPad)) = values;
           } else {
             float* dst = partialAcc + (partialBase + row) * kHeadDim + dim;
             *(f4*)dst = low;
@@ -1309,7 +1324,8 @@ struct Decode {
         const int qHead = kvHead * kQHeadsPerKvHead +
                           (rowGroup * kGroupRows + row) / kMaxQueryLen;
         const int token = (rowGroup * kGroupRows + row) % kMaxQueryLen;
-        OutT* dst = out + ((size_t)token * kNumQHeads + qHead) * kHeadDim + dim;
+        OutT* dst = out + ((size_t)token * kNumQHeads + qHead) * kHeadDim +
+                    dim + pad_offset(token, outPad);
 #pragma unroll
         for (int k = 0; k < 4; ++k) dst[k] = to_elem(numerator[k] * inv);
       }
@@ -1349,8 +1365,10 @@ __global__ __launch_bounds__((Decode<C, kBatched>::kThreads)) void decode_attn(
     int* __restrict__ counters, OutT* __restrict__ out,
     const int* __restrict__ seqLens, int blockTableWidth, float scale,
     int cooperative, DecodeBatch batch, const int* __restrict__ mmRanges,
-    int mmCapacity) {
+    int mmCapacity, int outStride) {
   using K = Decode<C, kBatched>;
+  // Elements between the output rows of consecutive tokens, past a row.
+  const int outPad = outStride - K::kNumQHeads * K::kHeadDim;
   __shared__ __attribute__((aligned(16))) char lds[K::kLds];
   if constexpr (kBatched) {
     const int seq = blockIdx.y;
@@ -1373,7 +1391,7 @@ __global__ __launch_bounds__((Decode<C, kBatched>::kThreads)) void decode_attn(
     K::template dot_body<OutT>(q, kv, blockTable, partialAcc, partialMax,
                                partialSum, counters, out, seqLen, pageIndices,
                                blockTableWidth, scale, cooperative, lds,
-                               mmRanges, mmCapacity);
+                               mmRanges, mmCapacity, outPad);
   } else {
     const int pageIndices = K::wmma_first_pages(blockTable, blockTableWidth);
     if constexpr (kBatched) {
@@ -1383,7 +1401,7 @@ __global__ __launch_bounds__((Decode<C, kBatched>::kThreads)) void decode_attn(
     K::template wmma_body<OutT>(q, kv, blockTable, partialAcc, partialMax,
                                 partialSum, counters, out, seqLen, pageIndices,
                                 blockTableWidth, scale, cooperative, lds,
-                                mmRanges, mmCapacity);
+                                mmRanges, mmCapacity, outPad);
   }
 }
 
@@ -1450,7 +1468,8 @@ void launch_decode(const LaunchArgs& a) {
                      a.stream, static_cast<const elem_t*>(a.q),
                      static_cast<const elem_t*>(a.kv), a.bt, a.acc, a.m, a.l,
                      a.cnt, static_cast<elem_t*>(a.out), a.seq_lens, a.bt_width,
-                     a.scale, cooperative, batch, a.mm_ranges, a.mm_capacity);
+                     a.scale, cooperative, batch, a.mm_ranges, a.mm_capacity,
+                     a.out_stride);
 }
 
 }  // namespace rdna

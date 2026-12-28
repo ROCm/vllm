@@ -324,7 +324,9 @@ struct Prefill {
                const int* __restrict__ queryStart, int numEntries,
                int blockTableStride, int headGroup,
                const elem_t* __restrict__ vIn, int qStride, int kStride,
-               int vStride) {
+               int vStride, int outStride) {
+    // Elements between the output rows of consecutive tokens, past a row.
+    const int outPad = outStride - kNumQHeads * kHeadDim;
     __shared__ __attribute__((
         aligned(16))) elem_t kTile[kBuffers][kKeyTile][kRowPitch];
     __shared__ __attribute__((
@@ -360,7 +362,7 @@ struct Prefill {
       groupSlot = (size_t)entry.w * kNumKvHeads + kvHead * numSegments;
       const int queryBegin = queryStart[seq];
       numTokens = queryStart[seq + 1] - queryBegin;
-      out += (size_t)queryBegin * kNumQHeads * kHeadDim;
+      out += (size_t)queryBegin * outStride;
       if constexpr (kCausal) {
         q += (size_t)queryBegin * kNumQHeads * kHeadDim;
         blockTable += (size_t)seq * blockTableStride;
@@ -1198,9 +1200,11 @@ struct Prefill {
       if (numSegments == 1) {
         if (waveRow + 16 + laneRow < numRows) {
           const float inv = __builtin_amdgcn_rcpf(runSum1);
-          elem_t* dst = out + ((size_t)(row1 / kG) * kNumQHeads + kvHead * kG +
-                               row1 % kG) *
-                                  kHeadDim;
+          elem_t* dst =
+              out +
+              ((size_t)(row1 / kG) * kNumQHeads + kvHead * kG + row1 % kG) *
+                  kHeadDim +
+              (unsigned)(waveRow + 16 + laneRow) / kG * (unsigned)outPad;
 #pragma unroll
           for (int e = 0; e < 8; ++e)
 #pragma unroll
@@ -1231,8 +1235,11 @@ struct Prefill {
     if (numSegments == 1) {
       if (!owner || waveRow + laneRow >= numRows) return;
       const float inv = __builtin_amdgcn_rcpf(runSum);
+      // The padding by the row's token, recomputed: rowToken kept live to here
+      // costs builds at their VGPR budget a register.
       elem_t* dst = out + ((size_t)rowToken * kNumQHeads + rowHead) * kHeadDim +
-                    dimPart * kPartDims;
+                    dimPart * kPartDims +
+                    (unsigned)(waveRow + laneRow) / kG * (unsigned)outPad;
       if constexpr (kVTr) {
         // v_t 2: eight consecutive dims per lane and block j.
 #pragma unroll
@@ -1339,7 +1346,7 @@ struct Prefill {
           out +
           ((size_t)(outRow / kG) * kNumQHeads + kvHead * kG + outRow % kG) *
               kHeadDim +
-          d;
+          d + (unsigned)outRow / kG * (unsigned)outPad;
 #pragma unroll
       for (int k = 0; k < 4; ++k) dst[k] = to_elem(numerator[k] * inv);
     }
@@ -1380,7 +1387,7 @@ void launch_prefill(const PrefillArgs& a) {
         wgpWorkgroups * numWgps, a.mm_ranges, a.num_mm_ranges,
         reinterpret_cast<const int4*>(a.plan), a.query_start, a.num_entries,
         a.bt_stride, headGroup, static_cast<const elem_t*>(a.v), a.q_stride,
-        a.k_stride, a.v_stride);
+        a.k_stride, a.v_stride, a.out_stride);
     return;
   }
   // A workgroup per SIMD.
@@ -1407,7 +1414,7 @@ void launch_prefill(const PrefillArgs& a) {
       a.seq_lens, a.num_tokens, a.scale, a.partial_o, a.partial_ml, a.counters,
       segments, wgpWorkgroups * numWgps, a.mm_ranges, a.num_mm_ranges, nullptr,
       nullptr, 0, 0, P::kHeadGroup, static_cast<const elem_t*>(a.v), a.q_stride,
-      a.k_stride, a.v_stride);
+      a.k_stride, a.v_stride, a.out_stride);
 }
 
 }  // namespace
