@@ -126,15 +126,29 @@ struct scalar<c10::BFloat16> {
   using type = __hip_bfloat16;
 };
 
-#define DOT2C(V0, V2, V3)                                                   \
-  if constexpr (std::is_same_v<scalar_t, half>) {                           \
-    V0 = __builtin_amdgcn_fdot2(*((half2*)(&(V2))), *((half2*)(&(V3))), V0, \
-                                false);                                     \
-  } else if constexpr (std::is_same_v<scalar_t, __hip_bfloat16>) {          \
-    typedef short __attribute__((ext_vector_type(2))) bf16x2_t;             \
-    V0 = __builtin_amdgcn_fdot2_f32_bf16(*((bf16x2_t*)(&(V2))),             \
-                                         *((bf16x2_t*)(&(V3))), V0, false); \
-  }
+// gfx1250 lacks dot10/dot12 instructions; use unpacked mul-add instead.
+#if defined(__gfx1250__)
+  #define DOT2C(V0, V2, V3)                                                  \
+    if constexpr (std::is_same_v<scalar_t, half>) {                          \
+      float2 sa = __half22float2(*((__half2*)(&(V2))));                       \
+      float2 sb = __half22float2(*((__half2*)(&(V3))));                       \
+      V0 += sa.x * sb.x + sa.y * sb.y;                                       \
+    } else if constexpr (std::is_same_v<scalar_t, __hip_bfloat16>) {         \
+      float2 s = __bfloat1622float2(*((__hip_bfloat162*)(&(V2)))) *           \
+                 __bfloat1622float2(*((__hip_bfloat162*)(&(V3))));            \
+      V0 += (s.x + s.y);                                                     \
+    }
+#else
+  #define DOT2C(V0, V2, V3)                                                   \
+    if constexpr (std::is_same_v<scalar_t, half>) {                           \
+      V0 = __builtin_amdgcn_fdot2(*((half2*)(&(V2))), *((half2*)(&(V3))), V0, \
+                                  false);                                     \
+    } else if constexpr (std::is_same_v<scalar_t, __hip_bfloat16>) {          \
+      typedef short __attribute__((ext_vector_type(2))) bf16x2_t;             \
+      V0 = __builtin_amdgcn_fdot2_f32_bf16(*((bf16x2_t*)(&(V2))),             \
+                                           *((bf16x2_t*)(&(V3))), V0, false); \
+    }
+#endif
 
 // DPP-based wave32 reduction for GFX1X (matches skinny_gemms.cuh).
 // row_shr within 16-lane rows, then cross-row __shfl_xor.
