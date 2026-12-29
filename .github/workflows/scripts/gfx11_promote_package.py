@@ -211,7 +211,7 @@ def promote_wheel(rc: Wheel, final_public: Version, out_dir: Path) -> Path:
                     rc.zip.open(info) as src_file,
                     dst.open(new_info, "w") as dst_file,
                 ):
-                    shutil.copyfileobj(src_file, dst_file, 1 << 20)
+                    shutil.copyfileobj(src_file, dst_file)
 
         final = Wheel(tmp_path)
         check_promoted(rc, final, new)
@@ -268,7 +268,7 @@ def download_rc_wheels(
             continue
         path = dest / filename
         with urllib.request.urlopen(url) as response, open(path, "wb") as f:
-            shutil.copyfileobj(response, f, 1 << 20)
+            shutil.copyfileobj(response, f)
         print(f"Downloaded {filename}")
         paths.append(path)
     if not paths:
