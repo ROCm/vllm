@@ -1,0 +1,118 @@
+name: Promote gfx11 release wheel
+
+# A release ships an approved RC's wheel with only its version rewritten, so
+# the binaries are the ones QA tested; a rebuild can produce different GPU
+# code. RC tags are built by build-rocm-wheels.yml.
+on:
+  workflow_dispatch:
+    inputs:
+      rc_tag:
+        description: 'Approved RC tag to promote, not necessarily the newest (e.g. gfx11-v0.30.1rc2). It becomes the next release of its X.Y.Z line (0.30.1, then 0.30.1.1, ...), whose tag must already be pushed on the RC''s commit; a dry run names the tag to push'
+        required: true
+      dry_run:
+        description: 'Run every check and the promotion, but do not publish'
+        type: boolean
+        default: true
+
+concurrency:
+  # Serialized so two promotions can't both pass the next-release check
+  # against the same index.
+  group: promote-gfx11-release
+  cancel-in-progress: false
+
+env:
+  RC_TAG: ${{ inputs.rc_tag }}
+  DRY_RUN: ${{ inputs.dry_run }}
+  INDEX_URL: https://rocm.frameworks-nightlies.amd.com/whl-multi-arch-staging/vllm-gfx11-dev/
+
+jobs:
+  promote-gfx11-release:
+    if: github.repository_owner == 'ROCm' || inputs.dry_run
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Find the release tag
+        id: tags
+        run: |
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          # Any ref can dry-run, but a release must run the promotion code
+          # that was reviewed into gfx11.
+          if [ "$DRY_RUN" != true ] && [ "$GITHUB_REF" != refs/heads/gfx11 ]; then
+            fail "publishing runs only from gfx11, not $GITHUB_REF"
+          fi
+          git show-ref --verify --quiet "refs/tags/$RC_TAG" || fail "no tag $RC_TAG"
+          RC_SHA=$(git rev-parse "refs/tags/$RC_TAG^{commit}")
+          RC_VERSION=${RC_TAG#gfx11-v}
+          BRANCH="gfx11-release/v$(echo "${RC_VERSION%rc*}" | cut -d. -f1-3)"
+          git merge-base --is-ancestor "$RC_SHA" "origin/$BRANCH" ||
+            fail "$RC_TAG is not on $BRANCH"
+          pip install packaging
+          RELEASE_TAG=$(python .github/workflows/scripts/gfx11_promote_package.py \
+            next-tag --rc-tag "$RC_TAG" --index-url "$INDEX_URL")
+          echo "RELEASE_TAG=$RELEASE_TAG" >> "$GITHUB_ENV"
+          # People push release tags, not CI, so whoever may push gfx11-v*
+          # tags decides what gets released.
+          if git show-ref --verify --quiet "refs/tags/$RELEASE_TAG"; then
+            RELEASE_SHA=$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")
+            [ "$RELEASE_SHA" = "$RC_SHA" ] ||
+              fail "$RELEASE_TAG is on $RELEASE_SHA, not $RC_TAG's commit $RC_SHA"
+          elif [ "$DRY_RUN" = true ]; then
+            echo "::warning::$RELEASE_TAG does not exist yet; push it on $RC_SHA to publish"
+          else
+            fail "push $RELEASE_TAG on $RC_TAG's commit $RC_SHA first"
+          fi
+          echo "Promoting $RC_TAG ($RC_SHA) to $RELEASE_TAG"
+          echo "rc_sha=$RC_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Promote RC wheel
+        run: |
+          python .github/workflows/scripts/gfx11_promote_package.py promote \
+            --tag "$RELEASE_TAG" --rc-tag "$RC_TAG" \
+            --index-url "$INDEX_URL" --out-dir dist/
+          # pip rejects a wheel whose filename and metadata disagree.
+          pip install --no-deps --no-compile --target "$RUNNER_TEMP/promoted" dist/*.whl
+
+      - name: Configure AWS credentials via OIDC
+        if: env.DRY_RUN != 'true'
+        uses: aws-actions/configure-aws-credentials@8df5847569e6427dd6c4fb1cf565c83acfa8afa7 # v6.0.0
+        with:
+          role-to-assume: arn:aws:iam::661452401056:role/framework-vllm-nightlies
+          aws-region: us-east-1
+
+      - name: Publish release wheel
+        if: env.DRY_RUN != 'true'
+        run: |
+          pip install boto3
+          python .github/workflows/scripts/upload_wheel_s3.py \
+            --bucket framework-whls-nightlies \
+            --index-prefix whl-multi-arch-staging/vllm-gfx11-dev \
+            --package vllm \
+            --wheel-dir dist/ \
+            --no-overwrite
+
+      - name: Summary
+        run: |
+          WHEEL_NAME=$(find dist -name '*.whl' -printf '%f\n' | head -1)
+          VERSION=$(echo "$WHEEL_NAME" | cut -d- -f2)
+          {
+            if [ "$DRY_RUN" = true ]; then echo "**Dry run: not published.**"; echo ""; fi
+            echo "## Release wheel \`${VERSION}\`"
+            echo ""
+            echo "**Wheel**: \`${WHEEL_NAME}\`"
+            echo ""
+            echo "**Index**: [\`${INDEX_URL}\`](${INDEX_URL})"
+            echo ""
+            echo "Promoted from \`${RC_TAG}\` (\`${{ steps.tags.outputs.rc_sha }}\`): same files apart from the version. Pin the same torch/ROCm stack as that RC."
+          } >> "$GITHUB_STEP_SUMMARY"

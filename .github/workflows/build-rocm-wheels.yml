@@ -6,7 +6,8 @@ on:
       - gfx11
       - 'gfx11-release/**'
     tags:
-      - 'gfx11-v*'
+      # Releases are promoted from an RC by dispatching promote-gfx11-release.yml.
+      - 'gfx11-v*rc*'
   pull_request:
   workflow_dispatch:
     inputs:
@@ -19,7 +20,7 @@ on:
         default: 'gfx1103;gfx1150;gfx1151'
         required: false
       release_tag:
-        description: 'Dry run: version the wheel as this release tag (e.g. gfx11-v0.30.1rc1) without publishing'
+        description: 'Dry run: version the wheel as this RC tag (e.g. gfx11-v0.30.1rc1) without uploading it to staging or the index'
         required: false
 
 concurrency:
@@ -128,18 +129,17 @@ jobs:
           VERSION=$(python .github/workflows/scripts/gfx11_release_version.py \
             --tag "$RELEASE_TAG" --constraints constraints.txt)
           PUBLIC=${VERSION%%+*}
+          if [[ ! "$PUBLIC" =~ rc[0-9]+$ ]]; then
+            echo "::error::$RELEASE_TAG is a final tag; run promote-gfx11-release.yml instead"
+            exit 1
+          fi
           BRANCH="gfx11-release/v$(echo "${PUBLIC%rc*}" | cut -d. -f1-3)"
           if ! git merge-base --is-ancestor HEAD "origin/$BRANCH" 2>/dev/null; then
             fail "$RELEASE_TAG is not on $BRANCH"
           fi
-          # Rebuilding an approved RC as the final must resolve the same torch.
+          # Every RC of a release must build against the torch its notes pin.
           if ! grep -qE '^torch==[^[:space:]]+\+rocm' requirements/build/rocm.txt; then
             fail "requirements/build/rocm.txt must pin torch to an exact +rocm build"
-          fi
-          # A final release must promote the exact commit QA approved as an RC.
-          if [[ ! "$PUBLIC" =~ rc[0-9]+$ ]] &&
-            [ -z "$(git tag --points-at HEAD --list "${RELEASE_TAG}rc*")" ]; then
-            fail "no ${RELEASE_TAG}rc* tag on this commit"
           fi
           echo "Release version: $VERSION"
           echo "VLLM_VERSION_OVERRIDE=$VERSION" >> "$GITHUB_ENV"
@@ -234,14 +234,15 @@ jobs:
       pytest_args: >-
         tests/kernels/quantization/test_hybrid_w4a16_perf.py
 
-  # Staging: every successful build (push, PR, dispatch). Deliberately not
-  # gated on the kernel tests so PR wheels are downloadable as soon as they
-  # compile. Wheels at s3://BUCKET/staging/<run-id>/ let downstream CI test
-  # PR builds before they're published to the PEP 503 index.
+  # Staging: every successful build except release_tag dry runs, so an
+  # RC-versioned wheel here is always a real RC. Deliberately not gated on
+  # the kernel tests so PR wheels are downloadable as soon as they compile.
+  # Wheels at s3://BUCKET/staging/<run-id>/ let downstream CI test PR builds
+  # before they're published to the PEP 503 index.
   upload-staging-wheel:
     runs-on: ubuntu-latest
     needs: build-wheel
-    if: github.repository_owner == 'ROCm'
+    if: github.repository_owner == 'ROCm' && github.event.inputs.release_tag == ''
     permissions:
       id-token: write
       contents: read
@@ -293,8 +294,8 @@ jobs:
   # Nightly: only on push to gfx11, after correctness tests pass.
   # Published to two indexes while consumers migrate off cloudfront to
   # frameworks-nightlies.
-  upload-release-wheel:
-    name: upload-release-wheel (${{ matrix.index }})
+  publish-gfx11-nightly:
+    name: publish-gfx11-nightly (${{ matrix.index }})
     runs-on: ubuntu-latest
     needs: [build-wheel, test-kernels-correctness]
     if: github.ref == 'refs/heads/gfx11' && github.event_name == 'push' && github.repository_owner == 'ROCm'
@@ -342,7 +343,7 @@ jobs:
             --package vllm \
             --wheel-dir dist/
 
-  # Release tags (gfx11-v*), after correctness tests pass. frameworks-nightlies
+  # RC tags (gfx11-v*rc*), after correctness tests pass. frameworks-nightlies
   # only: cloudfront is being retired.
   publish-gfx11-release:
     runs-on: ubuntu-latest
