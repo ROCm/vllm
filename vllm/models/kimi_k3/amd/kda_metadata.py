@@ -27,6 +27,7 @@ from vllm.v1.attention.backends.gdn_attn import (
 )
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID, CommonAttentionMetadata
 from vllm.v1.kv_cache_interface import KVCacheSpec
+from vllm.v1.worker.gpu import fused_inputs
 
 _BLOCK_T = 256
 _MIN_BLOCK_N = 128
@@ -37,7 +38,11 @@ PREFILL_CONV_BLOCK_M = 128
 
 @triton.jit(
     do_not_specialize=[
-        "active", "batch", "state_stride", "query_stride", "accepted_stride"
+        "active",
+        "batch",
+        "state_stride",
+        "query_stride",
+        "accepted_stride",
     ],
     do_not_specialize_on_alignment=["states", "query", "accepted"],
 )
@@ -222,7 +227,8 @@ class KimiK3ROCmKDAMetadataBuilder(GDNAttentionMetadataBuilder):
             not 1 <= active <= batch
             or tokens != active * width
             or not self._stage_spec_decode(0, 0, active, tokens)
-            or offsets != list(range(0, tokens + 1, width)) + [tokens] * (batch - active)
+            or offsets
+            != list(range(0, tokens + 1, width)) + [tokens] * (batch - active)
             or drafts.tolist() != [self.num_spec] * active + [-1] * (batch - active)
         ):
             return None
@@ -253,7 +259,7 @@ class KimiK3ROCmKDAMetadataBuilder(GDNAttentionMetadataBuilder):
             num_spec_decodes=active,
             num_spec_decode_tokens=tokens,
             num_actual_tokens=m.num_actual_tokens,
-            spec_query_start_loc=self.spec_query_start_loc[:batch + 1],
+            spec_query_start_loc=self.spec_query_start_loc[: batch + 1],
             spec_state_indices_tensor=self.spec_state_indices_tensor[:batch],
             spec_sequence_masks=self.spec_sequence_masks[:batch],
             spec_sequence_masks_cpu=drafts >= 0,
@@ -261,6 +267,32 @@ class KimiK3ROCmKDAMetadataBuilder(GDNAttentionMetadataBuilder):
             non_spec_token_indx=self.non_spec_token_indx[:0],
             num_accepted_tokens=self.num_accepted_tokens[:batch],
             uniform_spec_sequence_length=width,
+        )
+
+    def _fused_spec_graph(
+        self, step: dict, m: CommonAttentionMetadata, drafts: torch.Tensor
+    ) -> GDNAttentionMetadata:
+        """Views of the graph buffers that `FusedStepInputs.flush()` writes."""
+        batch, num_spec = step["num_reqs"], step["num_spec"]
+        assert batch == m.num_reqs
+        spec_tokens = min(num_spec * (self.num_spec + 1), step["tokens"])
+        return GDNAttentionMetadata(
+            num_prefills=0,
+            num_prefill_tokens=0,
+            num_decodes=0,
+            num_decode_tokens=0,
+            num_spec_decodes=num_spec,
+            num_spec_decode_tokens=step["tokens"],
+            num_actual_tokens=m.num_actual_tokens,
+            spec_query_start_loc=self.spec_query_start_loc[: batch + 1],
+            spec_state_indices_tensor=self.spec_state_indices_tensor[:batch],
+            spec_sequence_masks=self.spec_sequence_masks[:batch],
+            spec_sequence_masks_cpu=drafts >= 0,
+            spec_token_indx=self.spec_token_indx[:spec_tokens],
+            non_spec_token_indx=self.non_spec_token_indx[:0],
+            num_accepted_tokens=self.num_accepted_tokens[:batch],
+            uniform_spec_sequence_length=step["uniform"],
+            spec_record_rows=self.spec_record_rows[:batch],
         )
 
     @classmethod
@@ -281,6 +313,11 @@ class KimiK3ROCmKDAMetadataBuilder(GDNAttentionMetadataBuilder):
         num_decode_draft_tokens_cpu: torch.Tensor | None = None,
         fast_build: bool = False,
     ) -> GDNAttentionMetadata:
+        fused = fused_inputs.current()
+        if fused is not None and (step := fused.add_kda(self)) is not None:
+            return self._fused_spec_graph(
+                step, common_attn_metadata, num_decode_draft_tokens_cpu
+            )
         uniform = self._uniform_spec_graph(
             common_attn_metadata, num_accepted_tokens, num_decode_draft_tokens_cpu
         )

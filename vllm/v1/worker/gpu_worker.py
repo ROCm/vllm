@@ -1260,6 +1260,12 @@ class Worker(WorkerBase):
                 self.model_runner._dummy_sampler_run(hidden_states=sample_hidden_states)
             del sample_hidden_states
 
+        # Warm-up returns no tokens, so nobody has checked its steps.
+        if (
+            faults := getattr(self.model_runner, "monokernel_faults", None)
+        ) is not None:
+            faults.check_warmup()
+
         # Reset the seed to ensure that the random state is not affected by
         # the model initialization and profiling.
         set_random_seed(

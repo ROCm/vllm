@@ -44,6 +44,16 @@ DI v8f wmma(v4u al, v4u ah, v4u bl, v4u bh, v8f c) {
     struct P { v4u l, h; }; const P a{al, ah}, b{bl, bh};
     return __builtin_amdgcn_wmma_f32_16x16x32_bf16(false, __builtin_bit_cast(v16bf, a), false, __builtin_bit_cast(v16bf, b), (short)0, c, false, false);
 }
+// Sum of the 128 products of a gate: GSUM = 0 in one chain over the four pieces of 32, 2 or 4: so many chains, added at the end. 3: pieces 0 and 2 in one chain, 1 and 3 in the other, the order of AITER's f_b product at 33 to 64 rows. Shorter chains round less, so fewer gates close to a BF16 tie go to the other side
+#ifndef GSUM
+#define GSUM 0
+#endif
+struct GateSum {
+    static constexpr int N = GSUM == 3 ? 2 : GSUM > 0 ? GSUM : 1; v8f p[N];
+    DI GateSum() { UNROLL for (int i = 0; i < N; ++i) p[i] = (v8f){0, 0, 0, 0, 0, 0, 0, 0}; }
+    DI v8f& at(int j) { return p[GSUM == 3 ? j & 1 : j * N / 4]; }
+    DI v8f total() const { if constexpr (N == 4) return (p[0] + p[1]) + (p[2] + p[3]); else if constexpr (N == 2) return p[0] + p[1]; else return p[0]; }
+};
 typedef float v2x __attribute__((__vector_size__(8)));
 // C += A B, 16 x 16 x 4 in single precision. A: lane r + 16 h has A[r][2 h + 0..1], B: lane c + 16 h has B[2 h + 0..1][c], C: lane c + 16 h has C[8 h + 0..7][c]
 DI v8f wmf(v2f a, v2f b, v8f c) { return __builtin_amdgcn_wmma_f32_16x16x4_f32(false, (v2x){a.x, a.y}, false, (v2x){b.x, b.y}, (short)0, c, false, false); }
@@ -228,8 +238,9 @@ template <int MT, int HV, bool TL, typename... Args> DI void kda4_body(char* lds
     const float be = sigm(bf(be_raw)); float bt[MT]; UNROLL for (int t = 0; t < MT; ++t) bt[t] = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, be), t));      // lane = token
     {
         constexpr int MH = (MT + 1) / 2; ll_wait_tensor(TL);
-        const uint32_t pa = L + M::FA + w * M::FS + min((lr & 7) + (lr >> 3) * MH, last) * M::WP + half * 16, pb = L + M::WFB + (w * 16 + lr) * M::WP + half * 16; v8f r = {0, 0, 0, 0, 0, 0, 0, 0};
-        UNROLL for (int j = 0; j < 4; ++j) { if constexpr (GL) r = wmma(ga[4 * j], ga[4 * j + 1], ga[4 * j + 2], ga[4 * j + 3], r); else r = wmma(ldu(pa + j * 64), ldu(pa + j * 64 + 32), ldu(pb + j * 64), ldu(pb + j * 64 + 32), r); }
+        const uint32_t pa = L + M::FA + w * M::FS + min((lr & 7) + (lr >> 3) * MH, last) * M::WP + half * 16, pb = L + M::WFB + (w * 16 + lr) * M::WP + half * 16; GateSum gs;
+        UNROLL for (int j = 0; j < 4; ++j) { v8f& r = gs.at(j); if constexpr (GL) r = wmma(ga[4 * j], ga[4 * j + 1], ga[4 * j + 2], ga[4 * j + 3], r); else r = wmma(ldu(pa + j * 64), ldu(pa + j * 64 + 32), ldu(pb + j * 64), ldu(pb + j * 64 + 32), r); }
+        const v8f r = gs.total();
         const float na = -ex2(alog * LOG2E) * LOG2E, lb = p.lower_bound * LOG2E;
         UNROLL for (int t = 0; t < MH; ++t) if (t + MH < MT || !half) st1(L + M::A + (t + half * MH) * 512 + (w * 16 + lr) * 4, ex2(lb * __builtin_amdgcn_rcpf(1.0f + ex2(na * (rbf(r[t]) + dtb)))));
     }
@@ -399,8 +410,9 @@ template <int MT, int HV, bool TL, typename... Args> DI void kda4_body(char* lds
     const float be = sigm(bf(be_raw)); float bt[MT]; UNROLL for (int t = 0; t < MT; ++t) bt[t] = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, be), t));      // lane = token
     {
         constexpr int MH = (MT + 1) / 2; ll_wait_tensor(TL);
-        const uint32_t pa = L + M::FA + w * M::FS + min((lr & 7) + (lr >> 3) * MH, last) * M::WP + half * 16, pb = L + M::WFB + (w * 16 + lr) * M::WP + half * 16; v8f r = {0, 0, 0, 0, 0, 0, 0, 0};
-        UNROLL for (int j = 0; j < 4; ++j) { if constexpr (GL) r = wmma(ga[4 * j], ga[4 * j + 1], ga[4 * j + 2], ga[4 * j + 3], r); else r = wmma(ldu(pa + j * 64), ldu(pa + j * 64 + 32), ldu(pb + j * 64), ldu(pb + j * 64 + 32), r); }
+        const uint32_t pa = L + M::FA + w * M::FS + min((lr & 7) + (lr >> 3) * MH, last) * M::WP + half * 16, pb = L + M::WFB + (w * 16 + lr) * M::WP + half * 16; GateSum gs;
+        UNROLL for (int j = 0; j < 4; ++j) { v8f& r = gs.at(j); if constexpr (GL) r = wmma(ga[4 * j], ga[4 * j + 1], ga[4 * j + 2], ga[4 * j + 3], r); else r = wmma(ldu(pa + j * 64), ldu(pa + j * 64 + 32), ldu(pb + j * 64), ldu(pb + j * 64 + 32), r); }
+        const v8f r = gs.total();
         const float na = -ex2(alog * LOG2E) * LOG2E, lb = p.lower_bound * LOG2E;
         UNROLL for (int t = 0; t < MH; ++t) st1(L + M::A + min(t + half * MH, MT - 1) * 512 + (w * 16 + lr) * 4, ex2(lb * __builtin_amdgcn_rcpf(1.0f + ex2(na * (rbf(r[t]) + dtb)))));
     }
@@ -594,9 +606,9 @@ template <int MT, int HV> DI void kda6_body(char* lds, const uint16_t* __restric
         const float be = sigm(bf(be_raw));
         {
             constexpr int MH = (MT + 1) / 2;
-            const uint32_t pa = L + M::FA + min((lr & 7) + (lr >> 3) * MH, r.n_tok - 1) * M::WP + half * 16, pb = L + M::WFB + (w * 16 + lr) * M::WP + half * 16; v8f u = {0, 0, 0, 0, 0, 0, 0, 0};
-            order(); UNROLL for (int j = 0; j < 4; ++j) { u = wmma(ldu(pa + j * 64), ldu(pa + j * 64 + 32), ldu(pb + j * 64), ldu(pb + j * 64 + 32), u); if (j == 1) order(); }
-            const float na = -ex2(alog * LOG2E) * LOG2E, lb = p.lower_bound * LOG2E;
+            const uint32_t pa = L + M::FA + min((lr & 7) + (lr >> 3) * MH, r.n_tok - 1) * M::WP + half * 16, pb = L + M::WFB + (w * 16 + lr) * M::WP + half * 16; GateSum gs;
+            order(); UNROLL for (int j = 0; j < 4; ++j) { v8f& u = gs.at(j); u = wmma(ldu(pa + j * 64), ldu(pa + j * 64 + 32), ldu(pb + j * 64), ldu(pb + j * 64 + 32), u); if (j == 1) order(); }
+            const v8f u = gs.total(); const float na = -ex2(alog * LOG2E) * LOG2E, lb = p.lower_bound * LOG2E;
             UNROLL for (int t = 0; t < MH; ++t) if (t + MH < MT || !half) st1(L + M::A + (t + half * MH) * 512 + (w * 16 + lr) * 4, ex2(lb * __builtin_amdgcn_rcpf(1.0f + ex2(na * (rbf(u[t]) + dtb)))));
         }
         bsig();                                                                                                                        // barrier 1: the input rows are free again, and all waves are done with the gate rows of the head in front
@@ -780,8 +792,9 @@ template <int MT, int HV> DI void kda7_body(char* lds, const uint16_t* __restric
         const uint32_t pb = L + M::WFB + (w * 16 + lr) * M::WP + half * 16; const float na = -ex2(alog * LOG2E) * LOG2E, lb = p.lower_bound * LOG2E;
         UNROLL for (int q = 0; q < RH / 2; ++q) {
             if (q > 0 && (int)(blockIdx.x / HV) + 2 * q * NS >= n_req) break;
-            const uint32_t pa = L + M::FA + (min(lr & 7, MT - 1) + (2 * q + (lr >> 3)) * MT) * M::WP + half * 16; v8f u = {0, 0, 0, 0, 0, 0, 0, 0};
-            UNROLL for (int j = 0; j < 4; ++j) u = wmma(ldu(pa + j * 64), ldu(pa + j * 64 + 32), ldu(pb + j * 64), ldu(pb + j * 64 + 32), u);
+            const uint32_t pa = L + M::FA + (min(lr & 7, MT - 1) + (2 * q + (lr >> 3)) * MT) * M::WP + half * 16; GateSum gs;
+            UNROLL for (int j = 0; j < 4; ++j) { v8f& u = gs.at(j); u = wmma(ldu(pa + j * 64), ldu(pa + j * 64 + 32), ldu(pb + j * 64), ldu(pb + j * 64 + 32), u); }
+            const v8f u = gs.total();
             UNROLL for (int t = 0; t < MT; ++t) st1(L + M::A + ((2 * q + half) * MT + t) * 512 + (w * 16 + lr) * 4, ex2(lb * __builtin_amdgcn_rcpf(1.0f + ex2(na * (rbf(u[t]) + dtb)))));
         }
     }

@@ -23,6 +23,7 @@ from vllm.v1.worker.utils import raise_if_nan_logits
 
 if TYPE_CHECKING:
     from vllm.distributed.aux_output_connector.worker import PendingAuxOutput
+    from vllm.models.kimi_k3.amd.monokernel_faults import MonoKernelFaults
     from vllm.v1.worker.gpu.input_batch import InputBatch
 
 
@@ -127,6 +128,7 @@ class AsyncOutput(AsyncModelRunnerOutput):
         num_drafted_tokens_per_req: torch.Tensor | None = None,
         num_verified_tokens_per_req: torch.Tensor | None = None,
         take_kv_transfer_results: Callable[[ModelRunnerOutput], None] | None = None,
+        monokernel_faults: "MonoKernelFaults | None" = None,
     ):
         self.take_kv_transfer_results = take_kv_transfer_results
         # NOTE(woosuk): We must retain references to the GPU tensors,
@@ -146,6 +148,10 @@ class AsyncOutput(AsyncModelRunnerOutput):
         if check_ep_fault:
             # Computed on the main stream: the copy stream only carries copies.
             self._has_fault_gpu = get_ep_all2all_manager().query_fault()
+        # Same here: the fault words are collected on the main stream.
+        self._step_faults = (
+            monokernel_faults.begin_step() if monokernel_faults is not None else None
+        )
 
         with stream(copy_stream, main_stream):
             copy_stream.wait_stream(main_stream)
@@ -190,6 +196,8 @@ class AsyncOutput(AsyncModelRunnerOutput):
                 )
             if self._has_fault_gpu is not None:
                 self._has_fault = self._has_fault_gpu.to("cpu", non_blocking=True)
+            if self._step_faults is not None:
+                self._step_faults.copy(copy_stream)
             self.copy_event.record(copy_stream)
 
     def wait_for_stream(self, main_stream: torch.Stream) -> None:
@@ -205,6 +213,9 @@ class AsyncOutput(AsyncModelRunnerOutput):
                 # Include transfers that finished while the GPU ran this step.
                 # On failure, they are reported with the step's KV output.
                 self.take_kv_transfer_results(self.model_runner_output)
+
+        if self._step_faults is not None:
+            self._step_faults.check()
 
         # NOTE(woosuk): The following code is to ensure compatibility with
         # the existing model runner.

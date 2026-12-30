@@ -35,6 +35,7 @@ KERNELS = {
     "own_select": ("own_select.merge", False),
     "allreduce": ("allreduce", False),
     "gather": ("gather", False),
+    "gather_order": ("gather_order.gather_order", False),
     "index_step": ("index_step", False),
     "vup_exchange": ("vup_exchange.vupx", False),
 }

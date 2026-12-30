@@ -196,8 +196,28 @@ WD_ARPF = 9  # 33 to 48 rows: L2 prefetch policy for the AttnRes inputs of rows 
 WD_TOPK = 1  # 9 to 32 rows: 1 = TOPK_FAST as for 8 rows
 WD_EVEN = 1  # 32 rows, 140 to 512 tiles: 1 = one contiguous range of W2 chunks per workgroup, sized by its W13 work
 WD_EV16 = 0  # 1 = the same at 16 rows when the W13 tasks are split
+WD_EV48 = 0  # 1 = the same at 48 rows
+WD_EVLO = 140  # smallest tile count for that plan (not below 86)
+TL_W2 = (
+    0  # timeline builds: 1 = sums of the times inside the W2 jobs in slots 150 to 157
+)
+WD_FLAT = 0  # 17 to 48 rows: 1 = W2 as one stream of chunks per workgroup: a fixed range first, the last chunks from a shared counter, one flag per chunk
+WD_DMIN = 288  # with WD_FLAT: at least so many chunks on the counter
+WD_STRIPE = 0  # with WD_FLAT: 1 = fixed chunks in steps of 256 (every workgroup starts on the tiles that ended W13 first), 0 = one range per workgroup
+WD_XPF = 0  # 9 to 48 rows: 1 = as soon as a row of x is seen, fetch 1/32 of it into the L2 of this chip (32 workgroups per chip, bid % 8)
+WD_HAND = 0  # with WD_FLAT: 1 = the last W13 task of a workgroup already loads four K-steps and the inputs of what it does next
+WD_UG = 0  # 17 to 48 rows: W13 weight K-steps in flight per wave, loaded in strict order behind each product (4 or 7), 0 = the order LLVM chooses
 UP_ARR = 0  # 9 to 48 rows, bit mask: the up projection takes the rows in groups as they arrive, 1 = at 32 and 48 rows, 2 = at 16 rows
 UP_GRP = 12  # rows per group, two groups are in LDS
+UP_SHP = 0  # 17 to 48 rows: 1 = the up projection waits for the shared shard before its products and loads it then, not after them
+UP_ROW = 0  # 17 to 48 rows, bit mask: 1 = the up projection holds its weights in registers and loads each row of latents when its norm is there, one product pass at the end (with UP_SHP), 2 = its workgroups do not wait for the acknowledge of their latent packets, 4 = the products of 16 rows start as soon as these rows are in LDS
+UP_PSS = 0  # UP_ROW: 1 = the norm flags of every 8 rows start at their own 256 bytes, so the polls spread over more L2 channels
+UP_POLL = 0  # UP_ROW: 1 = the next poll goes out before the loads of the rows just seen, and a pass without new rows skips the row loop in one branch
+FIN_POLL = 0  # 17 to 48 rows, wait of the final AttnRes: 1 = re-read only the ranks that are still missing, 2 = poll one dword per rank and lane, then the full read with its full check
+FIN_EARLY = 0  # 17 to 48 rows: 1 = the final AttnRes does not wait for the acknowledge of earlier stores before it asks for its inputs, the barrier at the end of the launch still does
+FIN_SKIP = 0  # 17 to 48 rows: 1 = the final AttnRes loads only the residual blocks that exist, not always eight
+FIN_AT = 0  # 17 to 48 rows: 1 = the final AttnRes of 32 rows (rows 32 to 47 in the 48-row build) runs on workgroups 112 and up, which have no latent receiver
+UP_LEAD = 3  # UP_ROW: LDS reads of the products that run ahead, in products
 WD_BETA = 3  # W2 chunks that take as long as one serial W13 task
 WD_BETA2 = 2  # W2 chunks that take as long as one split W13 task
 WD_PF = 7  # 9 to 48 rows, bit mask: code prefetch for 1 = the final AttnRes, 2 = the route stage, 4 = AttnRes 1 of rows 32..47
@@ -229,6 +249,20 @@ DOWN_CHUNKS = (
     LAT // DOWN_N_CHUNK
 )  # 7 chunks per pick-tile (280 tasks at U=40 -> 1.09 waves!)
 MASK_WORDS = 2  # supports M <= 64
+
+# Front of the 17 to 48 row builds (all off = base)
+FR_PFS = 0  # code pages an o_proj workgroup requests at the start (0: all 14), the packet code follows behind its first weight requests
+FR_PFS_N = 5  # code pages from the packet stores on that follow
+FR_XR = 0  # bit mask: one wave does both 16-column halves of a front tile, so every piece of x is read from LDS once. 1 = o_proj, 2 = router, 4 = latents, 8 = shared gate/up. Other order of FP32 additions
+FR_AR = 0  # 33 to 48 rows: AttnRes 1 of rows 32.. requests its inputs during the o_proj tile, 1 = behind the first weight requests, 2 = behind the last ones
+FR_CP = 0  # code pages of the router tile and the top-16 that a router workgroup requests at the end of phase 0 (up to 10), latent and shared workgroups request 4 and 3 pages of their own tile, 0 = none
+FR_LA = 0  # bit mask: matrix products of a front tile load their pieces of x from LDS ahead. 1 = o_proj, 2 = router, 4 = latents, 8 = shared gate/up
+FR_LA_N = 2  # pieces ahead in the first tile
+FR_LA_G = 2  # more pieces per tile whose held weights are used up
+FR_ID = 0  # 33 to 48 rows: 1 = expert ids and weights travel as [value, generation] pairs as in the 32-row build (no store wait, no row flag, no second load)
+FR_LB = 0  # NOT in this merged file (only parts applied), leave 0.  # expert table: 1 = no wave requests expert weights before all waves have read their expert from LDS, 2 = the order list is written before as well
+FR_WM = 0  # NOT in this merged file (only parts applied), leave 0.  # bit mask: workgroups that wait for x touch every 2 MB page of the expert weights once per chiplet, 1 = W13, 2 = W2, 4 = scales of both
+FR_TK = 0  # 33 to 48 rows: 1 = the whole workgroup picks the top-16 of one row at a time as at 32 rows, the second row of workgroups 0..7 follows behind the first
 
 
 def traced(fn):
@@ -803,6 +837,7 @@ def _collect_rows(
     on_row=None,
     on_pass=None,
     on_end=None,
+    poll_first: bool = False,
 ):
     # Wave-level wait for rows of 16 bytes per lane. gate_mask(gate_load()) = rows that have been announced. A row is read when its bit
     # appears, in the same pass as the next poll. check: zero dwords are missing data, read the row again. Returns the dwords of all rows.
@@ -839,13 +874,22 @@ def _collect_rows(
         todo = uniform(todo & (want ^ fx.Int32(-1)))
         if const_expr(on_pass is not None):
             on_pass()
-        for r in range_constexpr(n_rows):
-            if (want & (1 << r)) != 0:
-                v = load_row(r)
-                for j in range_constexpr(4):
-                    w[4 * r + j] = fx.Int32(v[j])
-        if todo != 0:
-            g = gate_load()
+        if const_expr(poll_first):
+            if todo != 0:
+                g = gate_load()
+            rocdl.sched_barrier(0)
+            if want != 0:
+                for r in range_constexpr(n_rows):
+                    if (want & (1 << r)) != 0:
+                        load_row(r)
+        else:
+            for r in range_constexpr(n_rows):
+                if (want & (1 << r)) != 0:
+                    v = load_row(r)
+                    for j in range_constexpr(4):
+                        w[4 * r + j] = fx.Int32(v[j])
+            if todo != 0:
+                g = gate_load()
         rocdl.sched_barrier(0)
         iters = uniform(iters + 1)
         if (iters & 63) == 0:
@@ -1217,6 +1261,23 @@ def mb_poll_one(base, idx, tag, health, rid, cpol=CPOL_DEV):
 
     v = _spin_bounded(load_all, pending, health, rid, idx, tag)
     return v[0]
+
+
+def mb_poll_two(base, idx, tag, health, rid):
+    """Two neighbouring [value, generation] pairs, idx even."""
+    rb = rsrc(base)
+    ii = fx.Int32(idx) * 2
+
+    def load_all():
+        return Vec(
+            bo.buffer_load(rb, ii, vec_width=4, dtype=T.i32, cache_modifier=CPOL_DEV)
+        )
+
+    def pending(v):
+        return (v[1] != fx.Int32(tag)) | (v[3] != fx.Int32(tag))
+
+    v = _spin_bounded(load_all, pending, health, rid, idx, tag)
+    return v[0], v[2]
 
 
 def load_ptr64_uniform(table_ptr, idx: int):
@@ -1597,6 +1658,36 @@ def poll_sent_bf16_v8_sum(
 
 
 @traced
+def _probe_sent(own_base, rank_dword_stride: int, local_dword_off, tp_ranks: int):
+    """Wait until the last dword of every rank's 32 bytes has arrived. Only a hint: the caller reads and checks all bytes. Bounded, after PK_PASSES the full poll with its watchdog takes over."""
+    r_own = rsrc(own_base)
+
+    def late():
+        return _sent_pending_packed(
+            [
+                fx.Int32(
+                    bo.buffer_load(
+                        r_own,
+                        fx.Int32(src * rank_dword_stride + 7) + local_dword_off,
+                        vec_width=1,
+                        dtype=T.i32,
+                        cache_modifier=CPOL_SYS,
+                    )
+                )
+                for src in range(tp_ranks)
+            ],
+            tp_ranks,
+        )
+
+    some = late()
+    left = fx.Int32(PK_PASSES)
+    while some & (left > 0):
+        rocdl.s_sleep(1)
+        left = left - 1
+        some = late()
+
+
+@traced
 def poll_sent_bf16_v8_sum_part(
     own_base,
     rank_dword_stride: int,
@@ -1887,6 +1978,57 @@ def _cta_sum2_f32(v0, v1, wave, lane, tmp_lds):
 
 
 @traced
+def _ares_inputs(
+    on,
+    t_idx,
+    prefix_ptr,
+    blocks_ptr,
+    blk_sm,
+    blk_sr,
+    ares_nw_ptr,
+    ares_qk_ptr,
+    out_nw_ptr,
+    num_blocks,
+    apply_out_norm,
+    tid,
+):
+    """The 24 loads of _run_attn_res_cta(ahead=True), for a caller that issues them before the call (pre_in)."""
+    c_dw0 = fx.Int32(tid) * 8
+    has = num_blocks > 0
+    row = prefix_ptr + fx.Int64(fx.Int32(t_idx) * (H // 2)) * fx.Int64(4)
+    srcs = [(rsrc(row), c_dw0)]
+    srcs += [
+        (rsrc(use.select(p_s, row)), c_dw0)
+        for p_s, use in (
+            (ares_nw_ptr, has),
+            (ares_qk_ptr, has),
+            (out_nw_ptr, apply_out_norm != 0),
+        )
+    ]
+    r_b0 = rsrc(
+        has.select(blocks_ptr + fx.Int64(t_idx) * fx.Int64(blk_sm) * fx.Int64(2), row)
+    )
+    srcs += [
+        (
+            r_b0,
+            uniform((num_blocks > j).select(fx.Int32(j), fx.Int32(0)) * blk_sr // 2)
+            + c_dw0,
+        )
+        for j in range(8)
+    ]
+    got = [Vec.filled(4, 0, fx.Int32) for _ in range_constexpr(24)]
+    if on:
+        for q in range_constexpr(12):
+            for h in range_constexpr(2):
+                got[2 * q + h] = Vec(
+                    bo.buffer_load(
+                        srcs[q][0], srcs[q][1] + 4 * h, vec_width=4, dtype=T.i32
+                    )
+                )
+    return got
+
+
+@traced
 def _run_attn_res_cta(
     t_idx,
     own_sent_base,
@@ -1923,8 +2065,10 @@ def _run_attn_res_cta(
     dst_copy: bool = True,
     pk_part: int = 0,
     ahead: bool = False,
+    skip_unused: bool = False,
     arm_mode: int = 0,  # empty the packet slots: 0 = in the poll, 1 = after on_out, 2 = right after the poll
     on_out=lambda: None,
+    pre_in=None,
 ):
     """Single-CTA (512-thread, 448 active) Sentinel AR + AttnRes + optional output RMSNorm.
 
@@ -1945,7 +2089,11 @@ def _run_attn_res_cta(
     p0 = Vec.filled(4, 0, fx.Int32)
     p1 = Vec.filled(4, 0, fx.Int32)
     pre = [Vec.filled(4, 0, fx.Int32) for _ in range_constexpr(24)]
-    if const_expr(ahead):
+    if const_expr(pre_in is not None):
+        assert ahead
+        pre = list(pre_in)
+        p0, p1 = pre[0], pre[1]
+    elif const_expr(ahead):
         # Request everything before the first wait. Inputs that this call does not use read the token's prefix row or block 0.
         has = num_blocks > 0
         row = prefix_ptr + fx.Int64(tok_dw) * fx.Int64(4)
@@ -1972,13 +2120,21 @@ def _run_attn_res_cta(
             for j in range(8)
         ]
         if live:
-            for q in range_constexpr(12):
+            for q in range_constexpr(4 if skip_unused else 12):
                 for h in range_constexpr(2):
                     pre[2 * q + h] = Vec(
                         bo.buffer_load(
                             srcs[q][0], srcs[q][1] + 4 * h, vec_width=4, dtype=T.i32
                         )
                     )
+            for q in range_constexpr(4, 12 if skip_unused else 4):
+                if num_blocks > q - 4:
+                    for h in range_constexpr(2):
+                        pre[2 * q + h] = Vec(
+                            bo.buffer_load(
+                                srcs[q][0], srcs[q][1] + 4 * h, vec_width=4, dtype=T.i32
+                            )
+                        )
         p0, p1 = pre[0], pre[1]
     elif live:
         if reset_prefix == 0:
@@ -2179,7 +2335,9 @@ def _run_attn_res_cta(
     stamp(0)
     u_p = [fx.Int32(0) for _ in range_constexpr(8)]
     if live:
-        s16 = (poll_sent_bf16_v8_sum_part if pk_part else poll_sent_bf16_v8_sum)(
+        if const_expr(pk_part == 2):
+            _probe_sent(own_sent_base, rank_stride_dw, tok_dw + c_dw0, tp_ranks)
+        s16 = (poll_sent_bf16_v8_sum_part if pk_part == 1 else poll_sent_bf16_v8_sum)(
             own_sent_base,
             rank_stride_dw,
             tok_dw + c_dw0,
@@ -2500,7 +2658,15 @@ def scratch_layout(act_mode: str) -> dict[str, tuple[int, int]]:
             "x_inv",
             8 * H * 2,
         ),  # M<=8: x without zero pairs [8, 7168], all zero between launches
+        (
+            "w2_rdy",
+            48 * TOPK * DOWN_CHUNKS * 8,
+        ),  # WD_FLAT: one tagged flag per W2 chunk
     ]
+    if FR_ID:
+        regions.append(
+            ("route_pair", 2 * 48 * TOPK * 8)
+        )  # M=48: 768 tagged expert ids, then 768 tagged weights
     out: dict[str, tuple[int, int]] = {}
     off = 0
     for name, nbytes in regions:
@@ -2615,17 +2781,24 @@ def _bf16_tdm_gemm_deep(
     burst: int = 0,
     pre: int = 0,
     on_done=None,
+    on_last=None,
+    both: bool = False,
+    ahead: int = 0,
 ):
     """Deep-pipelined 16-wave BF16 TDM GEMM (nb >= pro + 2 -> 1 barrier/tile, 64+ KB/CU!).
 
     With hold >= 0 all of B streams in before A: the first `hold` tiles move to VGPRs
-    and free their LDS slots for the last ones.
+    and free their LDS slots for the last ones. Returns what on_issued or on_last returned.
+    With both every wave has its own K-step and does all bn columns of it: 16 partial sums instead of 8.
     """
+    extra = None
     mt = m_max // 16
     row_stride = bk + BF16_LDS_PAD
-    n_waves = bn // 16
+    n_waves = 1 if both else bn // 16
+    n_col = bn // 16 if both else 1
     k_waves = WAVES // n_waves
     k_steps_per_wave = (bk // 32) // k_waves
+    assert k_steps_per_wave > 0
     wn = wave % n_waves
     wk = wave // n_waves
     lane16 = lane % 16
@@ -2683,10 +2856,10 @@ def _bf16_tdm_gemm_deep(
 
     pro_c = min(pro, k_tiles)
 
-    def load_b(slot, ks):
+    def load_b(slot, ks, nc=0):
         b_off = (
             slot * b_stage_elems
-            + (wn * 16 + lane16) * row_stride
+            + ((nc if both else wn) * 16 + lane16) * row_stride
             + wk * 32
             + kh * 8
             + ks * k_waves * 32
@@ -2755,7 +2928,13 @@ def _bf16_tdm_gemm_deep(
                     issue_b(t % nb, t)
             else:
                 lds_barrier()
-                held.append([load_b(t % nb, ks) for ks in range(k_steps_per_wave)])
+                held.append(
+                    [
+                        load_b(t % nb, ks, nc)
+                        for ks in range(k_steps_per_wave)
+                        for nc in range(n_col)
+                    ]
+                )
                 lds_barrier()
         stamp(32)
         if const_expr(direct_a_fn is not None):
@@ -2794,16 +2973,66 @@ def _bf16_tdm_gemm_deep(
                 stamp(st0 + 5)
             issue_a(s, s)
         if const_expr(on_issued is not None):
-            on_issued()
+            extra = on_issued()
         if const_expr(st0):
             stamp(st0 + 3)
 
     mma = fx.make_mma_atom(rocdl.WMMA(16, 16, 32, fx.BFloat16, fx.Float32))
-    accs = [fx.make_rmem_tensor(8, fx.Float32) for _ in range_constexpr(mt)]
+    accs = [fx.make_rmem_tensor(8, fx.Float32) for _ in range_constexpr(mt * n_col)]
     for acc in accs:
         acc.store(Vec.filled(8, 0.0, fx.Float32))
     fb = fx.make_rmem_tensor(16, fx.BFloat16)
+    fbs = [fb] + [
+        fx.make_rmem_tensor(16, fx.BFloat16) for _ in range_constexpr(n_col - 1)
+    ]
     fa = fx.make_rmem_tensor(16, fx.BFloat16)
+
+    def compute_ahead(slot, b_held, n_ahead: int):
+        # Same products in the same order per sum, but up to n_ahead pieces of A are on their way from LDS.
+        a_base0 = slot * a_stage_elems + lane16 * row_stride + wk * 32 + kh * 8
+        steps = [(ks, mi) for ks in range(k_steps_per_wave) for mi in range(mt)]
+        got = []
+
+        def ask(i):
+            ks, mi = steps[i]
+            a_off = a_base0 + mi * 16 * row_stride + ks * k_waves * 32
+            a0 = Vec(
+                fx.ptr_load(
+                    a_smem_ptr + a_off, result_type=T.vec(8, fx.BFloat16.ir_type)
+                )
+            )
+            a1 = Vec(
+                fx.ptr_load(
+                    a_smem_ptr + a_off + 16, result_type=T.vec(8, fx.BFloat16.ir_type)
+                )
+            )
+            got.append(a0.shuffle(a1, list(range(16))))
+
+        ws_b = (
+            [
+                load_b(slot, ks, nc)
+                for ks in range(k_steps_per_wave)
+                for nc in range(n_col)
+            ]
+            if b_held is None
+            else b_held
+        )
+        for i in range_constexpr(min(n_ahead, len(steps))):
+            ask(i)
+        rocdl.sched_barrier(
+            0
+        )  # or the compiler puts every load right in front of its product
+        for i in range_constexpr(len(steps)):
+            ks, mi = steps[i]
+            if const_expr(mi == 0):
+                for nc in range_constexpr(n_col):
+                    fbs[nc].store(ws_b[ks * n_col + nc])
+            fa.store(got[i])
+            for nc in range_constexpr(n_col):
+                fx.gemm(mma, accs[mi * n_col + nc], fbs[nc], fa, accs[mi * n_col + nc])
+            if const_expr(i + n_ahead < len(steps)):
+                ask(i + n_ahead)
+                rocdl.sched_barrier(0)
 
     def compute_slot(slot, b_held=None):
         a_base0 = (
@@ -2816,7 +3045,10 @@ def _bf16_tdm_gemm_deep(
             # Each K wave visits the same columns in the same order as BK=256.
             # A BK=512 tile contains two consecutive 256-column groups.
             koff = ks * k_waves * 32
-            fb.store(load_b(slot, ks) if b_held is None else b_held[ks])
+            for nc in range_constexpr(n_col):
+                fbs[nc].store(
+                    load_b(slot, ks, nc) if b_held is None else b_held[ks * n_col + nc]
+                )
             for mi in range_constexpr(mt):
                 a_off = a_base0 + mi * 16 * row_stride + koff
                 a0 = Vec(
@@ -2831,7 +3063,10 @@ def _bf16_tdm_gemm_deep(
                     )
                 )
                 fa.store(a0.shuffle(a1, list(range(16))))
-                fx.gemm(mma, accs[mi], fb, fa, accs[mi])
+                for nc in range_constexpr(n_col):
+                    fx.gemm(
+                        mma, accs[mi * n_col + nc], fbs[nc], fa, accs[mi * n_col + nc]
+                    )
 
     if const_expr(a_vec):
         # Each batch needs no barrier: its A tiles and B tiles are all resident.
@@ -2861,7 +3096,12 @@ def _bf16_tdm_gemm_deep(
             lds_barrier()
             if const_expr(kt + pro_a < k_tiles):
                 issue_a((kt + pro_a) % nb, kt + pro_a)
-            compute_slot(kt % nb, held[kt] if kt < hold else None)
+            if const_expr(ahead):
+                compute_ahead(
+                    kt % nb, held[kt] if kt < hold else None, ahead + FR_LA_G * kt
+                )
+            else:
+                compute_slot(kt % nb, held[kt] if kt < hold else None)
 
     one_bar = nb >= pro_c + (1 if half_a else 2)
     steady = k_tiles - pro_c if hold < 0 else 0
@@ -2879,7 +3119,12 @@ def _bf16_tdm_gemm_deep(
         issue_b(nxt_kt % nb, nxt_kt)
         if const_expr(direct_a_fn is None):
             issue_a(nxt_kt % nb, nxt_kt)
-        compute_slot(kt % nb)
+        if const_expr(on_last is not None and kt == steady - 1):
+            extra = on_last()
+        if const_expr(ahead):
+            compute_ahead(kt % nb, None, ahead + FR_LA_G * kt)
+        else:
+            compute_slot(kt % nb)
         if const_expr(not one_bar):
             lds_barrier()
 
@@ -2890,7 +3135,10 @@ def _bf16_tdm_gemm_deep(
         if const_expr(direct_a_fn is not None and hold < 0):
             put_a(steady + q)
         lds_barrier()
-        compute_slot((steady + q) % nb)
+        if const_expr(ahead):
+            compute_ahead((steady + q) % nb, None, ahead + FR_LA_G * (steady + q))
+        else:
+            compute_slot((steady + q) % nb)
         if const_expr((not one_bar) and (q + 1 < pro_c)):
             lds_barrier()
 
@@ -2899,15 +3147,16 @@ def _bf16_tdm_gemm_deep(
     stamp(st0 + 2 if st0 else 39)
     if const_expr(on_done is not None):
         on_done()  # no wave reads the A and B slots any more; red_ptr lies in the A slots
-    for mi in range_constexpr(mt):
-        v = accs[mi].load()
-        m_row = mi * 16 + lane16
+    for mc in range_constexpr(mt * n_col):
+        v = accs[mc].load()
+        m_row = (mc // n_col) * 16 + lane16
         red_row = wk * m_max + m_row
-        red_col = wn * 16 + kh * 8
+        red_col = (mc % n_col if both else wn) * 16 + kh * 8
         for i in range_constexpr(8):
             off = _red_addr(red_row, bn, red_col, i, red_mode)
             fx.ptr_store(v[i], red_ptr + off)
     lds_barrier()
+    return extra
 
 
 @traced
@@ -3162,7 +3411,10 @@ def _build_persistent_kernel(
         "shp_rdy",
         "lat_pair",
         "inter_pair",
-    )
+        "w2_rdy",
+    ) + (("route_pair",) if FR_ID else ())
+    # a handed-over W2 start passes no barrier between the store of the weights and their first use
+    assert not (FR_ID and WD_HAND), "FR_ID needs WD_HAND = 0"
     tag_first = tuple(lay[name][0] // 4 + 1 for name in tagged_regions)
     tag_count = tuple(lay[name][1] // 8 for name in tagged_regions)
     assert all(lay[name][0] % 8 == lay[name][1] % 8 == 0 for name in tagged_regions)
@@ -3184,7 +3436,8 @@ def _build_persistent_kernel(
     m_subs = ptile // 16  # 1 or 2
     cpol_w = CPOL_NT
     mixed_ug = (m_max == 16 or wide) and not is_fp4
-    ug_pre = UG_PRE if short_decode else 4
+    ug_fifo = bool(WD_UG and wide)
+    ug_pre = UG_PRE if short_decode else WD_UG if ug_fifo else 4
     # Two activation tiles require a shallower register pipeline.
     dn_pre = DN_PRE if short_decode else 4 if m_max <= 16 or wide else 3
 
@@ -3203,7 +3456,10 @@ def _build_persistent_kernel(
     front_a_elems = front_nb * (8 if short_decode else m_max) * front_row
     front_b_elems = front_nb * 32 * front_row
     red_layout = 2 if m_max in (16, 32, 48) and not is_fp4 else 0
-    front_red_elems = (WAVES // 2) * m_max * 32  # 8 * m_max * 32
+    fr_on = wide and key.k2_entry and use_peer and not key.shard_front
+    front_red_elems = (
+        (WAVES if FR_XR and fr_on else WAVES // 2) * m_max * 32
+    )  # 8 * m_max * 32
 
     lat_q_i32_per_tok = (LAT // 8) if is_fp4 else (LAT // 4)
     # Zero-bank-conflict TDM hardware padding: pad every 128 i32 (a8w4) or 64 i32 (a4w4) by +4 i32!
@@ -3221,7 +3477,13 @@ def _build_persistent_kernel(
 
     inter_q_i32_per_pick = (ROU_I // 8) if is_fp4 else (ROU_I // 4)  # 96 or 192 i32
     # +4 i32 padding on tile_iq -> 100 or 196 i32 == 4 (mod 32) -> ZERO 16-way LDS bank conflicts!
-    iq_lds_stride = inter_q_i32_per_pick + 4
+    wd_flat = bool(
+        WD_FLAT and wide and m_max in (32, 48) and key.k2_entry and tp_ranks == TP4
+    )
+    wd_hand = bool(WD_HAND and wd_flat and not ug_fifo)
+    iq_lds_stride = inter_q_i32_per_pick + (
+        12 if wd_flat else 4
+    )  # WD_FLAT: the tensor load pads every 64 dwords
     inter_s_i32_per_pick = ROU_I // 128  # 6 i32
 
     # Stage 5 Tail All-B-Upfront TDM (red overlays a+b -> 0 extra LDS!):
@@ -3246,6 +3508,27 @@ def _build_persistent_kernel(
         and m_max <= 48
         and bool(UP_ARR & (2 if m_max <= 16 else 1))
     )
+    # UP_ROW: whole rows of latents in LDS.
+    up_rows = (
+        UP_ROW
+        if tp_ranks == TP4
+        and key.k2_entry
+        and not short_decode
+        and not is_fp4
+        and m_max in (32, 48)
+        else 0
+    )
+    assert not (up_rows and up_arr), "UP_ROW and UP_ARR exclude each other"
+    assert not up_rows or up_rows & 1, "UP_ROW needs bit 1"
+    ur_n = 7 * up_row  # odd multiple of 16 bytes: no bank conflicts between rows
+    ur_m = min(
+        m_max, 42
+    )  # more rows do not fit, rows 42 to 47 are read straight from the L2
+    pss_at = (
+        (lambda r: ((r >> 3) & 3) * 32 + (r >> 5) * 8 + (r & 7))
+        if up_rows and UP_PSS
+        else lambda r: r
+    )  # place of a row's norm flag, below 128
     # UP_ARR: two groups of rows with all 7 K tiles, then the 16 KB of partial sums
     tail_a_elems = max(
         up_a_elems,
@@ -3275,6 +3558,19 @@ def _build_persistent_kernel(
     early_combine = split_ar2 and m_max >= 32
     combine_base = 0 if early_combine else (UP_N // 16)
 
+    fr_pfs = FR_PFS if fr_on else 0
+    fr_xr = FR_XR if fr_on else 0
+    fr_ar = FR_AR if fr_on and m_max > 32 and WD_AR and AR_FAST & 1 else 0
+    fr_tk = FR_TK if fr_on and m_max > 32 and TOPK_FAST == 1 else 0
+    fr_cp = FR_CP if fr_on and WD_PF & 2 and PF_ROUTE == 6 else 0
+    assert 0 <= fr_cp <= WAVES - 6
+    fr_la = FR_LA if fr_on else 0
+    fr_lb = FR_LB if fr_on else 0
+    fr_id = FR_ID if fr_on and m_max == 48 else 0
+    assert not (fr_id and fr_tk), (
+        "FR_ID only knows the selection with two rows side by side"
+    )
+    fr_wm = FR_WM if fr_on else 0
     dn_dyn = DN_DYN if short_decode and key.k2_entry else 0
     assert not dn_dyn or (WS_TDM and DN_INV == 2), "DN_DYN needs WS_TDM=1 and DN_INV=2"
 
@@ -3293,6 +3589,10 @@ def _build_persistent_kernel(
             tl: fx.Array[fx.Int32, 320, 16]
         if dn_dyn:
             dncl: fx.Array[fx.Int32, 4, 16]
+        if wd_flat:
+            w2fl: fx.Array[
+                fx.Int32, 16, 16
+            ]  # six tagged W13 flags of the next tile, then two claimed chunk numbers
         if LAT_INV == 2 and short_decode:
             upm: fx.Array[fx.Int32, 4, 16]
 
@@ -3330,6 +3630,10 @@ def _build_persistent_kernel(
 
     @fx.struct
     class DownLds:
+        if wd_hand:
+            ug_pad: fx.Array[
+                fx.Int32, UgLds.__dsl_size_of__() // 4, 16
+            ]  # the first inputs arrive while W13 still reads the latents
         tile_iq: fx.Array[fx.Int32, 2 * ptile * iq_lds_stride, 16]
         tile_is: fx.Array[fx.Int32, 2 * ptile * inter_s_i32_per_pick, 16]
 
@@ -3357,6 +3661,8 @@ def _build_persistent_kernel(
         tail: TailLds
         tail_red: fx.Array[fx.Float32, tail_red_elems, 16]
         ares_blk: fx.Array[fx.Int32, 8 * (H // 2), 16]
+        if up_rows:
+            up_a: fx.Array[fx.BFloat16, ur_m * ur_n, 16]
 
     @fx.union
     class StageWLds:
@@ -3630,6 +3936,12 @@ def _build_persistent_kernel(
                         _prefetch_stage(wave, 0, 0, PF_SPLIT)
                 else:
                     _prefetch_stage(wave, 6, 0, 14)
+            elif const_expr(fr_pfs):
+                if bid < 224:
+                    if wave < fr_pfs:
+                        _prefetch_stage(wave, 0, 0, fr_pfs)
+                else:
+                    _prefetch_stage(wave, 6, 0, 14)
             else:
                 _prefetch_stage(wave, 0, 0, 14)
 
@@ -3673,6 +3985,7 @@ def _build_persistent_kernel(
         tl_ab = main.stage.tail.peek()
         tl_red = main.stage.tail_red.peek()
         ares_blk = main.stage.ares_blk.peek()
+        ur_a = main.stage.up_a.peek().ptr if up_rows else None
 
         warm_on = WARM if short_decode and key.k2_entry and use_peer else 0
         xs_on = (
@@ -3740,6 +4053,16 @@ def _build_persistent_kernel(
                             cache_policy=CPOL_NT,
                         )
 
+        def red_parts(bit: int) -> int:
+            return WAVES if fr_xr & bit else WAVES // 2
+
+        def head_words():
+            return [uniform(gen_raw)] + [
+                uniform(v[i]) for v in peer_raw for i in range(2)
+            ]
+
+        ar_pre = [Vec.filled(4, 0, fx.Int32) for _ in range(24 if fr_ar else 0)]
+        ar_head = [fx.Int32(0) for _ in range(1 + 2 * len(peer_raw) if fr_ar else 0)]
         if const_expr(key.k2_entry):
             if bid < 224:
                 o_tile = uniform(
@@ -3772,6 +4095,33 @@ def _build_persistent_kernel(
                         if (wave >= 3) & (wave < 3 + PF_SPLIT_N):
                             _prefetch_mark(wave - 3, "op_end", 0, PF_SPLIT_N)
 
+                def ar_loads():
+                    # The generation and the peer table are in before these loads go out, else the packets would wait for them too.
+                    sv = head_words()
+                    return sv, _ares_inputs(
+                        (bid >= 192)
+                        & (bid - 192 + 32 < m_rt)
+                        & (wave < H // 16 // WAVE_SIZE),
+                        bid - 192 + 32,
+                        prefix_ptr,
+                        blocks_ptr,
+                        blk_sm,
+                        blk_sr,
+                        mlp_ares_nw_ptr,
+                        mlp_ares_qk_ptr,
+                        post_ln_w_ptr,
+                        mlp_num_blocks,
+                        fx.Int32(1),
+                        tid,
+                    )
+
+                def wd_issued():
+                    if const_expr(fr_pfs):
+                        if (wave >= 3) & (wave < 3 + FR_PFS_N):
+                            _prefetch_mark(wave - 3, "op_end", 0, FR_PFS_N)
+                    if const_expr(WD_ARPF and m_max > 32):
+                        return ar_inputs()
+
                 def ar_inputs():
                     if const_expr(WD_PF & 4):
                         if (
@@ -3781,6 +4131,8 @@ def _build_persistent_kernel(
                             & (wave < 8)
                         ):
                             _prefetch_mark(wave - 3, "ar_hi", 0, 5)
+                    if const_expr(fr_ar == 1):
+                        return ar_loads()
                     # rows 32..47: eight blocks and the prefix, 56 lines of 256 bytes each
                     row_hi = bid - 192 + 32
                     j = tid // 56
@@ -3801,7 +4153,7 @@ def _build_persistent_kernel(
                             WD_ARPF,
                         )
 
-                _bf16_tdm_gemm_deep(
+                op_ret = _bf16_tdm_gemm_deep(
                     core_ptr,
                     w_o_tile,
                     m_rt,
@@ -3825,17 +4177,32 @@ def _build_persistent_kernel(
                     cpol_b=CPOL_NT,
                     on_issued=op_issued
                     if warm_on & 1 or (PF_SPLIT and short_decode)
+                    else wd_issued
+                    if fr_pfs
                     else ar_inputs
                     if wd and WD_ARPF and m_max > 32
                     else None,
                     stamp=stamp,
                     st0=74,
                     on_done=_front_first_tiles if efs else None,
+                    on_last=ar_loads if fr_ar == 2 else None,
+                    both=bool(fr_xr & 1),
+                    ahead=FR_LA_N if fr_la & 1 else 0,
                 )
+                if const_expr(fr_ar):
+                    ar_head, ar_pre = op_ret
+            elif const_expr(fr_ar):
+                ar_head = head_words()
             elif const_expr(efs):
                 if pbid >= 232:
                     _front_first_tiles()
 
+        if const_expr(fr_ar):
+            gen_raw = ar_head[0]
+            peer_raw = [
+                Vec.from_elements(ar_head[1 + 2 * i : 3 + 2 * i], fx.Int32)
+                for i in range(len(peer_raw))
+            ]
         gen = uniform(gen_raw)
 
         # Stage B symmetric UncachedIpcHeap peer pointers (double-buffered by gen parity!)
@@ -3890,6 +4257,9 @@ def _build_persistent_kernel(
         p_route_id = scratch_ptr + fx.Int64(lay["route_id"][0])
         p_route_wt = scratch_ptr + fx.Int64(lay["route_wt"][0])
         p_route_rdy = scratch_ptr + fx.Int64(lay["route_rdy"][0])
+        p_route_pair = (
+            scratch_ptr + fx.Int64(lay["route_pair"][0]) if FR_ID else p_route_rdy
+        )
         p_lat_q = scratch_ptr + fx.Int64(lay["lat_q"][0])
         p_lat_s = scratch_ptr + fx.Int64(lay["lat_s"][0])
         p_lat_rdy = scratch_ptr + fx.Int64(lay["lat_rdy"][0])
@@ -3908,6 +4278,8 @@ def _build_persistent_kernel(
         p_shp = scratch_ptr + fx.Int64(lay["shp"][0])
         p_shp_rdy = scratch_ptr + fx.Int64(lay["shp_rdy"][0])
         p_down_cur = gen_state_ptr + fx.Int64(12)
+        p_w2_ctr = gen_state_ptr + fx.Int64(8)
+        p_w2_rdy = scratch_ptr + fx.Int64(lay["w2_rdy"][0])
         p_dn_ctr = scratch_ptr + fx.Int64(lay["dn_ctr"][0])
         p_y2_tag = scratch_ptr + fx.Int64(lay["y2_tag"][0])
         p_lat_inv = scratch_ptr + fx.Int64(lay["lat_inv"][0])
@@ -3921,9 +4293,69 @@ def _build_persistent_kernel(
         #                        tokens 0..31 (pre-loading blocks into LDS during o_proj!)
         #   CTAs 192..223 (m>32):after o_proj, handle tokens 32..63 in parallel -> 0 2-round stall!
         # =====================================================================
+        def _rows_lo():
+            t_k2 = pbid - 224
+
+            def _x_out():
+                # Readers check the data itself with XS & 8. The prefix stores are waited for before this workgroup's front tile raises its flag.
+                if const_expr(not xs_on & 8):
+                    full_barrier()
+                stamp(21)
+                if const_expr(not xs_on & 8):
+                    if tid == 0:
+                        mb_put_i32(p_xrdy, t_k2, fx.Int32(1), gen)
+
+            if t_k2 < m_rt:
+                _run_attn_res_cta(
+                    t_k2,
+                    ars_own,
+                    tp_ranks,
+                    prefix_ptr,
+                    blocks_ptr,
+                    blk_sm,
+                    blk_sr,
+                    mlp_ares_nw_ptr,
+                    mlp_ares_qk_ptr,
+                    post_ln_w_ptr,
+                    p_x_k2,
+                    mlp_num_blocks,
+                    fx.Int32(-1),
+                    mlp_reset,
+                    fx.Int32(1),
+                    mlp_ares_eps,
+                    post_ln_eps,
+                    CPOL_DEV,
+                    tid,
+                    wave,
+                    lane,
+                    rl.pss_tmp.ptr,
+                    ares_blk.ptr,
+                    health_ptr,
+                    err_bases,
+                    own_err,
+                    20,
+                    stamp=lambda k, w=0: None if k == 5 else stamp(16 + k, w),
+                    warm_dst=warm_on & 32,
+                    stamp_w=stamp_w,
+                    nz_ptr=p_x_inv if xs_on else None,
+                    dst_copy=not xs_on & 8,
+                    pk_part=PK_PART if ar_on else 0,
+                    ahead=bool(ar_fast & 1),
+                    arm_mode=1 if ar_fast & 2 else 2 if ar_fast & 1 else 0,
+                    on_out=_x_out if not xt_on else lambda: None,
+                )
+                if const_expr(xt_on):
+                    lds_barrier()  # every wave has issued its part of x
+                    if tid < 8:
+                        mb_put_i32(
+                            p_x_tag, tid * (XT_STRIDE // 8) + t_k2, fx.Int32(1), gen
+                        )
+                    _x_out()
+                lds_barrier()
+
         if const_expr(key.k2_entry):
             if bid < 224:
-                if const_expr(PF_SPLIT and short_decode):
+                if const_expr((PF_SPLIT and short_decode) or fr_pfs):
                     _code_mark("op_end")
                 o_tile = uniform(
                     (bid & fx.Int32(7)) * fx.Int32(28) + (bid >> fx.Int32(3))
@@ -3937,7 +4369,7 @@ def _build_persistent_kernel(
                         if t_idx < m_rt:
                             c0 = v4_i * 8
                             sums = [fx.Float32(0.0) for _ in range_constexpr(8)]
-                            for wk_i in range_constexpr(WAVES // 2):
+                            for wk_i in range_constexpr(red_parts(1)):
                                 for j in range_constexpr(8):
                                     sums[j] = sums[j] + fx.ptr_load(
                                         fl_red.ptr
@@ -4021,70 +4453,31 @@ def _build_persistent_kernel(
                                 stamp=lambda k, w=0: (
                                     None if k == 5 else stamp(16 + k, w)
                                 ),
+                                pre_in=ar_pre if fr_ar else None,
                             )
                             lds_barrier()
-            else:
-                t_k2 = pbid - 224
-
-                def _x_out():
-                    # Readers check the data itself with XS & 8. The prefix stores are waited for before this workgroup's front tile raises its flag.
-                    if const_expr(not xs_on & 8):
-                        full_barrier()
-                    stamp(21)
-                    if const_expr(not xs_on & 8):
-                        if tid == 0:
-                            mb_put_i32(p_xrdy, t_k2, fx.Int32(1), gen)
-
-                if t_k2 < m_rt:
-                    _run_attn_res_cta(
-                        t_k2,
-                        ars_own,
-                        tp_ranks,
-                        prefix_ptr,
-                        blocks_ptr,
-                        blk_sm,
-                        blk_sr,
-                        mlp_ares_nw_ptr,
-                        mlp_ares_qk_ptr,
-                        post_ln_w_ptr,
-                        p_x_k2,
-                        mlp_num_blocks,
-                        fx.Int32(-1),
-                        mlp_reset,
-                        fx.Int32(1),
-                        mlp_ares_eps,
-                        post_ln_eps,
-                        CPOL_DEV,
-                        tid,
-                        wave,
-                        lane,
-                        rl.pss_tmp.ptr,
-                        ares_blk.ptr,
-                        health_ptr,
-                        err_bases,
-                        own_err,
-                        20,
-                        stamp=lambda k, w=0: None if k == 5 else stamp(16 + k, w),
-                        warm_dst=warm_on & 32,
-                        stamp_w=stamp_w,
-                        nz_ptr=p_x_inv if xs_on else None,
-                        dst_copy=not xs_on & 8,
-                        pk_part=PK_PART if ar_on else 0,
-                        ahead=bool(ar_fast & 1),
-                        arm_mode=1 if ar_fast & 2 else 2 if ar_fast & 1 else 0,
-                        on_out=_x_out if not xt_on else lambda: None,
-                    )
-                    if const_expr(xt_on):
-                        lds_barrier()  # every wave has issued its part of x
-                        if tid < 8:
-                            mb_put_i32(
-                                p_x_tag, tid * (XT_STRIDE // 8) + t_k2, fx.Int32(1), gen
-                            )
-                        _x_out()
-                    lds_barrier()
+            elif const_expr(not fr_ar):
+                _rows_lo()
+            if const_expr(fr_ar):
+                # behind the block above and not in its else, so that ar_pre is not live across this code
+                if bid >= 224:
+                    _rows_lo()
 
         stamp(7)
-        if const_expr(PF_ROUTE and (short_decode or (wd and WD_PF & 2))):
+        if const_expr(fr_cp):
+            # Every workgroup waits for x now: waves 0..5 fetch the table stage, the others the code of the own front tile.
+            if wave < PF_ROUTE:
+                _prefetch_mark(wave, "route", PF_ROUTE_SKIP, PF_ROUTE)
+            if bid < 56:
+                if (wave >= PF_ROUTE) & (wave < PF_ROUTE + fr_cp):
+                    _prefetch_mark(wave - PF_ROUTE, "fr_rt", 0, fr_cp)
+            elif bid < 168:
+                if (wave >= PF_ROUTE) & (wave < PF_ROUTE + 4):
+                    _prefetch_mark(wave - PF_ROUTE, "fr_lat", 0, 4)
+            else:
+                if (wave >= PF_ROUTE) & (wave < PF_ROUTE + 3):
+                    _prefetch_mark(wave - PF_ROUTE, "fr_sh", 0, 3)
+        elif const_expr(PF_ROUTE and (short_decode or (wd and WD_PF & 2))):
             _prefetch_mark(wave, "route", PF_ROUTE_SKIP, PF_ROUTE)
         if const_expr(short_decode):
             # Every wave has read the generation before its workgroup arrives, and nothing
@@ -4105,13 +4498,36 @@ def _build_persistent_kernel(
         x_eff_ptr = p_x_k2 if key.k2_entry else x_ptr
         cpol_a_front = CPOL_DEV if key.k2_entry else CPOL_DEFAULT
 
+        def _touch_pages():
+            # 28 workgroups per chiplet share the pages of this layer; only the address translation matters.
+            areas = [
+                (1, w13_ptr, NE * 96 * 7168 * 4),
+                (2, w2_ptr, NE * 224 * 6144),
+                (4, w13s_ptr, NE * 48 * W13_K128 * 128),
+                (4, w2s_ptr, NE * 112 * W2_K128 * 128),
+            ]
+            areas = [a for a in areas if fr_wm & a[0]]
+            for i in range_constexpr(len(areas)):
+                _, base_t, size_t = areas[i]
+                n_pg = (size_t + (1 << 21) - 1) >> 21
+                pg = (bid >> 3) + 28 * lane
+                if (bid < 224) & (wave == 8 + i) & (pg < n_pg):
+                    warm_line(base_t + fx.Int64(pg) * fx.Int64(1 << 21))
+
         def _wait_k2_x():
+            if const_expr(fr_wm):
+                _touch_pages()
             if const_expr(warm_on & 64):
                 if wave == 14:
                     wf = [p_rlogp_pair, p_route_id, p_sh_act, p_lat_pair]
                     warm_line(by_lane4(lane, wf) + fx.Int64((lane // 4) * 4096))
             if tid < m_rt:
                 mb_poll_one(p_xrdy, tid, gen, health_ptr, 11)
+                if const_expr(wd and WD_XPF):
+                    for q in range_constexpr(4):
+                        ln = bid // 8 + 32 * q
+                        if ln < H * 2 // 128:
+                            l2_line(p_x_k2 + fx.Int64(tid * (H * 2) + ln * 128), 8)
             lds_barrier()
             stamp(8)
 
@@ -4304,7 +4720,15 @@ def _build_persistent_kernel(
         assert dn_inv < 2 or not cb_inc, "CB_INC works with DN_INV 0 or 1"
         clr_late = CLR_LATE if dn_inv else 0
         shp_pre = (
-            SHP_PRE if short_decode and split_ar2 and up_allb and use_peer_final else 0
+            (
+                SHP_PRE
+                if short_decode
+                else UP_SHP | (up_rows & 1)
+                if wd and m_max >= 32
+                else 0
+            )
+            if split_ar2 and up_allb and use_peer_final
+            else 0
         )
         assert shp_pre or not lat_inv, "LAT_INV needs SHP_PRE=1"
         dn_tag = DN_TAG if dn_inv == 2 else 0
@@ -4374,15 +4798,22 @@ def _build_persistent_kernel(
                     fx.ptr_store(sel_bef, rl.scan.ptr + route_slot)
 
         @traced
-        def _topk_fast(row):
+        def _topk_fast(row, slot: int = 0):
+            # slot 1 (FR_TK): the second row of a workgroup has its own scores and candidates
             per = NE // WAVE_SIZE  # 28
+            keys_p = rsl.keys.ptr + slot * NE if slot else rsl.keys.ptr
+            sigs_p = rsl.sigs.ptr + slot * NE if slot else rsl.sigs.ptr
+            ck_p = rsl.cand_k.ptr + slot * 64 if slot else rsl.cand_k.ptr
+            ce_p = rsl.cand_e.ptr + slot * 64 if slot else rsl.cand_e.ptr
+            cs_p = rsl.cand_s.ptr + slot * 64 if slot else rsl.cand_s.ptr
+            top_p = rsl.top_s.ptr + slot * TOPK if slot else rsl.top_s.ptr
             if row < m_rt:
                 if wave < (8 if TOPK_FAST == 2 else 4):
                     # Lane l owns keys 28l .. 28l+27. The 16th largest lane maximum bounds the 16th largest key from below.
                     kq = [
                         Vec(
                             fx.ptr_load(
-                                rsl.keys.ptr + (lane * per + 4 * i),
+                                keys_p + (lane * per + 4 * i),
                                 result_type=T.vec(4, T.i32),
                             )
                         )
@@ -4440,10 +4871,10 @@ def _build_persistent_kernel(
                 bound = fx.Uint32(fx.ptr_load(rl.scan.ptr + 1))
                 e0 = tid
                 e1 = tid + NE // 2
-                k0 = fx.Uint32(fx.ptr_load(rsl.keys.ptr + e0))
-                k1 = fx.Uint32(fx.ptr_load(rsl.keys.ptr + e1))
-                s0 = fx.ptr_load(rsl.sigs.ptr + e0)
-                s1 = fx.ptr_load(rsl.sigs.ptr + e1)
+                k0 = fx.Uint32(fx.ptr_load(keys_p + e0))
+                k1 = fx.Uint32(fx.ptr_load(keys_p + e1))
+                s0 = fx.ptr_load(sigs_p + e0)
+                s1 = fx.ptr_load(sigs_p + e1)
                 mask0 = ballot32(k0 >= bound)
                 mask1 = ballot32(k1 >= bound)
                 count0 = popcnt32(mask0)
@@ -4457,33 +4888,38 @@ def _build_persistent_kernel(
                 pos0 = base + lanes_below32(mask0, lane)
                 pos1 = base + count0 + lanes_below32(mask1, lane)
                 if (k0 >= bound) & (pos0 < 64):
-                    fx.ptr_store(fx.Int32(k0), rsl.cand_k.ptr + pos0)
-                    fx.ptr_store(e0, rsl.cand_e.ptr + pos0)
-                    fx.ptr_store(s0, rsl.cand_s.ptr + pos0)
+                    fx.ptr_store(fx.Int32(k0), ck_p + pos0)
+                    fx.ptr_store(e0, ce_p + pos0)
+                    fx.ptr_store(s0, cs_p + pos0)
                 if (k1 >= bound) & (pos1 < 64):
-                    fx.ptr_store(fx.Int32(k1), rsl.cand_k.ptr + pos1)
-                    fx.ptr_store(e1, rsl.cand_e.ptr + pos1)
-                    fx.ptr_store(s1, rsl.cand_s.ptr + pos1)
+                    fx.ptr_store(fx.Int32(k1), ck_p + pos1)
+                    fx.ptr_store(e1, ce_p + pos1)
+                    fx.ptr_store(s1, cs_p + pos1)
             lds_barrier()
             stamp(29)
             if row < m_rt:
                 n_c = uniform(fx.ptr_load(rl.scan.ptr))
                 if n_c > 64:
                     if wave == 0:
-                        _refine_topk(fx.Int32(0), fx.Int32(0), fx.Int32(0), fast=True)
+                        _refine_topk(
+                            fx.Int32(1 - route_slots),
+                            fx.Int32(slot * NE),
+                            fx.Int32(slot * 64),
+                            fast=True,
+                        )
                     lds_barrier()
                     n_c = uniform(fx.ptr_load(rl.scan.ptr + 2))
                 # All candidate arrays now belong to the same pass.
                 ck = [
-                    fx.Int32(fx.ptr_load(rsl.cand_k.ptr + (lane + 32 * h)))
+                    fx.Int32(fx.ptr_load(ck_p + (lane + 32 * h)))
                     for h in range_constexpr(2)
                 ]
                 ce = [
-                    fx.Int32(fx.ptr_load(rsl.cand_e.ptr + (lane + 32 * h)))
+                    fx.Int32(fx.ptr_load(ce_p + (lane + 32 * h)))
                     for h in range_constexpr(2)
                 ]
                 cs = [
-                    fx.Float32(fx.ptr_load(rsl.cand_s.ptr + (lane + 32 * h)))
+                    fx.Float32(fx.ptr_load(cs_p + (lane + 32 * h)))
                     for h in range_constexpr(2)
                 ]
                 # Places past the count never sort before a real key: zero is below every key.
@@ -4603,19 +5039,20 @@ def _build_persistent_kernel(
                     me_v = (lane == j).select(me, me_v)
                     ms_v = (lane == j).select(ms.bitcast(fx.Float32), ms_v)
                 if rk_v < TOPK:
-                    mb_put_i32(p_route_rdy, row * TOPK + rk_v, me_v, gen)
-                    fx.ptr_store(ms_v, rsl.top_s.ptr + rk_v)
-                    fx.ptr_store(me_v, rsl.keys.ptr + rk_v)
+                    if const_expr(m_max <= 32):
+                        mb_put_i32(p_route_rdy, row * TOPK + rk_v, me_v, gen)
+                    fx.ptr_store(ms_v, top_p + rk_v)
+                    fx.ptr_store(me_v, keys_p + rk_v)
             lds_barrier()
             stamp(22)
             if (wave == 0) & (row < m_rt):
                 tot_s = fx.Float32(0.0)
                 for j in range_constexpr(TOPK):
-                    tot_s = tot_s + fx.ptr_load(rsl.top_s.ptr + j)
+                    tot_s = tot_s + fx.ptr_load(top_p + j)
                 inv_s = routed_scale / tot_s
                 if lane < TOPK:
-                    wt_v = fx.ptr_load(rsl.top_s.ptr + lane) * inv_s
-                    id_v = fx.ptr_load(rsl.keys.ptr + lane)
+                    wt_v = fx.ptr_load(top_p + lane) * inv_s
+                    id_v = fx.ptr_load(keys_p + lane)
                     bo.buffer_store(
                         id_v,
                         rsrc(p_route_id),
@@ -4628,7 +5065,12 @@ def _build_persistent_kernel(
                         row * TOPK + lane,
                         cache_modifier=CPOL_DEV,
                     )
-                    mb_put_i32(p_route_rdy, (m_max + row) * TOPK + lane, wt_v, gen)
+                    if const_expr(m_max <= 32):
+                        mb_put_i32(p_route_rdy, (m_max + row) * TOPK + lane, wt_v, gen)
+                if const_expr(m_max > 32):
+                    rocdl.s_wait_storecnt(0)
+                    if lane == 0:
+                        mb_put_i32(p_route_rdy, row, fx.Int32(1), gen)
 
         @traced
         def _wave_topk_route(rt_tok_base):
@@ -4821,6 +5263,13 @@ def _build_persistent_kernel(
                                     mb_put_i32(
                                         p_route_rdy, rt_tok_base * TOPK + rk, me, gen
                                     )
+                                if const_expr(fr_id):
+                                    mb_put_i32(
+                                        p_route_pair,
+                                        (rt_tok_base + slot_r * 40) * TOPK + rk,
+                                        me,
+                                        gen,
+                                    )
                 lds_barrier()
                 stamp(22)
                 if const_expr(route_slots > 1):
@@ -4858,7 +5307,14 @@ def _build_persistent_kernel(
                                 wt_v,
                                 gen,
                             )
-                    if const_expr(m_max > 32):
+                        if const_expr(fr_id):
+                            mb_put_i32(
+                                p_route_pair,
+                                (m_max + route_tok) * TOPK + lane,
+                                wt_v,
+                                gen,
+                            )
+                    if const_expr(m_max > 32 and not fr_id):
                         rocdl.s_wait_storecnt(0)
                         if lane == 0:
                             mb_put_i32(p_route_rdy, route_tok, fx.Int32(1), gen)
@@ -5573,6 +6029,8 @@ def _build_persistent_kernel(
                         )
                     )
             if front_bid < 56:
+                if const_expr(fr_cp):
+                    _code_mark("fr_rt")
                 q_half = front_bid // 28
                 r_tile = front_bid % 28
                 w_r_ptr = w_front_ptr + fx.Int64((2 * SH_I + r_tile * 32) * H * 2)
@@ -5622,6 +6080,8 @@ def _build_persistent_kernel(
                     pre=efs,
                     stamp=stamp,
                     wait_row_fn=wait_row_front,
+                    both=bool(fr_xr & 2),
+                    ahead=FR_LA_N if fr_la & 2 else 0,
                 )
                 for it in range_constexpr((n_out + THREADS - 1) // THREADS):
                     idx = tid + it * THREADS
@@ -5630,7 +6090,7 @@ def _build_persistent_kernel(
                         c_idx = idx % 32
                         if t_idx < m_rt:
                             s_val = fx.Float32(0.0)
-                            for wk_i in range_constexpr(WAVES // 2):
+                            for wk_i in range_constexpr(red_parts(2)):
                                 s_val = s_val + fx.ptr_load(
                                     fl_red.ptr
                                     + _red_addr(
@@ -5692,6 +6152,8 @@ def _build_persistent_kernel(
                         cpol_b=CPOL_NT,
                         wait_a_fn=_wait_k2_x_late if xs_on & 5 == 1 else None,
                         direct_a_fn=_x_direct_late if xs_on & 4 else None,
+                        both=bool(fr_xr & 8),
+                        ahead=FR_LA_N if fr_la & 8 else 0,
                     )
                     r_sgup = rsrc(p_sgup)
                     if sq_half == 1:
@@ -5703,7 +6165,7 @@ def _build_persistent_kernel(
                                 c_idx = idx % 32
                                 if t_idx < m_rt:
                                     sv = fx.Float32(0.0)
-                                    for wk_i in range_constexpr(WAVES // 2):
+                                    for wk_i in range_constexpr(red_parts(8)):
                                         sv = sv + fx.ptr_load(
                                             fl_red.ptr
                                             + _red_addr(
@@ -5760,7 +6222,7 @@ def _build_persistent_kernel(
                                     g1 = g01[1]
                                     u0 = u01[0]
                                     u1 = u01[1]
-                                    for wk_i in range_constexpr(WAVES // 2):
+                                    for wk_i in range_constexpr(red_parts(8)):
                                         g0 = g0 + fx.ptr_load(
                                             fl_red.ptr
                                             + _red_addr(
@@ -6043,6 +6505,10 @@ def _build_persistent_kernel(
                         and not is_fp4
                     ):
                         _topk_fast(front_bid)
+                    elif const_expr(fr_tk):
+                        _topk_fast(front_bid)
+                        if front_bid + 40 < m_rt:
+                            _topk_fast(front_bid + 40, 1)
                     else:
                         _wave_topk_route(front_bid)
                     if const_expr(xs_on & 7 == 1):
@@ -6057,6 +6523,8 @@ def _build_persistent_kernel(
                                     cache_modifier=CPOL_DEV,
                                 )
             elif front_bid < 168:
+                if const_expr(fr_cp):
+                    _code_mark("fr_lat")
                 blk = front_bid - 56
                 if const_expr(LAT_LAG and short_decode and key.k2_entry):
                     _nap(LAT_LAG)
@@ -6089,13 +6557,15 @@ def _build_persistent_kernel(
                     pre=efs,
                     stamp=stamp,
                     wait_row_fn=wait_row_front,
+                    both=bool(fr_xr & 4),
+                    ahead=FR_LA_N if fr_la & 4 else 0,
                 )
                 r_lq = rsrc(p_lat_q)
                 for it in range_constexpr((m_max + WAVES - 1) // WAVES):
                     t_idx = wave + it * WAVES
                     if t_idx < m_rt:
                         v_sum = fx.Float32(0.0)
-                        for wk_i in range_constexpr(WAVES // 2):
+                        for wk_i in range_constexpr(red_parts(4)):
                             v_sum = v_sum + fx.ptr_load(
                                 fl_red.ptr
                                 + _red_addr(
@@ -6215,6 +6685,8 @@ def _build_persistent_kernel(
                     if tid == 0:
                         mb_put_i32(p_lat_rdy, blk, fx.Int32(1), gen)
             else:
+                if const_expr(fr_cp):
+                    _code_mark("fr_sh")
                 sgu_tile = front_bid - 168
                 w_sgu_ptr = w_front_ptr + fx.Int64(sgu_tile * 32 * H * 2)
                 if const_expr((SH_LAG or SH_LAG0) and short_decode and key.k2_entry):
@@ -6253,6 +6725,8 @@ def _build_persistent_kernel(
                     direct_a_fn=_x_direct_opt if xs_on & 4 else None,
                     stamp=stamp,
                     wait_row_fn=wait_row_front,
+                    both=bool(fr_xr & 8),
+                    ahead=FR_LA_N if fr_la & 8 else 0,
                 )
                 r_sh = rsrc(p_sh_act)
                 n_pairs = m_max * 8
@@ -6268,7 +6742,7 @@ def _build_persistent_kernel(
                             u0 = fx.Float32(0.0)
                             g1 = fx.Float32(0.0)
                             u1 = fx.Float32(0.0)
-                            for wk_i in range_constexpr(WAVES // 2):
+                            for wk_i in range_constexpr(red_parts(8)):
                                 g0 = g0 + fx.ptr_load(
                                     fl_red.ptr
                                     + _red_addr(
@@ -6574,6 +7048,7 @@ def _build_persistent_kernel(
             0
         )  # LAT_WAVE: 1 = the latents were there together with the ids
         picked = fx.Int32(0)
+        picked1 = fx.Int32(0)
         if const_expr(ls_on == 2):
             picked = _read_latents(True)
             stamp(43)
@@ -6596,6 +7071,15 @@ def _build_persistent_kernel(
                     mb_poll_one(p_lat_rdy, tid - 256, gen, health_ptr, 3)
             stamp(45, 8)
             stamp(46, 10)
+        elif const_expr(fr_id):
+            if tid < NE * route_words // 4:
+                fx.ptr_store(Vec.filled(4, 0, fx.Int32), rsl.mask.ptr + tid * 4)
+            if 2 * tid < m_rt * TOPK:  # lanes 0..383, two picks each
+                picked, picked1 = mb_poll_two(p_route_pair, 2 * tid, gen, health_ptr, 2)
+            stamp(43)
+            if (tid >= 384) & (tid < 384 + LAT // 32):
+                mb_poll_one(p_lat_rdy, tid - 384, gen, health_ptr, 3)
+            stamp(45, 12)
         else:
             if tid < m_rt:
                 mb_poll_one(p_route_rdy, tid, gen, health_ptr, 2)
@@ -6693,6 +7177,32 @@ def _build_persistent_kernel(
                     fx.Int32(1) << (tid // TOPK),
                     syncscope="workgroup",
                 )
+        elif const_expr(fr_id):
+            # The weights are written shortly after the ids. Ask for them now, look at the tags at the start of W2.
+            wt_pair = Vec(
+                bo.buffer_load(
+                    rsrc_bounded(p_route_pair, lay["route_pair"][1]),
+                    (2 * tid < npk_rt).select(
+                        (m_max * TOPK + 2 * tid) * 2, fx.Int32(0x10000000)
+                    ),
+                    vec_width=4,
+                    dtype=T.i32,
+                    cache_modifier=CPOL_DEV,
+                )
+            )
+            if 2 * tid < npk_rt:
+                fx.ptr_store(
+                    Vec.from_elements([picked, picked1], fx.Int32),
+                    rl.route_id.ptr + 2 * tid,
+                )
+                t_tok = tid // (TOPK // 2)  # both picks of a lane belong to one row
+                for raw in (picked, picked1):
+                    e_id = fx.min(fx.max(raw, fx.Int32(0)), fx.Int32(NE - 1))
+                    fx.llvm.atomic_or(
+                        rsl.mask.ptr + (e_id * route_words + t_tok // 32),
+                        fx.Int32(1) << (t_tok % 32),
+                        syncscope="workgroup",
+                    )
         else:
             for it in range_constexpr((max_picks // 4 + THREADS - 1) // THREADS):
                 v_idx = tid + it * THREADS
@@ -6737,6 +7247,7 @@ def _build_persistent_kernel(
                         syncscope="workgroup",
                     )
         lds_barrier()
+        stamp(112)
 
         # 512 threads -> only 2 experts/thread!
         cnts = []
@@ -6805,6 +7316,21 @@ def _build_persistent_kernel(
             uniform(tot_pk & 1023) if short_decode else uniform((tot_pk >> 21) & 1023)
         )
 
+        wt_early = wd_hand and m_max == 32
+        p_wt_e = (tid + 480) & 511
+        wt_v = Vec.filled(2, 0, fx.Int32)
+        if const_expr(wt_early):
+            # Before the W13 weights fill the queue. Lanes past the picks read out of range.
+            wt_v = Vec(
+                bo.buffer_load(
+                    rsrc_bounded(p_route_rdy, lay["route_rdy"][1]),
+                    (p_wt_e < npk_rt).select((p_wt_e + 512) * 2, fx.Int32(0x10000000)),
+                    vec_width=2,
+                    dtype=T.i32,
+                    cache_modifier=CPOL_DEV,
+                )
+            )
+
         @traced
         def _finish_route():
             for it in range_constexpr((max_picks + THREADS - 1) // THREADS):
@@ -6867,6 +7393,17 @@ def _build_persistent_kernel(
                             fx.ptr_store(slot & 1023, rl.route_id.ptr + idx)
             if const_expr(ls_on == 1):
                 _read_latents(False)
+            if const_expr(wt_early):
+                if p_wt_e < npk_rt:
+                    wt_w = wt_v[0]
+                    if wt_v[1] != gen:
+                        wt_w = mb_poll_one(
+                            p_route_rdy, p_wt_e + 512, gen, health_ptr, 2
+                        )
+                    fx.ptr_store(wt_w.bitcast(fx.Float32), rl.route_wt.ptr + p_wt_e)
+            if const_expr(wd_hand):
+                if tid == 0:
+                    fx.ptr_store(fx.Int32(0), rl.w2fl.ptr + 14)
             tdm_wait(0)
             lds_barrier()
             stamp(2)
@@ -7036,7 +7573,8 @@ def _build_persistent_kernel(
         #   V17: hoisted opaque_vgpr + branchless amax + rsrc_bounded store_mx_inter!
         # =====================================================================
 
-        def load_ug_ks_for(r_w, r_ws, v_lw, v_lsc, ks_rel: int):
+        def load_ug_ks_for(r_w, r_ws, v_lw, v_lsc, ks_rel: int, dist=None):
+            # dist: bytes from the first to the second weight row, if not the W13 row length
             k_i32 = ks_rel * 256
             w0_lo = Vec(
                 bo.buffer_load(
@@ -7052,22 +7590,25 @@ def _build_persistent_kernel(
                     cache_modifier=cpol_w,
                 )
             )
+            row1 = 7168 if dist is None else 0
             w1_lo = Vec(
                 bo.buffer_load(
                     r_w,
-                    v_lw + (7168 + k_i32),
+                    v_lw + (row1 + k_i32),
                     vec_width=4,
                     dtype=T.i32,
                     cache_modifier=cpol_w,
+                    soffset_bytes=dist,
                 )
             )
             w1_hi = Vec(
                 bo.buffer_load(
                     r_w,
-                    v_lw + (7168 + k_i32 + 128),
+                    v_lw + (row1 + k_i32 + 128),
                     vec_width=4,
                     dtype=T.i32,
                     cache_modifier=cpol_w,
+                    soffset_bytes=dist,
                 )
             )
             sc_v = fx.Int32(
@@ -7548,10 +8089,12 @@ def _build_persistent_kernel(
 
         w2_even = (
             WD_EVEN
-            if wd and use_dn_ticket and (m_max == 32 or (m_max == 16 and WD_EV16))
+            if wd
+            and use_dn_ticket
+            and (m_max == 32 or (m_max == 16 and WD_EV16) or (m_max == 48 and WD_EV48))
             else 0
         )
-        ev_on = (n_tiles >= 140) & (
+        ev_on = (n_tiles >= WD_EVLO) & (
             n_tiles <= 512
         )  # slot_of covers all plans up to 512 tiles
         if const_expr(m_max == 16):
@@ -7575,6 +8118,39 @@ def _build_persistent_kernel(
                 (uniform(ev_nx - ev_nh), uniform(ev_y + ev_beta)),
                 (uniform(ev_rem - ev_nh), uniform(ev_y + 1)),
             ]
+
+        fl_tot = fx.Int32(0)
+        fl_s = fx.Int32(0)
+        fl_a = fx.Int32(0)
+        fl_b = fx.Int32(0)
+        fl_st = (
+            BLOCKS if WD_STRIPE else 1
+        )  # from one fixed chunk of a workgroup to its next
+        if const_expr(wd_flat):
+            # Chunks of the tiles that end W13 before its last round have fixed owners, the others go to whoever is free.
+            fl_tot = uniform(n_tiles * DOWN_CHUNKS)
+            fl_half = (full_tasks - serial_tasks) * 2
+            fl_done = (full_tasks == serial_tasks).select(
+                (full_tasks - 1) & fx.Int32(-BLOCKS),
+                serial_tasks + (((fl_half - 1) >> 8) << 7),
+            )
+            fl_s = fx.min(((fl_done * 21846) >> 16) * DOWN_CHUNKS, fl_tot - WD_DMIN)
+            fl_s = uniform(fx.max(fl_s, fx.min(fl_tot, fx.Int32(2 * BLOCKS))))
+            # Workgroups in the order in which they end W13.
+            fl_sl = (
+                xcd_bid
+                - (short_mix != 0).select(serial_tasks, full_tasks * 2 - serial_tasks)
+            ) & (BLOCKS - 1)
+            fl_y = fl_s >> 8
+            fl_r = fl_s & (BLOCKS - 1)
+            if const_expr(WD_STRIPE):
+                fl_a = uniform(fl_sl)
+                fl_b = uniform(fl_s)
+            else:
+                fl_a = uniform(fl_sl * fl_y + fx.min(fl_sl, fl_r))
+                fl_b = uniform(
+                    fl_a + fl_y + (fl_sl < fl_r).select(fx.Int32(1), fx.Int32(0))
+                )
 
         def decode_dn_task(gt):
             if const_expr(w2_even):
@@ -8096,6 +8672,231 @@ def _build_persistent_kernel(
                 dn_go = uniform(dn_live & dn_lds_on)
                 dn_go_ser = uniform(dn_ser & dn_lds_on)
 
+        def fl_pick(tl):
+            # This lane's pick of a tile: row in the LDS buffer, offset of its results, route weight.
+            f_p0 = fx.ptr_load(rl.tile_first.ptr + tl)
+            f_cnt = fx.ptr_load(rl.tile_cnt.ptr + tl)
+            f_pk = fx.min(lane16, f_cnt - 1)
+            f_g = fx.ptr_load(rl.order.ptr + (f_p0 + f_pk))
+            f_off = (lane16 < f_cnt).select(
+                (f_g * y_span + kh * 8) // 2, fx.Int32(0x10000000)
+            )
+            return f_pk, f_off, fx.ptr_load(rl.route_wt.ptr + f_g)
+
+        def fl_inputs(buf_i, tl):
+            # Activations and scales of one tile, two tensor loads of the calling wave.
+            i_p0 = uniform(fx.ptr_load(rl.tile_first.ptr + tl))
+            i_cnt = uniform(fx.ptr_load(rl.tile_cnt.ptr + tl))
+            tdm_load(
+                tdm_group0(
+                    fx.Int32(fx.ptrtoint(dl.tile_iq.ptr))
+                    + buf_i * (ptile * iq_lds_stride * 4),
+                    p_inter_q + fx.Int64(i_p0) * fx.Int64(inter_q_i32_per_pick * 4),
+                ),
+                tdm_group1_padded(
+                    inter_q_i32_per_pick,
+                    ptile,
+                    4,
+                    stride=inter_q_i32_per_pick,
+                    pad_interval=64,
+                    pad_amount=4,
+                    oob_outer=i_cnt,
+                ),
+                cache_policy=CPOL_DEV,
+            )
+            tdm_load(
+                tdm_group0(
+                    fx.Int32(fx.ptrtoint(dl.tile_is.ptr))
+                    + buf_i * (ptile * inter_s_i32_per_pick * 4),
+                    p_inter_s + fx.Int64(i_p0) * fx.Int64(inter_s_i32_per_pick * 4),
+                ),
+                tdm_group1_padded(
+                    inter_s_i32_per_pick,
+                    ptile,
+                    4,
+                    stride=inter_s_i32_per_pick,
+                    oob_outer=i_cnt,
+                ),
+                cache_policy=CPOL_DEV,
+            )
+
+        def fl_need(tl):
+            # Which of the six W13 flags of a tile exist (see wait_ug).
+            f_pair = (tl * 6 + lane) >> 1
+            return (lane < 6) & (
+                ((lane & 1) == 0) | (f_pair < serial_begin) | (f_pair >= serial_end)
+            )
+
+        def fl_claim(n):
+            # A per-lane address, or LLVM turns the add into a reduction with a full load wait behind it.
+            return _atomic_add_dev_i32(
+                p_w2_ctr + fx.Int64(opaque_vgpr(fx.Int32(0), 7)), n
+            )
+
+        def fl_flags(tl):
+            # The six tagged W13 flags of a tile to LDS, one tensor load of the calling wave.
+            tdm_load(
+                tdm_group0(
+                    fx.Int32(fx.ptrtoint(rl.w2fl.ptr)),
+                    p_ug_task_ready + fx.Int64(tl) * fx.Int64(UG_N_BLOCKS * 8),
+                ),
+                tdm_group1_padded(12, 1, 4, stride=12),
+                cache_policy=CPOL_DEV,
+            )
+
+        def fl_open(tl):
+            # Lanes that still miss a flag, after the tensor load of fl_flags.
+            f_tag = fx.ptr_load(rl.w2fl.ptr + (fx.min(lane, fx.Int32(5)) * 2 + 1))
+            return uniform(fx.Int32(ballot32(fl_need(tl) & (f_tag != gen))))
+
+        def fl_flags_wait(tl):
+            # Polls with tensor loads, which do not queue behind the weights this wave has in flight. All lanes stay in the loop.
+            def _ld():
+                fl_flags(tl)
+                tdm_wait(0)
+                return Vec(
+                    fx.ptr_load(
+                        rl.w2fl.ptr + fx.min(lane, fx.Int32(5)) * 2,
+                        result_type=T.vec(2, T.i32),
+                    )
+                )
+
+            def _pend(v):
+                return uniform(fx.Int32(ballot32(fl_need(tl) & (v[1] != gen)))) != 0
+
+            _spin_bounded(_ld, _pend, health_ptr, 5, tl, gen)
+
+        # WD_HAND: one ring of four K-steps for all three stages. It starts with the first K-steps of this workgroup's first
+        # job (serial task, split task or W2 chunk), and the last W13 task loads what comes next into it. If that is a W2 chunk
+        # of a finished tile, its inputs come along (LDS word w2fl[14] = 1).
+        hd_ring = []
+        hd_w2 = fx.Int32(0)
+        hd_tl = fx.Int32(0)
+        hd_e = fx.Int32(0)
+        hd_sr = fx.Int32(0)
+        hd_sl = fx.Int32(0)
+        hd_split = fx.Int32(0)
+        if const_expr(wd_hand):
+            hd_q = uniform(fx.min(fl_a, fl_tot - 1))
+            hd_w2 = uniform((fl_a < fl_b).select(fx.Int32(1), fx.Int32(0)))
+            hd_tl = uniform((hd_q * 9363) >> 16)
+            hd_e = uniform(fx.ptr_load(rl.tile_expert.ptr + hd_tl))
+            hd_sr = uniform((hd_q - hd_tl * DOWN_CHUNKS) * WAVES + wave)
+            hd_sl = uniform(
+                (short_mix != 0).select(
+                    (xcd_bid - serial_tasks) & (BLOCKS - 1), xcd_bid
+                )
+            )
+            hd_split = uniform(
+                (hd_sl < (full_tasks - serial_tasks) * 2).select(
+                    fx.Int32(1), fx.Int32(0)
+                )
+            )
+
+        def hd_next(behind_serial: bool):
+            # What follows the last task of a W13 loop: weights, scales, bytes between the two weight rows, live.
+            a_w = (
+                w2_ptr
+                + fx.Int64(hd_e) * fx.Int64(224 * 6144)
+                + fx.Int64(2 * hd_sr) * fx.Int64(1536 * 4)
+            )
+            a_s = (
+                w2s_ptr
+                + fx.Int64(hd_e) * fx.Int64(112 * W2_K128 * 128)
+                + fx.Int64(hd_sr) * fx.Int64(W2_K128 * 128)
+            )
+            a_d = fx.Int32(1536 * 4)
+            a_l = hd_w2
+            if const_expr(behind_serial):
+                s_t = uniform(
+                    fx.min(
+                        (serial_begin == 0).select(serial_tasks * 2, fx.Int32(0))
+                        + hd_sl,
+                        full_tasks * 2 - 1,
+                    )
+                )
+                s_e = uniform(fx.ptr_load(rl.tile_expert.ptr + s_t // UG_N_BLOCKS))
+                s_sr = uniform((s_t % UG_N_BLOCKS) * 8 + wave % 8)
+                s_k = uniform(wave // 8)
+                s_on = hd_split != 0
+                a_w = s_on.select(
+                    w13_ptr
+                    + fx.Int64(s_e) * fx.Int64(96 * 7168 * 4)
+                    + fx.Int64(2 * s_sr) * fx.Int64(7168 * 4)
+                    + fx.Int64(s_k) * fx.Int64(14 * 1024),
+                    a_w,
+                )
+                a_s = s_on.select(
+                    w13s_ptr
+                    + fx.Int64(s_e) * fx.Int64(48 * W13_K128 * 128)
+                    + fx.Int64(s_sr) * fx.Int64(W13_K128 * 128)
+                    + fx.Int64(s_k) * fx.Int64(14 * 128),
+                    a_s,
+                )
+                a_d = uniform(s_on.select(fx.Int32(7168 * 4), a_d))
+                a_l = uniform(hd_split | hd_w2)
+            return a_w, a_s, a_d, a_l
+
+        def hd_load(r_w, r_ws, v_lw, v_lsc, ks_rel: int, dist):
+            # In the order of use: the next stage's loop waits for one K-step at a time.
+            rocdl.sched_barrier(0)
+            v = list(load_ug_ks_for(r_w, r_ws, v_lw, v_lsc, ks_rel, dist))
+            rocdl.sched_barrier(0)
+            return v
+
+        hs_w, hs_s, hs_d, hs_l = fx.Int64(0), fx.Int64(0), fx.Int32(0), fx.Int32(0)
+        if const_expr(wd_hand):
+            hs_w, hs_s, hs_d, hs_l = hd_next(True)
+            hf_on = xcd_bid < serial_tasks
+            hf_t = uniform(hf_on.select(serial_begin + xcd_bid, fx.Int32(0)))
+            hf_e = uniform(fx.ptr_load(rl.tile_expert.ptr + hf_t // 3))
+            hf_sr = uniform((hf_t % 3) * WAVES + wave)
+            hf_w = prefetch_rsrc(
+                hf_on.select(
+                    w13_ptr
+                    + fx.Int64(hf_e) * fx.Int64(96 * 7168 * 4)
+                    + fx.Int64(2 * hf_sr) * fx.Int64(7168 * 4),
+                    hs_w,
+                ),
+                hf_on | (hs_l != 0),
+            )
+            hf_s = prefetch_rsrc(
+                hf_on.select(
+                    w13s_ptr
+                    + fx.Int64(hf_e) * fx.Int64(48 * W13_K128 * 128)
+                    + fx.Int64(hf_sr) * fx.Int64(W13_K128 * 128),
+                    hs_s,
+                ),
+                hf_on | (hs_l != 0),
+            )
+            hf_d = uniform(hf_on.select(fx.Int32(7168 * 4), hs_d))
+            hf_vw = opaque_vgpr(kh * 64 + lane16 * 4, 255)
+            hf_vs = opaque_vgpr(lane, 31)
+            hd_ring = [
+                hd_load(hf_w, hf_s, hf_vw, hf_vs, s, hf_d)
+                for s in range_constexpr(ug_pre)
+            ]
+            _finish_route()
+
+        def hd_step(at: int, last, got):
+            # Wave 1, twice near the end of the last W13 task: ask for the flags, then for the inputs if all are set.
+            if (wave == 1) & (last != 0):
+                if const_expr(at == 0):
+                    fl_flags(hd_tl)
+                else:
+                    tdm_wait(0)
+                    if fl_open(hd_tl) == 0:
+                        fl_inputs(fx.Int32(0), hd_tl)
+                        got = fx.Int32(1)
+            return got
+
+        def hd_done(last, got):
+            # The barrier behind this shows the other waves whether the inputs are there.
+            if (wave == 1) & (last != 0):
+                tdm_wait(0)
+                if lane == 0:
+                    fx.ptr_store(got, rl.w2fl.ptr + 14)
+
         if serial_tasks > 0:
             # 16 N-waves x 1 K-wave (UG_BN=512, 3 chunks/tile, 28 continuous K-steps, 0 K-red!)
             UG_NS_BLOCKS = 3
@@ -8164,11 +8965,18 @@ def _build_persistent_kernel(
                             )
                             for i in range_constexpr(W13_K128)
                         ]
+                elif const_expr(wd_hand):
+                    u_buf = [list(x) for x in hd_ring]
                 else:
-                    u_buf = [
-                        list(load_ug_ks_for(rw0, rws0, v_lw_ns0, v_lsc_ns0, s))
-                        for s in range_constexpr(ug_pre)
-                    ]
+                    u_buf = []
+                    for s in range_constexpr(ug_pre):
+                        if const_expr(ug_fifo):
+                            rocdl.sched_barrier(
+                                0
+                            )  # the loop head takes over this order
+                        u_buf.append(
+                            list(load_ug_ks_for(rw0, rws0, v_lw_ns0, v_lsc_ns0, s))
+                        )
                 rocdl.sched_barrier(0)
                 if const_expr(ws):
                     _finish_route_ws(
@@ -8191,7 +8999,7 @@ def _build_persistent_kernel(
                                 )
                                 for i in range_constexpr(W13_K128)
                             ]
-                else:
+                elif const_expr(not wd_hand):
                     _finish_route()
                 if const_expr(ws):
                     nx_live = uniform(dn_split | dn_live)
@@ -8257,6 +9065,32 @@ def _build_persistent_kernel(
                         + fx.Int64(nsr) * fx.Int64(W13_K128 * 128),
                         next_live,
                     )
+                    nr_d = None
+                    hd_last = fx.Int32(0)
+                    hd_got = fx.Int32(0)
+                    if const_expr(wd_hand):
+                        nr_w13 = prefetch_rsrc(
+                            next_live.select(
+                                w13_ptr
+                                + fx.Int64(ne_id) * fx.Int64(96 * 7168 * 4)
+                                + fx.Int64(2 * nsr) * fx.Int64(7168 * 4),
+                                hs_w,
+                            ),
+                            next_live | (hs_l != 0),
+                        )
+                        nr_w13s = prefetch_rsrc(
+                            next_live.select(
+                                w13s_ptr
+                                + fx.Int64(ne_id) * fx.Int64(48 * W13_K128 * 128)
+                                + fx.Int64(nsr) * fx.Int64(W13_K128 * 128),
+                                hs_s,
+                            ),
+                            next_live | (hs_l != 0),
+                        )
+                        nr_d = uniform(next_live.select(fx.Int32(7168 * 4), hs_d))
+                        hd_last = uniform(
+                            (next_live | (hd_split != 0)).select(fx.Int32(0), hd_w2)
+                        )
 
                     acc = Vec.filled(16, 0.0, fx.Float32)
                     acc_m1 = Vec.filled(16, 0.0, fx.Float32)
@@ -8333,6 +9167,50 @@ def _build_persistent_kernel(
                                             nx_src + fx.Int64((kl // 2 - 11) * 2048),
                                             nx_stride,
                                         )
+                        elif const_expr(ug_fifo):
+                            slot = kl % ug_pre
+                            w0_lo, w0_hi, w1_lo, w1_hi, sc_v = u_buf[slot]
+                            acc, acc_m1, acc0, acc1, acc0_m1, acc1_m1 = ug_wmma_step(
+                                kl,
+                                w0_lo,
+                                w0_hi,
+                                w1_lo,
+                                w1_hi,
+                                sc_v,
+                                t_lane0,
+                                t_lane1,
+                                has_m1,
+                                acc,
+                                acc_m1,
+                                acc0,
+                                acc1,
+                                acc0_m1,
+                                acc1_m1,
+                            )
+                            rocdl.sched_barrier(
+                                0
+                            )  # the loads reuse the registers of the weights just used
+                            if const_expr(kl + ug_pre < W13_K128):
+                                u_buf[slot] = list(
+                                    load_ug_ks_for(
+                                        r_w13_e,
+                                        r_w13s_e,
+                                        v_lw_ns,
+                                        v_lsc_ns,
+                                        kl + ug_pre,
+                                    )
+                                )
+                            else:
+                                u_buf[slot] = list(
+                                    load_ug_ks_for(
+                                        nr_w13,
+                                        nr_w13s,
+                                        v_lw_ns,
+                                        v_lsc_ns,
+                                        kl - (W13_K128 - ug_pre),
+                                    )
+                                )
+                            rocdl.sched_barrier(0)
                         elif const_expr(use_dn_ticket):
                             slot = kl % ug_pre
                             w0_lo, w0_hi, w1_lo, w1_hi, sc_v = u_buf[slot]
@@ -8346,6 +9224,15 @@ def _build_persistent_kernel(
                                         v_lsc_ns,
                                         kl + ug_pre,
                                     )
+                                )
+                            elif const_expr(wd_hand):
+                                u_buf[slot] = hd_load(
+                                    nr_w13,
+                                    nr_w13s,
+                                    v_lw_ns,
+                                    v_lsc_ns,
+                                    kl - (W13_K128 - ug_pre),
+                                    nr_d,
                                 )
                             elif const_expr(not short_decode):
                                 u_buf[slot] = list(
@@ -8397,6 +9284,8 @@ def _build_persistent_kernel(
                                     dn_tdm_issue(dn_e, dn_cs)
                             if const_expr(kl % ug_pre == ug_pre - 1):
                                 rocdl.sched_barrier(0)
+                            if const_expr(wd_hand and kl in (19, 23)):
+                                hd_got = hd_step((kl - 19) // 4, hd_last, hd_got)
 
                         else:
                             slot = kl % ug_pre
@@ -8462,6 +9351,8 @@ def _build_persistent_kernel(
                             for s in range_constexpr(ug_pre)
                         ]
                     d_buf = [list(x) for x in d_buf]
+                    if const_expr(wd_hand):
+                        hd_done(hd_last, hd_got)
 
                     def emit_ug_ns(
                         a_fp4, a_0, a_1, pk_i, is_live, par_i, do_sig_prev: bool
@@ -8573,6 +9464,8 @@ def _build_persistent_kernel(
                             fx.Int32(1),
                             gen,
                         )
+                if const_expr(wd_hand):
+                    hd_ring = [list(x) for x in u_buf]
             elif const_expr(ids1):
                 if dn_split != 0:
                     for m in range_constexpr(ids1):
@@ -8591,7 +9484,7 @@ def _build_persistent_kernel(
                     ws_started = fx.Int32(1)
                 else:
                     _finish_route()
-            else:
+            elif const_expr(not wd_hand):
                 _finish_route()
         if serial_tasks < full_tasks:
             # 8 N-waves x 2 K-waves (UG_BN=256, 6 chunks/tile, 14 K-steps -> saturates CUs at small U!)
@@ -8648,11 +9541,17 @@ def _build_persistent_kernel(
                                 ws_sc = ws_scales(ws_sp_scs, fx.Int32(1) != 0, 14)
                         else:
                             ws_sc = ws_scales(ws_sp_scs, fx.Int32(1) != 0, 14)
+                elif const_expr(wd_hand):
+                    us_buf = [list(x) for x in hd_ring]
+                    hs_w, hs_s, hs_d, hs_l = hd_next(False)
                 else:
-                    us_buf = [
-                        list(load_ug_ks_for(rw0, rws0, v_lw_s0, v_lsc_s0, s))
-                        for s in range_constexpr(ug_pre)
-                    ]
+                    us_buf = []
+                    for s in range_constexpr(ug_pre):
+                        if const_expr(ug_fifo):
+                            rocdl.sched_barrier(0)
+                        us_buf.append(
+                            list(load_ug_ks_for(rw0, rws0, v_lw_s0, v_lsc_s0, s))
+                        )
                 rocdl.sched_barrier(0)
                 if serial_tasks == 0:
                     if const_expr(ws):
@@ -8667,7 +9566,7 @@ def _build_persistent_kernel(
                         if const_expr(ids1):
                             if (wave == LAT_WAVE) & (lat_early == 0):
                                 ws_sc = ws_scales(ws_sp_scs, fx.Int32(1) != 0, 14)
-                    else:
+                    elif const_expr(not wd_hand):
                         _finish_route()
                 ug_par = fx.Int32(0)
                 first_ug = ug_task
@@ -8731,6 +9630,32 @@ def _build_persistent_kernel(
                         + fx.Int64(ug_kbase) * fx.Int64(128),
                         next_live,
                     )
+                    nr_d = None
+                    hd_last = fx.Int32(0)
+                    hd_got = fx.Int32(0)
+                    if const_expr(wd_hand):
+                        nr_w13 = prefetch_rsrc(
+                            next_live.select(
+                                w13_ptr
+                                + fx.Int64(ne_id) * fx.Int64(96 * 7168 * 4)
+                                + fx.Int64(2 * nsr) * fx.Int64(7168 * 4)
+                                + fx.Int64(ug_kbase) * fx.Int64(1024),
+                                hs_w,
+                            ),
+                            next_live | (hs_l != 0),
+                        )
+                        nr_w13s = prefetch_rsrc(
+                            next_live.select(
+                                w13s_ptr
+                                + fx.Int64(ne_id) * fx.Int64(48 * W13_K128 * 128)
+                                + fx.Int64(nsr) * fx.Int64(W13_K128 * 128)
+                                + fx.Int64(ug_kbase) * fx.Int64(128),
+                                hs_s,
+                            ),
+                            next_live | (hs_l != 0),
+                        )
+                        nr_d = uniform(next_live.select(fx.Int32(7168 * 4), hs_d))
+                        hd_last = uniform(next_live.select(fx.Int32(0), hd_w2))
 
                     acc = Vec.filled(16, 0.0, fx.Float32)
                     acc_m1 = Vec.filled(16, 0.0, fx.Float32)
@@ -8858,11 +9783,39 @@ def _build_persistent_kernel(
                                             ws_dn_src + fx.Int64((kl // 2 - 4) * 2048),
                                             1536,
                                         )
+                        elif const_expr(ug_fifo):
+                            rocdl.sched_barrier(0)
+                            if const_expr(kl + ug_pre < 14):
+                                us_buf[slot] = list(
+                                    load_ug_ks_for(
+                                        r_w13_e, r_w13s_e, v_lw_s, v_lsc_s, kl + ug_pre
+                                    )
+                                )
+                            else:
+                                us_buf[slot] = list(
+                                    load_ug_ks_for(
+                                        nr_w13,
+                                        nr_w13s,
+                                        v_lw_s,
+                                        v_lsc_s,
+                                        kl - (14 - ug_pre),
+                                    )
+                                )
+                            rocdl.sched_barrier(0)
                         elif const_expr(kl + ug_pre < 14):
                             us_buf[slot] = list(
                                 load_ug_ks_for(
                                     r_w13_e, r_w13s_e, v_lw_s, v_lsc_s, kl + ug_pre
                                 )
+                            )
+                        elif const_expr(wd_hand):
+                            us_buf[slot] = hd_load(
+                                nr_w13,
+                                nr_w13s,
+                                v_lw_s,
+                                v_lsc_s,
+                                kl - (14 - ug_pre),
+                                nr_d,
                             )
                         elif const_expr(not short_decode):
                             us_buf[slot] = list(
@@ -8887,6 +9840,8 @@ def _build_persistent_kernel(
                                 dn_tdm_issue(dn_e, dn_cs)
                         if const_expr(kl % ug_pre == ug_pre - 1):
                             rocdl.sched_barrier(0)
+                        if const_expr(wd_hand and kl in (7, 11)):
+                            hd_got = hd_step((kl - 7) // 4, hd_last, hd_got)
 
                     # Rotate ring so the next task's K-steps 0..ug_pre-1 sit in us_buf[0..ug_pre-1]
                     if const_expr(ws):
@@ -8900,6 +9855,8 @@ def _build_persistent_kernel(
                             for s in range_constexpr(ug_pre)
                         ]
                     d_buf = [list(x) for x in d_buf]
+                    if const_expr(wd_hand):
+                        hd_done(hd_last, hd_got)
 
                     def emit_ug_sub(
                         a_fp4, a_0, a_1, pk_i, is_live, par_i, do_sig_prev: bool
@@ -9034,7 +9991,9 @@ def _build_persistent_kernel(
                     if tid == 0:
                         last_ug = first_ug if short_decode else ug_task - BLOCKS
                         mb_put_i32(p_ug_task_ready, last_ug, fx.Int32(1), gen)
-            else:
+                if const_expr(wd_hand):
+                    hd_ring = [list(x) for x in us_buf]
+            elif const_expr(not wd_hand):
                 if serial_tasks == 0:
                     _finish_route()
 
@@ -9361,13 +10320,29 @@ def _build_persistent_kernel(
                     fx.Float32
                 )
                 fx.ptr_store(route_w, rl.route_wt.ptr + (tid - 256))
-        elif const_expr(m_max == 32 and not is_fp4):
+        elif const_expr(m_max == 32 and not is_fp4 and not wt_early):
             p_wt_i = (tid + 480) & 511
             if p_wt_i < m_rt * TOPK:
                 route_w = mb_poll_one(
                     p_route_rdy, p_wt_i + 512, gen, health_ptr, 2
                 ).bitcast(fx.Float32)
                 fx.ptr_store(route_w, rl.route_wt.ptr + p_wt_i)
+        elif const_expr(fr_id):
+            # wait_ug's barrier publishes the weights, as in the 32-row build
+            if 2 * tid < m_rt * TOPK:
+                rw0 = wt_pair[0]
+                rw1 = wt_pair[2]
+                if (wt_pair[1] != gen) | (wt_pair[3] != gen):
+                    rw0, rw1 = mb_poll_two(
+                        p_route_pair, m_max * TOPK + 2 * tid, gen, health_ptr, 2
+                    )
+                fx.ptr_store(
+                    Vec.from_elements([rw0, rw1], fx.Int32),
+                    fx.inttoptr(
+                        fx.PointerType.get(fx.Int32.ir_type, fx.AddressSpace.Shared, 4),
+                        fx.Int32(fx.ptrtoint(rl.route_wt.ptr)) + 8 * tid,
+                    ),
+                )
         g_task = fx.Int32(0)
         if const_expr(short_decode):
             # Give the earliest DOWN tickets to CTAs with less UG work.
@@ -9378,6 +10353,8 @@ def _build_persistent_kernel(
             g_task = uniform((xcd_bid - skew) & (BLOCKS - 1))
             if const_expr(w2_plan):
                 g_task = uniform(dn_first)
+        elif const_expr(wd_flat):
+            pass
         elif const_expr(rotate_bulk and w2_even != 2):
             skew = uniform(
                 (short_mix != 0).select(serial_tasks, full_tasks * 2 - serial_tasks)
@@ -9395,7 +10372,7 @@ def _build_persistent_kernel(
                         fx.Int32(1), rsrc(health_ptr), 0, cache_modifier=CPOL_DEV
                     )
                 g_task = uniform(g_task & (BLOCKS - 1))
-        if const_expr(w2_even):
+        if const_expr(w2_even and not wd_flat):
             ev_slot = uniform(g_task)
             ev_a, ev_b = range_of(ev_slot, ev_regs, ev_y)
             g_task = uniform(ev_on.select(ev_a, g_task))
@@ -9455,6 +10432,8 @@ def _build_persistent_kernel(
                     )
             lds_barrier()
 
+        w2_tm = {}
+
         def run_down_task(g_task, dn_par, d_buf, scs=None, nxt_task=None, have=None):
             if const_expr(dn_dyn):
                 _, tl_idx, c_start, _ = dn_bind(g_task)
@@ -9463,9 +10442,16 @@ def _build_persistent_kernel(
                 tl_idx, c_start, c_end = decode_dn_task(g_task)
 
             if const_expr(not short_decode):
+                if const_expr(tl_on and TL_W2):
+                    w2_tm["a"] = fx.Int32(now_ticks())
                 wait_ug(tl_idx)
+                if const_expr(tl_on and TL_W2):
+                    w2_tm["b"] = fx.Int32(now_ticks())
                 load_down_inter_guarded(dn_par, tl_idx)
                 lds_barrier()
+                if const_expr(tl_on and TL_W2):
+                    w2_tm["c"] = fx.Int32(now_ticks())
+                    w2_tm["n"] = c_end - c_start
 
             # Short decode can read routing metadata before polling, but
             # still needs the wait barrier before consuming route weights.
@@ -10187,10 +11173,242 @@ def _build_persistent_kernel(
                 else:
                     run_dn_chunks(c_start, 1, d_buf)
 
+        fl_prev = fx.Int32(-1)
+
+        def fl_visit(cur, nxt, prev, par, idp, tl_c, cs_c, pick_c, ring_c):
+            # One chunk. All its weights are in flight, those of the next chunk follow into the freed registers.
+            # While this chunk runs, the one after the next is claimed.
+            ring = [list(x) for x in ring_c]
+            nx_on = nxt < fl_tot
+            q_n = uniform(fx.min(nxt, fl_tot - 1))
+            tl_n = uniform((q_n * 9363) >> 16)
+            cs_n = uniform(q_n - tl_n * DOWN_CHUNKS)
+            e_n = uniform(fx.ptr_load(rl.tile_expert.ptr + tl_n))
+            pick_n = fl_pick(tl_n)
+            sw = uniform(((tl_n != tl_c) & nx_on).select(fx.Int32(1), fx.Int32(0)))
+            ask = uniform(
+                (nx_on & (nxt + fl_st >= fl_b)).select(fx.Int32(1), fx.Int32(0))
+            )
+            r_ask = fx.Int32(0)
+            if (tid == 0) & (ask != 0):
+                r_ask = fl_claim(1)
+            if (wave == 1) & (sw != 0):
+                fl_flags(tl_n)
+            r_nw, r_ns = dn_rsrcs(e_n, cs_n, nx_on)
+            v_lw_f = opaque_vgpr(kh * 64 + lane16 * 4, 255)
+            v_lsc_f = opaque_vgpr(lane, 31)
+            iq_b = par * (ptile * iq_lds_stride) + pick_c[0] * iq_lds_stride
+            is_b = (
+                par * (ptile * inter_s_i32_per_pick) + pick_c[0] * inter_s_i32_per_pick
+            )
+            f0 = Vec.filled(8, 0.0, fx.Float32)
+            f1 = Vec.filled(8, 0.0, fx.Float32)
+            got = fx.Int32(0)
+            for ks in range_constexpr(W2_K128):
+                w_c = ring[ks]
+                sa_v = fx.ptr_load(dl.tile_is.ptr + (is_b + ks))
+                a_b = iq_b + ks * 32 + (ks // 2) * 4 + kh * 4
+                ap = [
+                    Vec(
+                        fx.ptr_load(
+                            dl.tile_iq.ptr + (a_b + 8 * j), result_type=T.vec(4, T.i32)
+                        )
+                    )
+                    for j in range_constexpr(4)
+                ]
+                act = (
+                    ap[0]
+                    .shuffle(ap[1], list(range(8)))
+                    .shuffle(ap[2].shuffle(ap[3], list(range(8))), list(range(16)))
+                )
+                f0 = Vec(
+                    rocdl.wmma_scale_f32_16x16x128_f8f6f4(
+                        T.vec(8, T.f32),
+                        w_c[0].shuffle(w_c[1], list(range(8))).ir_value(),
+                        act.ir_value(),
+                        f0.ir_value(),
+                        w_c[4].ir_value(),
+                        sa_v.ir_value(),
+                        fmtA=4,
+                        fmtB=0,
+                        scaleAType=0,
+                        scaleBType=0,
+                        reuseA=False,
+                        reuseB=False,
+                    )
+                )
+                f1 = Vec(
+                    rocdl.wmma_scale_f32_16x16x128_f8f6f4(
+                        T.vec(8, T.f32),
+                        w_c[2].shuffle(w_c[3], list(range(8))).ir_value(),
+                        act.ir_value(),
+                        f1.ir_value(),
+                        w_c[4].ir_value(),
+                        sa_v.ir_value(),
+                        fmtA=4,
+                        fmtB=0,
+                        scaleAType=1,
+                        scaleBType=0,
+                        reuseA=False,
+                        reuseB=False,
+                    )
+                )
+                rocdl.sched_barrier(
+                    0
+                )  # the loads reuse the registers of the weights just used
+                ring[ks] = list(load_w2_ks(r_nw, r_ns, v_lw_f, v_lsc_f, ks))
+                rocdl.sched_barrier(0)
+                if const_expr(ks == 2):
+                    # The flags of the next tile are here by now: usually all set, then its inputs load behind this chunk.
+                    if (wave == 1) & (sw != 0):
+                        tdm_wait(0)
+                        if fl_open(tl_n) == 0:
+                            fl_inputs(fx.Int32(1) - par, tl_n)
+                            got = fx.Int32(1)
+            rocdl.sched_barrier(0)
+            rocdl.s_wait_storecnt(0)  # the results of the chunk before
+            sr_c = uniform(cs_c * WAVES + wave)
+            r_yf = rsrc_bounded(
+                p_y2
+                + fx.Int64(
+                    uniform((sr_c // y_rows) * y_rows * y_slots + (sr_c % y_rows))
+                )
+                * fx.Int64(64),
+                64 * TOPK * LAT * 2 - ((112 - y_rows) * y_slots + (y_rows - 1)) * 64,
+            )
+            for h_i, f_v in enumerate((f0, f1)):
+                bo.buffer_store(
+                    Vec.from_elements(
+                        [
+                            bf16_pair_i32(
+                                f_v[2 * j] * pick_c[2], f_v[2 * j + 1] * pick_c[2]
+                            )
+                            for j in range_constexpr(4)
+                        ],
+                        fx.Int32,
+                    ),
+                    r_yf,
+                    pick_c[1] + 8 * h_i,
+                    cache_modifier=CPOL_DEV,
+                )
+            rocdl.sched_barrier(0)
+            if (tid == 0) & (ask != 0):
+                fx.ptr_store(
+                    (r_ask < fl_tot - fl_s).select(fl_s + r_ask, fl_tot),
+                    rl.w2fl.ptr + (idp + 12),
+                )
+            if (wave == 1) & (sw != 0):
+                if got == 0:
+                    if const_expr(wd_hand):
+                        fl_flags_wait(tl_n)
+                    else:
+                        if fl_need(tl_n):
+                            mb_poll_one(
+                                p_ug_task_ready, tl_n * 6 + lane, gen, health_ptr, 5
+                            )
+                    fl_inputs(fx.Int32(1) - par, tl_n)
+                tdm_wait(0)
+            lds_barrier()
+            if (tid == 0) & (prev >= 0):
+                mb_put_i32(p_w2_rdy, prev, fx.Int32(1), gen)
+            nn_l = fx.ptr_load(rl.w2fl.ptr + (idp + 12))
+            nn = uniform((ask != 0).select(nn_l, nx_on.select(nxt + fl_st, fl_tot)))
+            return (
+                nxt,
+                nn,
+                cur,
+                uniform(par ^ sw),
+                uniform(idp ^ 1),
+                tl_n,
+                cs_n,
+                pick_n,
+                ring,
+            )
+
         stamp(51)
         stamp(54, 8)
         stamp(55, 11)
-        if const_expr(ws):
+        if const_expr(wd_flat):
+            fl_par = fx.Int32(0)
+            fl_idp = fx.Int32(0)
+            fl_cur = uniform((fl_a < fl_b).select(fl_a, fl_tot))
+            fl_nxt = uniform((fl_a + fl_st < fl_b).select(fl_a + fl_st, fl_tot))
+            # fl_s >= min(fl_tot, 512): a workgroup with fewer than two fixed chunks finds nothing on the counter either.
+            if const_expr(wd_hand):
+                pass
+            elif fl_a + fl_st >= fl_b:
+                # Few tiles: this workgroup starts with chunks from the counter.
+                fl_k = uniform((fl_a < fl_b).select(fx.Int32(1), fx.Int32(2)))
+                if tid == 0:
+                    fl_q = fl_claim(fl_k)
+                    for i_q in range_constexpr(2):
+                        fx.ptr_store(
+                            (fl_q + i_q < fl_tot - fl_s).select(
+                                fl_s + fl_q + i_q, fl_tot
+                            ),
+                            rl.w2fl.ptr + (12 + i_q),
+                        )
+                lds_barrier()
+                fl_q0 = uniform(fx.ptr_load(rl.w2fl.ptr + 12))
+                fl_q1 = uniform(fx.ptr_load(rl.w2fl.ptr + 13))
+                fl_nxt = uniform((fl_k == 1).select(fl_q0, fl_q1))
+                fl_cur = uniform((fl_k == 1).select(fl_cur, fl_q0))
+            fl_on = fl_cur < fl_tot
+            fl_qc = uniform(fx.min(fl_cur, fl_tot - 1))
+            fl_tl = uniform((fl_qc * 9363) >> 16)
+            fl_cs = uniform(fl_qc - fl_tl * DOWN_CHUNKS)
+            fl_e = uniform(fx.ptr_load(rl.tile_expert.ptr + fl_tl))
+            fl_rw, fl_rs = dn_rsrcs(fl_e, fl_cs, fl_on)
+            fl_vw = opaque_vgpr(kh * 64 + lane16 * 4, 255)
+            fl_vs = opaque_vgpr(lane, 31)
+            fl_ring = []
+            if const_expr(wd_hand):
+                fl_ring = [
+                    list(x) for x in hd_ring
+                ]  # the first K-steps are in flight or here
+            for s in range_constexpr(ug_pre if wd_hand else 0, W2_K128):
+                rocdl.sched_barrier(0)  # the loop head takes over this order
+                fl_ring.append(list(load_w2_ks(fl_rw, fl_rs, fl_vw, fl_vs, s)))
+            rocdl.sched_barrier(0)
+            if const_expr(wd_hand):
+                if fx.ptr_load(rl.w2fl.ptr + 14) == 0:
+                    if (wave == 1) & fl_on:
+                        fl_flags_wait(fl_tl)
+                        fl_inputs(fl_par, fl_tl)
+                        tdm_wait(0)
+                    lds_barrier()
+            else:
+                if fl_on:
+                    wait_ug(fl_tl)
+                    if wave == 1:
+                        fl_inputs(fl_par, fl_tl)
+                        tdm_wait(0)
+                lds_barrier()  # also publishes the route weights
+            fl_pick_c = fl_pick(fl_tl)
+            stamp(52)
+            while fl_cur < fl_tot:
+                (
+                    fl_cur,
+                    fl_nxt,
+                    fl_prev,
+                    fl_par,
+                    fl_idp,
+                    fl_tl,
+                    fl_cs,
+                    fl_pick_c,
+                    fl_ring,
+                ) = fl_visit(
+                    fl_cur,
+                    fl_nxt,
+                    fl_prev,
+                    fl_par,
+                    fl_idp,
+                    fl_tl,
+                    fl_cs,
+                    fl_pick_c,
+                    fl_ring,
+                )
+        elif const_expr(ws):
             if dn_has_ug == 0:
                 if const_expr(dn_dyn):
                     dn_r = dn_claim()
@@ -10306,6 +11524,13 @@ def _build_persistent_kernel(
             stamp(57, 8)
             stamp(58, 11)
             stamp(59, 15)
+            tm_w, tm_i, tm_r, tm_j, tm_c = (
+                fx.Int32(0),
+                fx.Int32(0),
+                fx.Int32(0),
+                fx.Int32(0),
+                fx.Int32(0),
+            )
             while g_task < total_g_tasks:
                 nxt_g_task = uniform(g_task + BLOCKS)
                 if const_expr(w2_even):
@@ -10317,6 +11542,13 @@ def _build_persistent_kernel(
                     d_buf = run_down_task(g_task, dn_par, d_buf)
                 else:
                     run_down_task(g_task, dn_par, d_buf)
+                    if const_expr(tl_on and TL_W2):
+                        rocdl.sched_barrier(0)
+                        tm_w = tm_w + (w2_tm["b"] - w2_tm["a"])
+                        tm_i = tm_i + (w2_tm["c"] - w2_tm["b"])
+                        tm_r = tm_r + (fx.Int32(now_ticks()) - w2_tm["c"])
+                        tm_j = tm_j + 1
+                        tm_c = tm_c + w2_tm["n"]
                     if const_expr(dn_null):
                         if nxt_g_task < total_g_tasks:
                             d_buf = dn_prefetch(nxt_g_task)
@@ -10324,6 +11556,15 @@ def _build_persistent_kernel(
                         d_buf = dn_prefetch(nxt_g_task)
                 g_task = nxt_g_task
                 dn_par = fx.Int32(1) - dn_par
+            if const_expr(tl_on and TL_W2):
+                if tid == 0:
+                    for q_t, v_t in enumerate((tm_w, tm_i, tm_r, tm_j, tm_c)):
+                        bo.buffer_store(
+                            Vec.from_elements([fx.Int32(v_t), fx.Int32(0)], fx.Int32),
+                            rsrc(tl_ptr),
+                            (bid * 160 + 150 + q_t) * 2,
+                            cache_modifier=CPOL_DEV,
+                        )
 
         tst(32)
         if const_expr(tl_on and TLT):
@@ -10336,7 +11577,10 @@ def _build_persistent_kernel(
         if const_expr(lat_inv == 2):
             if tid == 0:
                 fx.ptr_store(fx.Int32(0), rl.upm.ptr)
-        if (tid == 0) & (dn_inv < 2):
+        if const_expr(wd_flat):
+            if (tid == 0) & (fl_prev >= 0):
+                mb_put_i32(p_w2_rdy, fl_prev, fx.Int32(1), gen)
+        elif (tid == 0) & (dn_inv < 2):
             # Every iteration adds BLOCKS, preserving the initial claim.
             ready_slot = (g_task & (BLOCKS - 1)) if use_dn_ticket else bid
             if const_expr(w2_even):
@@ -10460,13 +11704,21 @@ def _build_persistent_kernel(
                         ticket = ev_on.select(
                             slot_of(route_tile * 7 + chunk, ev_regs, ev_y), ticket
                         )
+                    if const_expr(wd_flat):
+                        ticket = route_tile * DOWN_CHUNKS + chunk
                     if const_expr(cb_inc):
                         cb_tk = fx.Int32(ticket)
                     else:
                         comb_ok = (
                             fx.Int32(1)
                             if dn_inv >= 2
-                            else mb_poll_one(p_down_rdy, ticket, gen, health_ptr, 6)
+                            else mb_poll_one(
+                                p_w2_rdy if wd_flat else p_down_rdy,
+                                ticket,
+                                gen,
+                                health_ptr,
+                                6,
+                            )
                         )
                 rocdl.sched_barrier(0)
                 tst(34)
@@ -10515,7 +11767,9 @@ def _build_persistent_kernel(
                     def cb_gate():
                         return Vec(
                             bo.buffer_load(
-                                rsrc_bounded(p_down_rdy, lay["down_rdy"][1]),
+                                rsrc_bounded(p_w2_rdy, lay["w2_rdy"][1])
+                                if wd_flat
+                                else rsrc_bounded(p_down_rdy, lay["down_rdy"][1]),
                                 cb_tk * 2,
                                 vec_width=2,
                                 dtype=T.i32,
@@ -10855,7 +12109,7 @@ def _build_persistent_kernel(
                 lds_barrier()
 
             else:
-                if const_expr(early_combine):
+                if const_expr(early_combine and not up_rows & 2):
                     # Drain the latent packets before some of these CTAs
                     # can enter their UP wait for the receiver's norm.
                     rocdl.s_wait_storecnt(0)
@@ -10877,12 +12131,20 @@ def _build_persistent_kernel(
 
             # Stage 5 shared-down writes its shard and publishes a separate
             # release ticket while AR2 is in flight. Overlap the two waits.
-            hoist_shp = split_ar2 and up_allb and use_peer_final and m_max <= 16
+            hoist_shp = (
+                split_ar2
+                and up_allb
+                and use_peer_final
+                and (m_max <= 16 or bool(shp_pre))
+            )
+            up_l0 = (
+                480 if m_max <= 16 else THREADS - 4 * m_max
+            )  # the last waves add the partial sums, four lanes per row
             up_keep = {}
 
             def _shp_ahead():
                 # Last wave, four lanes per row: the shard's two dwords and the row's norm, before the products and without waiting.
-                ix = tid - 480
+                ix = tid - up_l0
                 on_ix = (ix >= 0) & (ix < m_rt * 4)
                 up_keep["shp"] = Vec(
                     bo.buffer_load(
@@ -11059,7 +12321,10 @@ def _build_persistent_kernel(
                                 * 4
                             )
                         )
-                if const_expr(hoist_shp):
+                if const_expr(hoist_shp and m_max > 16):
+                    if (tid >= up_l0) & (lane == 0):
+                        mb_poll_one(p_shp_rdy, up_tile // 2, gen, health_ptr, 9)
+                elif const_expr(hoist_shp):
                     if tid == 480:
                         mb_poll_one(p_shp_rdy, up_tile // 2, gen, health_ptr, 9)
                 if const_expr(comb_splits == 1):
@@ -11091,7 +12356,327 @@ def _build_persistent_kernel(
                 stamp(13)
 
             w_up_ptr = w_up_eff_ptr + fx.Int64(up_tile * 16 * LAT * 2)
-            if const_expr(up_arr and use_peer_final):
+            if const_expr(up_rows):
+                if (wave >= 8) & (wave < 15):
+                    tdm_load(
+                        tdm_group0(
+                            fx.Int32(fx.ptrtoint(tl_ab.b.ptr))
+                            + (wave - 8) * (16 * up_row * 2),
+                            w_up_ptr + fx.Int64((wave - 8) * (up_bk * 2)),
+                        ),
+                        tdm_group1_padded(
+                            up_bk,
+                            16,
+                            2,
+                            stride=LAT,
+                            pad_interval=up_bk,
+                            pad_amount=BF16_LDS_PAD,
+                        ),
+                        cache_policy=CPOL_NT,
+                    )
+                tdm_wait(0)
+                lds_barrier()
+                ur_b = []
+                for kt in range_constexpr(7):
+                    b_at = (kt * 16 + lane16) * up_row + wave * 32 + kh * 8
+                    b0 = Vec(
+                        fx.ptr_load(
+                            tl_ab.b.ptr + b_at,
+                            result_type=T.vec(8, fx.BFloat16.ir_type),
+                        )
+                    )
+                    b1 = Vec(
+                        fx.ptr_load(
+                            tl_ab.b.ptr + (b_at + 16),
+                            result_type=T.vec(8, fx.BFloat16.ir_type),
+                        )
+                    )
+                    ur_b.append(b0.shuffle(b1, list(range(16))))
+                if const_expr(up_rows & 4):
+                    if tid < 8:
+                        fx.ptr_store(
+                            (tid < 6)
+                            .select(tid * 8 >= m_rt, (tid == 6) & (m_rt <= ur_m))
+                            .select(fx.Int32(1), fx.Int32(0)),
+                            rl.scan.ptr + tid,
+                        )
+                lds_barrier()  # every wave holds its weights, the rows may overwrite them
+                tst(43)
+                ur_g = m_max // 16
+                ur_mma = fx.make_mma_atom(
+                    rocdl.WMMA(16, 16, 32, fx.BFloat16, fx.Float32)
+                )
+                ur_acc = [
+                    fx.make_rmem_tensor(8, fx.Float32) for _ in range_constexpr(ur_g)
+                ]
+                for acc in ur_acc:
+                    acc.store(Vec.filled(8, 0.0, fx.Float32))
+                ur_fb = fx.make_rmem_tensor(16, fx.BFloat16)
+                ur_fa = fx.make_rmem_tensor(16, fx.BFloat16)
+                ur_in = lane16 < fx.Int32(
+                    ur_m - 32
+                )  # lanes whose row of the third group lies in LDS (48-row build)
+                ur_v = [
+                    [fx.make_rmem_tensor(4, fx.Int32) for _ in range_constexpr(2)]
+                    for _ in range_constexpr(7 if m_max > ur_m else 0)
+                ]
+                for kt in range_constexpr(len(ur_v)):
+                    for h in range_constexpr(2):
+                        ur_v[kt][h].store(Vec.filled(4, 0, fx.Int32))
+
+                def _ur_read(kt, mi):
+                    row = mi * 16 + lane16
+                    if const_expr(m_max > ur_m and mi == 2):
+                        row = ur_in.select(row, fx.Int32(0))
+                    at = row * ur_n + kt * up_row + wave * 32 + kh * 8
+                    return [
+                        Vec(
+                            fx.ptr_load(
+                                ur_a + (at + 16 * h),
+                                result_type=T.vec(8, fx.BFloat16.ir_type),
+                            )
+                        )
+                        for h in range(2)
+                    ]
+
+                def _ur_far():
+                    # Rows 42 to 47: every lane takes the 16 values its products need straight from the L2.
+                    for kt in range_constexpr(7):
+                        v_at = ur_in.select(
+                            fx.Int32(0x10000000),
+                            ((32 + lane16) * LAT + kt * up_bk + wave * 32 + kh * 8)
+                            // 2,
+                        )
+                        for h in range_constexpr(2):
+                            ur_v[kt][h].store(
+                                Vec(
+                                    bo.buffer_load(
+                                        rsrc_bounded(p_lat_out, lay["lat_out"][1]),
+                                        v_at + 8 * h,
+                                        vec_width=4,
+                                        dtype=T.i32,
+                                        cache_modifier=CPOL_DEV,
+                                    )
+                                )
+                            )
+
+                def _ur_products(steps):
+                    # Every product adds 32 of the 3,584 values to the partial sums of 16 rows, its LDS reads go out UP_LEAD products ahead.
+                    q = [_ur_read(*x) for x in steps[:UP_LEAD]]
+                    rocdl.sched_barrier(0)
+                    for n in range_constexpr(len(steps)):
+                        kt, mi = steps[n]
+                        if const_expr(n + UP_LEAD < len(steps)):
+                            q.append(_ur_read(*steps[n + UP_LEAD]))
+                            rocdl.sched_barrier(0)
+                        a0, a1 = q[n]
+                        if const_expr(m_max > ur_m and mi == 2):
+                            a0, a1 = [
+                                Vec.from_elements(
+                                    [
+                                        ur_in.select(fx.Int32(x[j]), fx.Int32(y[j]))
+                                        for j in range(4)
+                                    ],
+                                    fx.Int32,
+                                ).bitcast(fx.BFloat16)
+                                for x, y in zip(
+                                    (a0.bitcast(fx.Int32), a1.bitcast(fx.Int32)),
+                                    [v.load() for v in ur_v[kt]],
+                                )
+                            ]
+                        ur_fb.store(ur_b[kt])
+                        ur_fa.store(a0.shuffle(a1, list(range(16))))
+                        fx.gemm(ur_mma, ur_acc[mi], ur_fb, ur_fa, ur_acc[mi])
+                        rocdl.sched_barrier(0)
+
+                # UP_ROW & 4: scan[w] = 1: the eight rows of wave w are in LDS. scan[6] = 1: rows 42 and up are in the L2. A group of 16 rows belongs to two waves.
+                ur_all = uniform((fx.Int32(1) << (((m_rt + 15) // 16) * 2)) - 1) & 0x15
+                ur_left = [
+                    fx.make_rmem_tensor(1, fx.Int32) for _ in range_constexpr(2)
+                ]  # groups without products, bits 0, 2, 4; 1 = rows 42 and up still have to be read
+                ur_get = lambda k: fx.Int32(ur_left[k].load()[0])
+                ur_put = lambda k, v: ur_left[k].store(
+                    Vec.from_elements([fx.Int32(v)], fx.Int32)
+                )
+                ur_put(0, ur_all)
+                ur_put(1, (m_rt > ur_m).select(fx.Int32(1), fx.Int32(0)))
+
+                def _ur_state():
+                    v = fx.Int32(
+                        fx.generic_load(
+                            rl.scan.ptr + (lane & 7),
+                            dtype=fx.Int32,
+                            volatile=True,
+                            memory_order=fx.AtomicOrdering.Monotonic,
+                            syncscope=fx.rocdl.SyncScope.WorkgroupOneAs,
+                        )
+                    )
+                    return ballot32((v != 0) & (lane < 8))
+
+                def _ur_new(b):
+                    # Groups that are complete and have no products yet.
+                    done = fx.Int32(b) & (fx.Int32(b) >> 1) & ur_get(0)
+                    return uniform((ur_get(1) != 0).select(done & 5, done))
+
+                def _ur_can(b):
+                    # Something to do for this wave: a group, or rows 42 and up to read.
+                    return uniform(_ur_new(b) | (ur_get(1) & (fx.Int32(b) >> 6)))
+
+                def _ur_ld():
+                    b = fx.Int32(_ur_state())
+                    return Vec.from_elements([b, b], fx.Int32)
+
+                def _ur_try(b):
+                    if const_expr(m_max > ur_m):
+                        if (ur_get(1) & (fx.Int32(b) >> 6)) != 0:
+                            _ur_far()
+                            ur_put(1, 0)
+                    new = _ur_new(b)
+                    for g in range_constexpr(ur_g):
+                        if (new & (1 << (2 * g))) != 0:
+                            _ur_products([(kt, g) for kt in range(7)])
+                    ur_put(0, ur_get(0) & (new ^ fx.Int32(-1)))
+
+                # Waves 0 to 5 (0 to 3 at 32 rows) take eight rows each: lane l polls the norm of row 8 * wave + l, and the row's load starts in the
+                # pass that sees it. Few waves poll, so the three lines with the norms stay free for the workgroups that write them.
+                ur_g1 = tdm_group1_padded(
+                    up_bk,
+                    7,
+                    2,
+                    stride=up_bk,
+                    pad_interval=up_bk,
+                    pad_amount=BF16_LDS_PAD,
+                )
+                ur_lds = fx.Int32(fx.ptrtoint(ur_a))
+                ur_r0 = wave * 8
+                ur_nr = uniform(fx.max(fx.Int32(0), fx.min(fx.Int32(8), m_rt - ur_r0)))
+
+                def _ur_poll():
+                    return Vec(
+                        bo.buffer_load(
+                            rsrc_bounded(p_pss, lay["pss"][1]),
+                            (lane < ur_nr).select(
+                                pss_at(ur_r0 + lane) * 2, fx.Int32(0x10000000)
+                            ),
+                            vec_width=2,
+                            dtype=T.i32,
+                            cache_modifier=CPOL_DEV,
+                        )
+                    )
+
+                def _ur_seen(g):
+                    on = (g[1] == gen) & (lane < ur_nr)
+                    if on:
+                        fx.ptr_store(
+                            hw_rsq(
+                                fx.Int32(g[0]).bitcast(fx.Float32)
+                                * fx.Float32(1.0 / LAT)
+                                + norm_eps
+                            ),
+                            rl.rstd.ptr + (ur_r0 + lane),
+                        )
+                    b = ballot32(on)
+                    if const_expr(up_rows & 4 and m_max > ur_m):
+                        far = uniform(
+                            (fx.Int32(1) << fx.max(m_rt - ur_m, fx.Int32(0))) - 1
+                        )
+                        if (wave == ur_m // 8) & (
+                            ((fx.Int32(b) >> (ur_m % 8)) & far) == far
+                        ):
+                            if lane == 0:
+                                fx.ptr_store(fx.Int32(1), rl.scan.ptr + 6)
+                    return b
+
+                def _ur_load(r):
+                    if ur_r0 + r < ur_m:
+                        tdm_load(
+                            tdm_group0(
+                                ur_lds + (ur_r0 + r) * (ur_n * 2),
+                                p_lat_out + fx.Int64(ur_r0 + r) * fx.Int64(LAT * 2),
+                            ),
+                            ur_g1,
+                            cache_policy=CPOL_DEV,
+                        )
+                    return Vec.filled(4, 0, fx.Int32)
+
+                if const_expr(up_rows & 4):
+                    if (tid >= up_l0) & (lane == 0):
+                        mb_poll_one(p_shp_rdy, up_tile // 2, gen, health_ptr, 9)
+                    _shp_ahead()
+                if ur_nr > 0:
+                    _collect_rows(
+                        _ur_load,
+                        _ur_poll,
+                        _ur_seen,
+                        8,
+                        0,
+                        (fx.Int32(1) << ur_nr) - 1,
+                        health_ptr,
+                        8,
+                        ur_r0,
+                        gen,
+                        None,
+                        (lambda: tst(48)) if tl_on and TLT else None,
+                        (lambda n: tsv(67, n)) if tl_on and TLT else None,
+                        poll_first=bool(UP_POLL),
+                    )
+                if const_expr(up_rows & 4):
+                    tdm_wait(0)
+                    if (ur_nr > 0) & (lane < 2):
+                        # The rows of this wave are in LDS. After a timeout too: the error word is set, and nobody may wait for them.
+                        fx.ptr_store(
+                            fx.Int32(1),
+                            rl.scan.ptr
+                            + (lane == 0).select(
+                                wave, (wave == ur_m // 8).select(fx.Int32(6), wave)
+                            ),
+                        )
+                    stamp(13)
+                    ur_k = fx.Int32(ur_g + len(ur_v[:1]))
+                    while (ur_get(0) != 0) & (ur_k > 0):
+                        # Every round has at least one group for this wave or reads rows 42 and up, unless a wait timed out.
+                        ur_k = uniform(ur_k - 1)
+                        ur_b2 = _spin_bounded(
+                            _ur_ld,
+                            lambda v: _ur_can(v[0]) == 0,
+                            health_ptr,
+                            8,
+                            wave,
+                            gen,
+                        )
+                        tst(44)
+                        _ur_try(ur_b2[0])
+                else:
+                    if tid == 480:
+                        mb_poll_one(p_shp_rdy, up_tile // 2, gen, health_ptr, 9)
+                    lds_barrier()  # all norms and the shared shard are there, the last rows are on their way
+                    stamp(13)
+                    _shp_ahead()
+                    if const_expr(m_max > ur_m):
+                        if m_rt > ur_m:
+                            _ur_far()
+                    tdm_wait(0)
+                    lds_barrier()
+                    tst(44)
+                    _ur_products([(kt, mi) for kt in range(7) for mi in range(ur_g)])
+                lds_barrier()  # nobody reads the rows any more, the partial sums lie on top of them
+                for mi in range_constexpr(ur_g):
+                    ur_o = ur_acc[mi].load()
+                    for i in range_constexpr(8):
+                        fx.ptr_store(
+                            ur_o[i],
+                            tl_red.ptr
+                            + _red_addr(
+                                wave * m_max + mi * 16 + lane16,
+                                16,
+                                kh * 8,
+                                i,
+                                red_layout,
+                            ),
+                        )
+                lds_barrier()
+                tst(45)
+            elif const_expr(up_arr and use_peer_final):
                 # The last row to arrive then waits for one short load, not for the load of all rows.
                 row_n = 7 * up_row
                 for kt in range_constexpr(7):
@@ -11417,10 +13002,10 @@ def _build_persistent_kernel(
             if const_expr(up_arr and use_peer_final):
                 pass
             elif const_expr(use_peer_final):
-                if const_expr(short_decode):
+                if const_expr(short_decode or shp_pre):
                     # Keep the original serial K-wave order. Neighboring lanes
                     # supply the remaining words of each aligned v4 packet.
-                    idx = tid - 480 if hoist_shp else tid
+                    idx = tid - up_l0 if hoist_shp else tid
                     if (idx >= 0) & (idx < m_rt * 4):
                         t_idx = idx // 4
                         c0 = (idx % 4) * 4
@@ -11717,7 +13302,7 @@ def _build_persistent_kernel(
                         tot_ss = fx.Float32(0.0)
                         for w_i in range_constexpr(WAVES):
                             tot_ss = tot_ss + fx.ptr_load(rl.pss_tmp.ptr + w_i)
-                        mb_put_i32(p_pss, t_comb, tot_ss, gen)
+                        mb_put_i32(p_pss, pss_at(t_comb), tot_ss, gen)
                     lds_barrier()
                     stamp(15)
                     if const_expr(ar_fast & 2):
@@ -11768,15 +13353,35 @@ def _build_persistent_kernel(
         # STAGE 6 (Stage B): IN-KERNEL FINAL SENTINEL AR (+ OPTIONAL NEXT ATTNRES!)
         # =====================================================================
         if const_expr(use_peer_final):
-            rocdl.s_wait_storecnt(0)
+            if const_expr(
+                not (FIN_EARLY and wd and m_max >= 32 and key.final_attn_res)
+            ):
+                rocdl.s_wait_storecnt(0)
             lds_barrier()
             if const_expr(key.final_attn_res):
                 # The final workgroups prefetch residual blocks before polling
                 # for the remaining UP and shared-down projection results.
-                if tbid >= (BLOCKS - m_rt):
-                    t_f6 = tbid - (BLOCKS - m_rt)
+                fin_at = bool(FIN_AT) and wd and m_max >= 32
+                fin_row = tbid
+                if const_expr(fin_at and m_max == 32):
+                    fin_row = (tbid < 112 + m_max).select(
+                        tbid - 112, fx.Int32(-1)
+                    )  # the second shared-down round starts at 144
+                elif const_expr(fin_at):
+                    fin_row = (tbid < 128).select(
+                        (tbid >= 112).select(tbid - 80, fx.Int32(-1)), tbid - 224
+                    )  # rows 32 to 47 on 112 to 127, rows 0 to 31 on 224 to 255
+                if (
+                    ((fin_row >= 0) & (fin_row < m_rt))
+                    if fin_at
+                    else tbid >= (BLOCKS - m_rt)
+                ):
+                    t_f6 = uniform(fin_row) if fin_at else tbid - (BLOCKS - m_rt)
+                    tst(50)
                     if const_expr(PF_END and (short_decode or (wd and WD_PF & 1))):
                         _prefetch_stage(wave, 4, 0, PF_END)
+
+                    tst(51)
 
                     def _clear_lat():
                         if tid < LAT // 8:
@@ -11818,6 +13423,8 @@ def _build_persistent_kernel(
                         stamp=lambda k, w=0: tst(29, w) if k == 5 else stamp(24 + k, w),
                         warm_dst=warm_on & 32,
                         on_all_in=_clear_lat if lat_inv else None,
+                        pk_part=FIN_POLL if wd and m_max >= 32 else 0,
+                        skip_unused=bool(FIN_SKIP) and wd and m_max >= 32,
                         ahead=bool(ar_fast & 1),
                         arm_mode=1 if ar_fast & 4 else 2 if ar_fast & 1 else 0,
                     )

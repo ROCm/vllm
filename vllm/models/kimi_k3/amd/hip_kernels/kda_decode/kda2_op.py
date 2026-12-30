@@ -15,6 +15,8 @@ HEADS = (24, 12)  # heads per rank: TP4 and TP8, one kernel for each
 MAX_COLS, MAX_REQUESTS = 8, 128  # rows per request, requests per step
 _i32, _i64, _f32, _vp = ctypes.c_int32, ctypes.c_int64, ctypes.c_float, ctypes.c_void_p
 _lib = None  # stays loaded: a captured graph may replay the kernel
+_pairs = None  # the build with -DGSUM=3
+PAIR_ROWS = range(33, 65)  # AITER's f_b product adds its pieces in pairs at these rows
 
 
 class _Params(ctypes.Structure):
@@ -54,14 +56,19 @@ class _Params(ctypes.Structure):
     )
 
 
+def _open(name):
+    lib = ctypes.CDLL(os.path.join(os.path.dirname(os.path.abspath(__file__)), name))
+    lib.kda_launch.argtypes = (
+        [ctypes.c_int] * 4 + [_vp] * 14 + [ctypes.POINTER(_Params), _vp]
+    )
+    return lib
+
+
 def _load():
-    global _lib
+    global _lib, _pairs
     if _lib is None:
-        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "libkda2.so")
-        _lib = ctypes.CDLL(path)
-        _lib.kda_launch.argtypes = (
-            [ctypes.c_int] * 4 + [_vp] * 14 + [ctypes.POINTER(_Params), _vp]
-        )
+        _pairs = _open("libkda2_pairs.so")
+        _lib = _open("libkda2.so")
     return _lib
 
 
@@ -245,7 +252,9 @@ def kda_mono_core(fallback):
     """Wrap today's op; the result has the same signature."""
 
     def run(proj, w_fb, a_log, dt_bias, conv_w, conv_state, state, state_idx, cu_seqlens, num_acc, norm_w, out, num_seqs, T,
-            lower_bound, norm_eps, cache_updates, replay_records=None, replay_record_rows=None):  # fmt: skip
+            lower_bound, norm_eps, cache_updates, replay_records=None, replay_record_rows=None, gate_rows=0):  # fmt: skip
+        # gate_rows: rows of AITER's f_b product in this step, padded ones included. The sums
+        # use its order, so a gate at a BF16 tie rounds to the same side
         rec, rows = replay_records, replay_record_rows
         head = (
             proj,
@@ -272,9 +281,10 @@ def kda_mono_core(fallback):
             )  # fmt: skip
             ptrs = [t.data_ptr() for t in (*head, rec, rows)]
             stream = torch.cuda.current_stream(proj.device).cuda_stream
-            err = _load().kda_launch(
-                0, 1, 1, num_seqs * HV, *ptrs, ctypes.byref(p), stream
-            )
+            lib = _load()
+            if HV == 24 and gate_rows in PAIR_ROWS:
+                lib = _pairs
+            err = lib.kda_launch(0, 1, 1, num_seqs * HV, *ptrs, ctypes.byref(p), stream)
             if err == 0:
                 return
             if err != -1:  # -1: not covered, nothing was launched

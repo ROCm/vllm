@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
+import os
 from typing import Any
 
 import torch
@@ -35,6 +36,26 @@ from vllm.v1.worker.gpu.spec_decode.utils import get_parallel_drafting_token_id
 from vllm.v1.worker.utils import AttentionGroup, groups_with_metadata_builders
 
 logger = init_logger(__name__)
+
+# True: the target features are joined as 16-byte elements. The bits are the same.
+WIDE_FEATURE_CAT = os.environ.get("VLLM_ROCM_WIDE_FEATURE_CAT", "0") == "1"
+
+
+def _cat_features(features: list[torch.Tensor]) -> torch.Tensor:
+    """Concatenate over the last dimension. The copy of torch moves one element at a
+    time, so larger elements are faster."""
+    first = features[0]
+    if WIDE_FEATURE_CAT and all(
+        t.dtype == first.dtype
+        and t.is_contiguous()
+        and t.numel()
+        and t.shape[-1] * t.element_size() % 16 == 0
+        and t.storage_offset() * t.element_size() % 16 == 0
+        for t in features
+    ):
+        wide = [t.view(torch.complex128) for t in features]
+        return torch.cat(wide, dim=-1).view(first.dtype)
+    return torch.cat(features, dim=-1)
 
 
 class DFlashSpeculator(DraftModelSpeculator):
@@ -459,7 +480,7 @@ class DFlashSpeculator(DraftModelSpeculator):
             return
         if aux_hidden_states:
             hidden_states = self.model.combine_hidden_states(
-                torch.cat([h[start:num_tokens] for h in aux_hidden_states], dim=-1)
+                _cat_features([h[start:num_tokens] for h in aux_hidden_states])
             )
         else:
             hidden_states = last_hidden_states[start:num_tokens]

@@ -19,6 +19,7 @@ from vllm.v1.attention.backends.mla.compressor_utils import (
     get_compressed_slot_mapping,
 )
 from vllm.v1.attention.backends.mla.indexer import (
+    DeepSeekV32IndexerDecodeMetadata,
     DeepseekV32IndexerBackend,
     DeepseekV32IndexerMetadata,
     DeepseekV32IndexerMetadataBuilder,
@@ -32,6 +33,7 @@ from vllm.v1.kv_cache_interface import (
     get_kv_quant_mode,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
+from vllm.v1.worker.gpu import fused_inputs
 
 
 def kimi_k3_indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
@@ -92,12 +94,82 @@ class KimiK3IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
             device=self.device,
         )
 
+    def fused_decode_query_len(
+        self, m: CommonAttentionMetadata, kernel_table: torch.Tensor
+    ) -> int | None:
+        """Tokens per request if this step is the uniform decode-only case whose
+        rows one launch can write (`fused_inputs`), else None."""
+        num_reqs, num_tokens = m.num_reqs, m.num_actual_tokens
+        query_len = m.max_query_len
+        max_rows, cols = self.expanded_block_table_buffer.shape
+        if (
+            not self.use_flattening
+            or self.supports_varlen
+            or self.use_adaptive_verification
+            or self.use_pcp
+            or self.compress_ratio != 1
+            or not 1 <= query_len <= self.decode_threshold
+            or num_reqs * query_len != num_tokens
+            or num_tokens > max_rows
+            or kernel_table.shape != (num_reqs, cols)
+            or self.should_build_custom_decode_rows(m)
+        ):
+            return None
+        starts = m.query_start_loc_cpu[: num_reqs + 1].tolist()
+        if starts != list(range(0, num_tokens + 1, query_len)):
+            return None
+        return query_len
+
+    def _build_fused_decode(
+        self, rows, m: CommonAttentionMetadata
+    ) -> DeepseekV32IndexerMetadata:
+        """The base builder's decode-only metadata over the same buffers, which
+        `FusedStepInputs.flush()` writes."""
+        num_reqs, num_tokens = m.num_reqs, m.num_actual_tokens
+        global_seq_lens = None
+        if m.dcp_local_seq_lens is not None:
+            global_seq_lens = (
+                self.global_decode_seq_lens_buffer[:num_tokens]
+                if rows.query_len > 1
+                else m.seq_lens[:num_reqs]
+            )
+        rows.build = {
+            "seq_lens": m.seq_lens,
+            "slot_mapping": m.slot_mapping,
+            "global": global_seq_lens,
+        }
+        return DeepseekV32IndexerMetadata(
+            seq_lens=m.seq_lens,
+            max_seq_len=m.max_seq_len,
+            slot_mapping=self.slot_mapping_buffer[:num_tokens],
+            num_decodes=num_reqs,
+            num_decode_tokens=num_tokens,
+            num_prefills=0,
+            num_prefill_tokens=0,
+            decode=DeepSeekV32IndexerDecodeMetadata(
+                block_table=self.expanded_block_table_buffer[:num_tokens],
+                seq_lens=self.decode_seq_lens_buffer[:num_tokens].unsqueeze(-1),
+                decode_lens=self.decode_lens_buffer[:num_tokens],
+                requires_padding=False,
+                schedule_metadata=self.scheduler_metadata_buffer,
+                global_seq_lens=global_seq_lens,
+                per_req_decode_lens=self.per_req_decode_lens_buffer[:num_reqs],
+                decode_is_uniform=True,
+                write_max_decode_len=rows.query_len,
+                query_start_loc=m.query_start_loc[: num_reqs + 1],
+            ),
+            block_table=m.block_table_tensor,
+        )
+
     def build(
         self,
         common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
     ) -> DeepseekV32IndexerMetadata:
+        fused = fused_inputs.current()
+        if fused is not None and (rows := fused.dsa_rows(self)) is not None:
+            return self._build_fused_decode(rows, common_attn_metadata)
         slot_mapping = get_compressed_slot_mapping(
             common_attn_metadata.num_actual_tokens,
             common_attn_metadata.slot_mapping,

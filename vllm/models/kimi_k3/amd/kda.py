@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
+from types import SimpleNamespace
+
 import torch
 from einops import rearrange
 from torch import nn
@@ -73,6 +76,25 @@ from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 
 logger = init_logger(__name__)
 
+# True: the HIP kernel of the prefill convolution also runs with speculative decoding.
+KDA_CONV_WITH_DRAFTS = os.environ.get("VLLM_ROCM_KDA_CONV_WITH_DRAFTS", "0") == "1"
+# True: the HIP decode kernel runs without the option rocm_kda_decode_monokernel, in
+# steps without prefill. A call that it does not take goes to the AITER kernel.
+KDA_DECODE_HIP = os.environ.get("VLLM_ROCM_KDA_DECODE_HIP", "0") == "1"
+# True: the HIP decode kernel also takes the leading draft rows of steps with prefill.
+KDA_DECODE_HIP_MIXED = os.environ.get("VLLM_ROCM_KDA_DECODE_HIP_MIXED", "0") == "1"
+# True: with rocm_kda_decode_monokernel, the persistent kernel only runs for steps
+# whose MoE layers run on rocm_latent_moe_monokernel. The others take the core kernel.
+KDA_PERSIST_WITH_MOE = os.environ.get("VLLM_ROCM_KDA_PERSIST_WITH_MOE", "0") == "1"
+
+
+class _NotCovered(Exception):
+    """The HIP decode kernel does not take this call. Nothing was launched."""
+
+
+def _refuse(*args) -> None:
+    raise _NotCovered
+
 
 class KimiK3DeltaAttention(GatedDeltaNetAttention):
     def get_attn_backend(self) -> type[AttentionBackend]:
@@ -140,8 +162,11 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             self._fused_qkv_conv_fn = causal_conv1d_split_qkv_triton_tile_fn
             from vllm.models.kimi_k3.amd.hip_kernels import hip_kernel
 
-            # The HIP kernel takes the conv state without speculative tokens only
-            if not self.num_spec and (kernel := hip_kernel("kda_conv")) is not None:
+            # Prefill uses only the first entries of the conv state, not those of
+            # the speculative tokens.
+            if (not self.num_spec or KDA_CONV_WITH_DRAFTS) and (
+                kernel := hip_kernel("kda_conv")
+            ) is not None:
                 self._fused_qkv_conv_fn = kernel.causal_conv1d_split_qkv
 
         # Keep f_a before the narrow beta shard, then pad each TP-local row to
@@ -347,8 +372,11 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         # plus true 1-launch persistent FlyDSL monokernel (in_proj + kda_core + o_proj)
         self._kda_mono = None
         self._kda_persist = None
+        self._kda_mixed = None
+        self._kda_mono_is_hip = False
+        use_mono = vllm_config.kernel_config.rocm_kda_decode_monokernel
         if (
-            vllm_config.kernel_config.rocm_kda_decode_monokernel
+            (use_mono or KDA_DECODE_HIP or KDA_DECODE_HIP_MIXED)
             and on_gfx1250()
             and self.use_aiter_decode
             and self.use_safe_gate
@@ -370,20 +398,49 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                 load_kda_persist,
             )
 
-            self._kda_mono = load_kda_mono()
+            kernel = None
+            if KDA_DECODE_HIP or KDA_DECODE_HIP_MIXED or KDA_PERSIST_WITH_MOE:
+                from vllm.models.kimi_k3.amd.hip_kernels import hip_kernel
+
+                kernel = hip_kernel("kda_decode")
+            if kernel is not None:
+                core = kernel.wrap(SimpleNamespace(kda_mono_core=_refuse)).kda_mono_core
+                if KDA_DECODE_HIP_MIXED:
+                    self._kda_mixed = core
+                if KDA_DECODE_HIP and not use_mono:
+                    self._kda_mono = SimpleNamespace(kda_mono_core=core)
+                    self._kda_mono_is_hip = True
+            if use_mono:
+                self._kda_mono = load_kda_mono()  # wrapped by the same HIP kernel
+                self._kda_mono_is_hip = kernel is not None
             self._kda_mono_max_m = MAX_DECODE_TOKENS
             self._kda_mono_max_t = MAX_TOKENS_PER_SEQ
             self._kda_mono_none = torch.empty(0, dtype=torch.int32)
             self._kda_mono_none_f32 = torch.empty(0, dtype=torch.float32)
-            logger.info_once("Kimi-K3.1 KDA decode monokernel (gfx1250) is enabled.")
+            if self._kda_mono is not None:
+                logger.info_once(
+                    "Kimi-K3.1 KDA decode monokernel (gfx1250) is enabled."
+                )
+            persist_max_rows = None
+            if KDA_PERSIST_WITH_MOE:
+                kcfg = vllm_config.kernel_config
+                persist_max_rows = (
+                    kcfg.rocm_latent_moe_monokernel_max_tokens
+                    if kcfg.rocm_latent_moe_monokernel
+                    else 0
+                )
             if (
-                self.local_num_heads == 24
+                use_mono
+                and persist_max_rows != 0
+                and self.local_num_heads == 24
                 and self.in_proj_qkvgfab.bias is None
                 and self.o_proj.bias is None
                 and is_kda_persist_available()
             ):
                 self._kda_persist = load_kda_persist()
                 self._kda_persist_max_m = MAX_PERSIST_TOKENS
+                # Rows of the step with padding, as the MoE layers count them
+                self._kda_persist_max_rows = persist_max_rows
                 logger.info_once(
                     "Kimi-K3.1 persistent FlyDSL KDA decode monokernel "
                     "(gfx1250, 1-launch in_proj+kda_core+o_proj, M<=%d) is enabled.",
@@ -431,6 +488,11 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             self._kda_persist is not None
             and isinstance(hidden_states, torch.Tensor)
             and not in_piecewise_cudagraph()
+            and (
+                self._kda_persist_max_rows is None
+                or hidden_states.shape[0]
+                <= min(self._kda_persist_max_rows, self._kda_persist_max_m)
+            )
         ):
             persist_out = self._forward_persist(hidden_states, skip_o_proj=skip_o_proj)
             if persist_out is not None:
@@ -474,7 +536,9 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             g2=g2,
             beta=beta,
             core_attn_out=core_attn_out,
-            projected=projected_qkvgfab if g1 is None else None,
+            projected=(
+                projected_qkvgfab if g1 is None or self._kda_mixed is not None else None
+            ),
         )
         core_attn_out = core_attn_out.reshape(num_tokens, self.local_projection_size)
         if skip_o_proj:
@@ -657,6 +721,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             replay_records=rec,
             replay_record_rows=rec_rows,
             stage_mode="k1_pre" if skip_o_proj else "full",
+            gate_rows=hidden_states.shape[0],
         )
         if n < hidden_states.shape[0]:
             out[n:].zero_()
@@ -667,14 +732,18 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         m: GDNAttentionMetadata,
         projected: torch.Tensor,
         core_attn_out: torch.Tensor,
+        num_leading: int | None = None,
     ) -> bool:
-        """Run the decode monokernel; False leaves the batch to the production path."""
-        if m.num_prefills != 0:
+        """Run the decode monokernel; False leaves the batch to the production path.
+
+        num_leading: only these leading draft rows, of a batch with other rows.
+        """
+        if num_leading is None and m.num_prefills != 0:
             return False
         conv_state, recurrent_state = self.kv_cache
         if not is_conv_state_dim_first():
             conv_state = conv_state.transpose(-1, -2)
-        n = m.num_actual_tokens
+        n = m.num_actual_tokens if num_leading is None else num_leading
         spec = m.spec_sequence_masks is not None
         if (
             n <= 0
@@ -764,7 +833,10 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             ):
                 return False
             rec, rec_rows = r, rr
-        self._kda_mono.kda_mono_core(
+        core = (
+            self._kda_mixed if num_leading is not None else self._kda_mono.kda_mono_core
+        )
+        args = (
             projected[:n],
             self.f_b_proj.weight,
             self.A_log,
@@ -785,6 +857,13 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             rec,
             rec_rows,
         )
+        # The HIP kernel adds the products of a gate as f_b_proj does at this row count
+        by_hip = num_leading is not None or self._kda_mono_is_hip
+        rows = {"gate_rows": projected.shape[0]} if by_hip else {}
+        try:
+            core(*args, **rows)
+        except _NotCovered:
+            return False
         return True
 
     @eager_break_during_capture
@@ -982,7 +1061,20 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         # ---------- spec-decode multi-query path ----------
         core_attn_out_spec = None
         fuse_norm = False
-        if spec_sequence_masks is not None:
+        # Leading draft rows that the HIP kernel finished, output norm included
+        num_done = 0
+        if (
+            self._kda_mixed is not None
+            and spec_sequence_masks is not None
+            and num_spec_tokens
+            and m.num_prefills > 0
+            and self._fused_qkv_conv_fn is not None
+            and self.kda_prefill_backend == "gluon"
+            and self._forward_mono(m, projected, core_attn_out, num_spec_tokens)
+        ):
+            num_done = num_spec_tokens
+            core_attn_out_spec = core_attn_out[:, :num_done]
+        elif spec_sequence_masks is not None:
             assert spec_state_indices_tensor is not None
             assert spec_query_start_loc is not None
             spec_conv_indices = spec_state_indices_tensor[:, 0][: m.num_spec_decodes]
@@ -1089,11 +1181,14 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             if m.num_prefills > 0:
                 if self._fused_qkv_conv_fn is not None:
                     # One launch (fused qkv) instead of 3
+                    prefill_conv_state = conv_state
+                    if KDA_CONV_WITH_DRAFTS:
+                        prefill_conv_state = conv_state[..., : self.conv_size - 1]
                     q_ns, k_ns, v_ns = self._fused_qkv_conv_fn(
                         mixed_qkv_ns.transpose(0, 1),
                         conv_weights,
                         None,
-                        conv_state,
+                        prefill_conv_state,
                         non_spec_query_start_loc,
                         self.local_projection_size,
                         self.local_projection_size,
@@ -1316,7 +1411,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             assert core_attn_out_spec is not None
         if not fuse_norm:
             core_attn_out.copy_(self.o_norm(core_attn_out, g2))
-        elif num_unfused:
+        elif num_unfused > num_done:
             # FlashKDA normed the prefill rows; norm the spec and peeled decodes.
             core_attn_out[:, :num_unfused] = self.o_norm(
                 core_attn_out[:, :num_unfused].clone(), g2[:num_unfused].unsqueeze(0)

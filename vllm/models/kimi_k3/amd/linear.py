@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 from collections.abc import Iterable
 from typing import Any, cast
 
@@ -98,6 +99,8 @@ from vllm.v1.worker.workspace import (
 # TP4 K2 wins through the 48-row bucket. Keep the 64-row fallback.
 # Share the tested limit between the warmup and both dispatch sites.
 _STAGEB_K2_MAX_ROWS = 48
+# True: the captured hidden states of the draft model are kept without a copy.
+AUX_WITHOUT_COPY = os.environ.get("VLLM_ROCM_K3_AUX_WITHOUT_COPY", "0") == "1"
 
 # DSA indexer weight rename mapping. Specific rules must come before the
 # generic ".self_attn.indexer." rule: the loop breaks on the first match.
@@ -1742,6 +1745,16 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
             # attn-res `residual` is a block-state bank, not an additive
             # residual; None makes the mixin capture the prefix sum directly.
             residual = None
+            if AUX_WITHOUT_COPY and layer_idx > self.start_layer:
+                # Behind a layer every caller passes a sum or a gather made for this
+                # call, so there is no other holder that could write into it. The
+                # input of the first layer is still copied.
+                if (
+                    layer_idx >= self._aux_first_local_layer
+                    and layer_idx in self.aux_hidden_state_layers
+                ):
+                    aux_hidden_states.append(hidden_states)
+                return aux_hidden_states
         return super()._maybe_add_hidden_state(
             aux_hidden_states, layer_idx, hidden_states, residual
         )

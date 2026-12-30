@@ -26,6 +26,7 @@ from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
 from vllm.v1.worker.gpu.block_table import BlockTables
+from vllm.v1.worker.gpu.fused_inputs import FusedStepInputs
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
@@ -39,6 +40,15 @@ from vllm.v1.worker.mamba_utils import (
 )
 from vllm.v1.worker.replayssm_utils import assign_replayssm_decode_planners
 from vllm.v1.worker.utils import AttentionGroup
+
+
+# Builders that take `num_accepted_tokens`.
+_ACCEPTED_TOKEN_BUILDERS = (
+    Mamba2AttentionMetadataBuilder,
+    GDNAttentionMetadataBuilder,
+    ShortConvAttentionMetadataBuilder,
+    PleShortConvAttentionMetadataBuilder,
+)
 
 
 @dataclass
@@ -63,15 +73,7 @@ class MambaHybridAttnMetadata(ModelSpecificAttnMetadata):
     def get_extra_attn_kwargs(
         self, attn_metadata_builder: Any, num_reqs: int
     ) -> dict[str, Any]:
-        if not isinstance(
-            attn_metadata_builder,
-            (
-                Mamba2AttentionMetadataBuilder,
-                GDNAttentionMetadataBuilder,
-                ShortConvAttentionMetadataBuilder,
-                PleShortConvAttentionMetadataBuilder,
-            ),
-        ):
+        if not isinstance(attn_metadata_builder, _ACCEPTED_TOKEN_BUILDERS):
             return {}
         return {
             "num_accepted_tokens": None
@@ -116,6 +118,14 @@ class MambaHybridModelState(DefaultModelState):
         self._mamba_num_accepted_tokens_batch = (
             torch.ones(self.max_num_reqs, dtype=torch.int32, device=self.device)
             if self.prefix_caching and vllm_config.num_speculative_tokens > 0
+            else None
+        )
+        self._fused_inputs = (
+            FusedStepInputs()
+            if (getattr(vllm_config, "additional_config", None) or {}).get(
+                "fused_step_inputs"
+            )
+            and self.prefix_caching
             else None
         )
         self._use_replayssm_trackers = vllm_config.use_replayssm_trackers
@@ -263,6 +273,97 @@ class MambaHybridModelState(DefaultModelState):
         ubatch_idx: int = 0,
         model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
     ) -> dict[str, Any]:
+        if self._fused_inputs is not None and not for_capture:
+            with self._fused_inputs.step() as fused:
+                return self._prepare_attn(
+                    input_batch,
+                    cudagraph_mode,
+                    block_tables,
+                    slot_mappings,
+                    attn_groups,
+                    kv_cache_config,
+                    for_capture,
+                    ubatch_idx,
+                    model_specific_attn_metadata,
+                    fused,
+                )
+        return self._prepare_attn(
+            input_batch,
+            cudagraph_mode,
+            block_tables,
+            slot_mappings,
+            attn_groups,
+            kv_cache_config,
+            for_capture,
+            ubatch_idx,
+            model_specific_attn_metadata,
+        )
+
+    def _plan_fused_kda(
+        self,
+        fused: FusedStepInputs,
+        input_batch: InputBatch,
+        attn_groups: list[list[AttentionGroup]],
+        draft_tokens: torch.Tensor,
+        query_start_loc_cpu: torch.Tensor,
+        num_reqs: int,
+    ) -> bool:
+        """Register all KDA groups for one launch. It also writes the shared
+        accepted-token and request rows, so no other builder may read them."""
+        ctx = self._mamba_ctx
+        if (
+            ctx is None
+            or ctx.aligned_state_indices is None
+            or self._kda_request_indices is None
+            or self._mamba_num_accepted_tokens_batch is None
+        ):
+            return False
+        by_group = [
+            group.get_metadata_builder(0)
+            for group_id in ctx.mamba_group_ids
+            for group in attn_groups[group_id]
+        ]
+        readers = [
+            builder
+            for group_list in attn_groups
+            for group in group_list
+            if isinstance(
+                builder := group.get_metadata_builder(0), _ACCEPTED_TOKEN_BUILDERS
+            )
+        ]
+        if (
+            len(by_group) != len(ctx.mamba_group_ids)
+            or {id(b) for b in by_group} != {id(b) for b in readers}
+            or not all(hasattr(b, "_fused_spec_graph") for b in by_group)
+        ):
+            return False
+        return fused.plan_kda(
+            by_group,
+            draft_tokens,
+            query_start_loc_cpu,
+            num_reqs,
+            input_batch.num_reqs,
+            aligned=ctx.aligned_state_indices,
+            query_start_loc=input_batch.query_start_loc,
+            idx_mapping=input_batch.idx_mapping,
+            accepted_by_request=self.num_accepted_tokens_gpu,
+            accepted_batch=self._mamba_num_accepted_tokens_batch,
+            request_indices=self._kda_request_indices,
+        )
+
+    def _prepare_attn(
+        self,
+        input_batch: InputBatch,
+        cudagraph_mode: CUDAGraphMode,
+        block_tables: tuple[torch.Tensor, ...],
+        slot_mappings: torch.Tensor,
+        attn_groups: list[list[AttentionGroup]],
+        kv_cache_config: KVCacheConfig,
+        for_capture: bool,
+        ubatch_idx: int,
+        model_specific_attn_metadata: ModelSpecificAttnMetadata | None,
+        fused: FusedStepInputs | None = None,
+    ) -> dict[str, Any]:
         assert ubatch_idx == 0, "DBO is not supported"
         assert model_specific_attn_metadata is None
         if cudagraph_mode == CUDAGraphMode.FULL:
@@ -296,17 +397,8 @@ class MambaHybridModelState(DefaultModelState):
         # compute them during actual (non-capture) forward execution.
         num_accepted_tokens = None
         num_decode_draft_tokens_cpu = None
+        fused_kda = False
         if not for_capture and self.vllm_config.num_speculative_tokens > 0:
-            accepted_batch = self._mamba_num_accepted_tokens_batch
-            if accepted_batch is None:
-                num_accepted_tokens = self.num_accepted_tokens_gpu.new_ones(num_reqs)
-            else:
-                num_accepted_tokens = accepted_batch[:num_reqs]
-                num_accepted_tokens[input_batch.num_reqs :].fill_(1)
-            num_accepted_tokens[: input_batch.num_reqs] = self.num_accepted_tokens_gpu[
-                input_batch.idx_mapping
-            ]
-
             # GDN uses >= 0 to select spec-decode rows, so non-decode rows
             # need the -1 sentinel. Decode rows without drafts stay spec rows:
             # only that path applies the previous step's accepted offset.
@@ -330,6 +422,26 @@ class MambaHybridModelState(DefaultModelState):
             )
             num_decode_draft_tokens_cpu = torch.from_numpy(num_decode_draft_tokens_np)
 
+            fused_kda = fused is not None and self._plan_fused_kda(
+                fused,
+                input_batch,
+                attn_groups,
+                num_decode_draft_tokens_cpu,
+                query_start_loc_cpu,
+                num_reqs,
+            )
+            accepted_batch = self._mamba_num_accepted_tokens_batch
+            if accepted_batch is None:
+                num_accepted_tokens = self.num_accepted_tokens_gpu.new_ones(num_reqs)
+            else:
+                num_accepted_tokens = accepted_batch[:num_reqs]
+            if not fused_kda:
+                if accepted_batch is not None:
+                    num_accepted_tokens[input_batch.num_reqs :].fill_(1)
+                num_accepted_tokens[: input_batch.num_reqs] = (
+                    self.num_accepted_tokens_gpu[input_batch.idx_mapping]
+                )
+
         kda_record_builders = []
         if self._kda_request_indices is not None:
             builders = [
@@ -346,8 +458,9 @@ class MambaHybridModelState(DefaultModelState):
             request_indices = None
             if not for_capture:
                 request_indices = self._kda_request_indices[:num_reqs]
-                request_indices[: input_batch.num_reqs] = input_batch.idx_mapping
-                request_indices[input_batch.num_reqs :].fill_(0)
+                if not fused_kda:
+                    request_indices[: input_batch.num_reqs] = input_batch.idx_mapping
+                    request_indices[input_batch.num_reqs :].fill_(0)
             for builder in kda_record_builders:
                 builder.kda_request_indices = request_indices
 

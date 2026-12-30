@@ -4,7 +4,8 @@
 
 causal_conv1d_split_qkv has the call, the result bits and the state update of the
 installed causal_conv1d_split_qkv_triton_tile_fn. The HIP kernel does steps of
-MIN_TOKENS tokens or more in the layout of Kimi K3.1: BF16, width 4, SiLU, and for
+MIN_TOKENS tokens or more in the layout of Kimi K3.1: BF16 with a BF16 or FP32
+weight, width 4, SiLU, and for
 q, k and v each 128 contiguous channels per head, with 24 heads per rank (TP4) or 12
 (TP8). The installed function does the rest.
 """
@@ -33,7 +34,7 @@ class _Args(ctypes.Structure):
         *((n, ctypes.c_int64) for n in ("x_stride", "seq_stride", "dim_stride")),
         *((n, ctypes.c_int64) for n in ("tok_stride", "index_stride")),
         *((n, ctypes.c_int32) for n in ("seqs", "tokens", "pad_slot_id")),
-        *((n, ctypes.c_int32) for n in ("k_dim", "v_dim", "rows")),
+        *((n, ctypes.c_int32) for n in ("k_dim", "v_dim", "rows", "fp32_weight")),
     ]
 
 
@@ -80,7 +81,9 @@ def _fits(x, weight, bias, states, starts, k_dim, v_dim, indices, init, act, pad
     seqs, tokens = starts.numel() - 1, x.shape[1]
     if seqs < 1 or not MIN_TOKENS[k_dim] <= tokens < 1 << 20:
         return False
-    if not all(_plain(t, torch.bfloat16, x.device) for t in (x, weight, states)):
+    if not all(_plain(t, torch.bfloat16, x.device) for t in (x, states)):
+        return False
+    if not any(_plain(weight, t, x.device) for t in (torch.bfloat16, torch.float32)):
         return False
     if not _plain(starts, torch.int32, x.device) or not starts.is_contiguous():
         return False
@@ -192,6 +195,7 @@ def causal_conv1d_split_qkv(
         k_dim,
         k_dim,
         rows,
+        weight.dtype == torch.float32,
     )
     # One group per tile and part. More only for the first rows of many sequences.
     groups = max(3 * -(-tokens // rows), min(3 * seqs, 256))

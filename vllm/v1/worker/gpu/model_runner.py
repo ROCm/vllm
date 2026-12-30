@@ -18,12 +18,13 @@ instead of embedding feature-specific logic directly.
 
 import functools
 import gc
+import os
 import time
 from collections.abc import Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from copy import deepcopy
 from dataclasses import replace
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
 import torch
@@ -206,6 +207,9 @@ from vllm.v1.worker.utils import (
 )
 from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
 
+if TYPE_CHECKING:
+    from vllm.models.kimi_k3.amd.monokernel_faults import MonoKernelFaults
+
 logger = init_logger(__name__)
 
 
@@ -280,6 +284,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.check_ep_fault = False
         if self.dp_size > 1 and self.model_config.is_moe:
             self.check_ep_fault = get_ep_all2all_manager().support_fault_tolerance
+        # Fault words of the decode kernels, set in load_model().
+        self.monokernel_faults: MonoKernelFaults | None = None
 
         # Decode context parallelism.
         self.dcp_size = self.parallel_config.decode_context_parallel_size
@@ -602,8 +608,27 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         get_offloader().post_init()
 
+        if self.monokernel_faults is None and self.is_last_pp_rank:
+            self.monokernel_faults = self._create_monokernel_faults()
+
         if self.compilation_config.mode == CompilationMode.STOCK_TORCH_COMPILE:
             compile_model_with_stock_torch(self.model, self.vllm_config)
+
+    def _create_monokernel_faults(self) -> "MonoKernelFaults | None":
+        kernel_config = self.vllm_config.kernel_config
+        if not (
+            kernel_config.rocm_kda_decode_monokernel
+            or kernel_config.rocm_latent_moe_monokernel
+            or kernel_config.rocm_dsa_decode_monokernel
+            or kernel_config.rocm_dspark_draft_monokernel
+            or "vup_exchange" in os.environ.get("VLLM_K31_HIP_KERNELS", "")
+        ):
+            return None
+        from vllm.models.kimi_k3.amd.monokernel_faults import MonoKernelFaults
+
+        return MonoKernelFaults.create(
+            self.vllm_config, self.device, self.get_draft_model
+        )
 
     @property
     def dp_size(self) -> int:
@@ -2392,6 +2417,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_drafted_tokens_per_req=num_drafted_tokens_per_req,
             num_verified_tokens_per_req=num_verified_tokens_per_req,
             take_kv_transfer_results=self.kv_connector.transfer_results_taker(),
+            monokernel_faults=self.monokernel_faults,
         )
 
         # Collect KV transfer results now; finalize saves after the drafter runs.

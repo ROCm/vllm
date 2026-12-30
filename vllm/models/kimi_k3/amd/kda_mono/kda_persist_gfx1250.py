@@ -63,6 +63,9 @@ LDS_PAD = 8
 # Tunable dispatch flags (for controlled Phase-2 ablation & production locking)
 _ENABLE_K1_PER_HEAD_BAR = True
 _K1_PER_HEAD_MAX_M = 16
+# 1: graphs of 33 to 64 rows sum the gate f_a x f_b in the order of AITER's f_b product
+# (pieces 0+2 and 1+3), so ties round to the same side.
+KDA_GATE_PAIRS = int(os.environ.get("VLLM_ROCM_KDA_PERSIST_GATE_PAIRS", "0"))
 _REC_WAVES = 8  # recurrence waves for one or two draft sequences
 _FORCE_NUM_WARPS: int | None = None
 CPOL_NT = 0x01  # th:TH_LOAD_NT / th:TH_STORE_NT (stream without evicting L2)
@@ -757,6 +760,7 @@ class KdaPersistKey:
     stage_mode: str = "full"  # "full" | "k1_pre" | "k2a_oproj"
     num_warps: int = 8  # 8 (256T) or 16 (512T, k1_pre M<=16 only)
     per_head_bar: bool = False  # k1_pre M<=16 only (see run_kda_persist)
+    gate_pairs: bool = False  # two gate sums (see KDA_GATE_PAIRS)
 
 
 def select_num_warps(
@@ -2330,6 +2334,9 @@ def _emit_kda_core_stage(
 
                 acc0_t = _rmem_vec(fx.full(8, 0.0, fx.Float32), 8, fx.Float32)
                 acc1_t = _rmem_vec(fx.full(8, 0.0, fx.Float32), 8, fx.Float32)
+                if const_expr(key.gate_pairs):
+                    odd0_t = _rmem_vec(fx.full(8, 0.0, fx.Float32), 8, fx.Float32)
+                    odd1_t = _rmem_vec(fx.full(8, 0.0, fx.Float32), 8, fx.Float32)
                 for j in range_constexpr(4):
                     jo = fx.Int32(j * 32)
                     w00 = fx.ptr_load(
@@ -2361,11 +2368,18 @@ def _emit_kda_core_stage(
                     wb1_t = _rmem_vec(
                         w10.shuffle(w11, list(range(16))), 16, fx.BFloat16
                     )
-                    fx.gemm(wmma_atom, acc0_t, fa_t, wb0_t, acc0_t)
-                    fx.gemm(wmma_atom, acc1_t, fa_t, wb1_t, acc1_t)
+                    if const_expr(key.gate_pairs and j % 2 == 1):
+                        fx.gemm(wmma_atom, odd0_t, fa_t, wb0_t, odd0_t)
+                        fx.gemm(wmma_atom, odd1_t, fa_t, wb1_t, odd1_t)
+                    else:
+                        fx.gemm(wmma_atom, acc0_t, fa_t, wb0_t, acc0_t)
+                        fx.gemm(wmma_atom, acc1_t, fa_t, wb1_t, acc1_t)
 
                 acc0_v = fx.Vector(acc0_t.load())
                 acc1_v = fx.Vector(acc1_t.load())
+                if const_expr(key.gate_pairs):
+                    acc0_v = acc0_v + fx.Vector(odd0_t.load())
+                    acc1_v = acc1_v + fx.Vector(odd1_t.load())
                 if lane_h == 0:
                     exp_a = hw_exp2(alog_val * fx.Float32(LOG2E))
                     neg_ea_l2 = exp_a * fx.Float32(-LOG2E)
@@ -3738,6 +3752,7 @@ def _build_kernel(key: KdaPersistKey):
         f"kda_persist_{key.stage_mode}_m{key.m_bucket}_v{key.nvch}"
         f"_w{nwarps}_ph{int(use_per_head_bar)}"
         f"_st{int(key.single_tok)}_cu{int(key.cache_updates)}_ext{int(key.external_records)}"
+        + ("_gp" if key.gate_pairs else "")
     )
 
     @flyc.kernel(name=kname, known_block_size=[block_threads, 1, 1])
@@ -4255,6 +4270,7 @@ def run_kda_persist(
     replay_records: torch.Tensor | None = None,
     replay_record_rows: torch.Tensor | None = None,
     stage_mode: str = "full",
+    gate_rows: int | None = None,
 ) -> torch.Tensor:
     """Launch the persistent single-launch FlyDSL KDA monokernel (or K1 / K2a stage)."""
     device = x.device
@@ -4417,6 +4433,10 @@ def run_kda_persist(
         stage_mode=stage_mode,
         num_warps=nwarps,
         per_head_bar=per_head_bar,
+        # gate_rows: rows of the whole graph with padding, the row count AITER's f_b product sees
+        gate_pairs=bool(KDA_GATE_PAIRS)
+        and stage_mode != "k2a_oproj"
+        and 33 <= (gate_rows or M) <= 64,
     )
     compiled, _ = compile_kda_persist(key, device)
 

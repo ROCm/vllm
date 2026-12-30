@@ -40,6 +40,7 @@ from vllm.v1.kv_cache_interface import (
     create_kv_cache_views,
     get_block_table_width,
 )
+from vllm.v1.worker.gpu import fused_inputs
 
 logger = init_logger(__name__)
 
@@ -363,6 +364,19 @@ class AttentionGroup:
     ) -> CommonAttentionMetadata:
         if self.kernel_block_size is None:
             return common_attn_metadata
+        fused = fused_inputs.current()
+        if fused is not None:
+            assert self.kernel_block_table is not None
+            rows, cols = common_attn_metadata.block_table_tensor.shape
+            cols *= self.kv_cache_spec.block_size // self.kernel_block_size
+            kernel_table = self.kernel_block_table[ubatch_idx, :rows, :cols]
+            if fused.defer_block_table(
+                self,
+                common_attn_metadata,
+                kernel_table,
+                self.get_metadata_builder(ubatch_idx),
+            ):
+                return replace(common_attn_metadata, block_table_tensor=kernel_table)
         return replace(
             common_attn_metadata,
             block_table_tensor=self.map_to_kernel_block_table(

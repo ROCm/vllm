@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar, cast
 
@@ -52,6 +53,7 @@ from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
     rocm_sparse_decode_bf16_num_splits,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayout
+from vllm.v1.worker.gpu import fused_inputs
 from vllm.v1.worker.workspace import current_workspace_manager
 
 if TYPE_CHECKING:
@@ -98,6 +100,11 @@ def _pack_valid_rows(
 
 
 _PACK_PLANS = LaunchPlans(_pack_valid_rows)
+
+
+# True: the index filter of a DCP prefill step already writes each row's valid slots
+# to its front and counts them, so the packing needs no second count. Same CSR.
+PACK_IN_FILTER = os.environ.get("VLLM_ROCM_DCP_PACK_IN_FILTER", "0") == "1"
 
 
 def _compact_dcp_indices(
@@ -943,6 +950,22 @@ class ROCMAiterMLASparseMetadataBuilder(
         )
         return min(ideal_splits, self._num_compute_units)
 
+    def _build_req_id_per_token(
+        self, common_attn_metadata: CommonAttentionMetadata
+    ) -> torch.Tensor:
+        fused = fused_inputs.current()
+        self._req_id_deferred = fused is not None and fused.defer_req_id(
+            common_attn_metadata, self.req_id_per_token_buffer, self._prev_req_extent
+        )
+        if not self._req_id_deferred:
+            return super()._build_req_id_per_token(common_attn_metadata)
+        num_tokens = common_attn_metadata.num_actual_tokens
+        if common_attn_metadata._token_to_req_indices_cache is None:
+            common_attn_metadata._token_to_req_indices_cache = (
+                self.req_id_per_token_buffer[:num_tokens]
+            )
+        return self.req_id_per_token_buffer[:num_tokens]
+
     def build(
         self,
         common_prefix_len: int,
@@ -972,7 +995,7 @@ class ROCMAiterMLASparseMetadataBuilder(
         # defined by paged_kv_indptr).
         new_req_extent = int(req_id_per_token.shape[0])
         new_indices_extent = num_tokens * self.topk_tokens
-        if self._prev_req_extent > new_req_extent:
+        if self._prev_req_extent > new_req_extent and not self._req_id_deferred:
             self.req_id_per_token_buffer[new_req_extent : self._prev_req_extent].fill_(
                 0
             )
@@ -984,9 +1007,10 @@ class ROCMAiterMLASparseMetadataBuilder(
             )
         self._prev_req_extent = new_req_extent
         self._prev_indices_extent = new_indices_extent
-        self.req_id_per_token_buffer[:new_req_extent].copy_(
-            np_to_pinned_tensor(req_id_per_token), non_blocking=True
-        )
+        if not self._req_id_deferred:
+            self.req_id_per_token_buffer[:new_req_extent].copy_(
+                np_to_pinned_tensor(req_id_per_token), non_blocking=True
+            )
         if not dcp:
             query_start_loc = common_attn_metadata.query_start_loc[: num_reqs + 1]
             seq_lens = common_attn_metadata.seq_lens[:num_reqs]
@@ -1825,6 +1849,20 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                 )
                 compact = True
             else:
+                # k3_640 compacts prefill rows too: its kernel gathers a -1 slot from
+                # the last cache row, unmapped while an extensible cache is partial.
+                compact = (
+                    self.kv_cache_dtype == "fp8_k3_mla_640"
+                    or attn_metadata.num_prefills == 0
+                )
+                # wider rows have several tiles, which do not keep the slot order
+                pack_in_filter = (
+                    PACK_IN_FILTER
+                    and compact
+                    and attn_metadata.num_prefills > 0
+                    and attn_metadata.topk_tokens in (512, 1024, 2048, 4096)
+                )
+                counts = None
                 indices = triton_filter_and_convert_dcp_index(
                     attn_metadata.req_id_per_token[:num_actual_toks],
                     attn_metadata.block_table,
@@ -1835,16 +1873,15 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                     BLOCK_SIZE=attn_metadata.block_size,
                     BLOCK_STRIDE_ROWS=block_stride_rows,
                     NUM_TOPK_TOKENS=attn_metadata.topk_tokens,
-                    compact_valid_to_front=False,
+                    return_valid_counts=pack_in_filter,
+                    compact_valid_to_front=pack_in_filter,
                 )
-                # k3_640 compacts prefill rows too: its kernel gathers a -1 slot from
-                # the last cache row, unmapped while an extensible cache is partial.
-                compact = (
-                    self.kv_cache_dtype == "fp8_k3_mla_640"
-                    or attn_metadata.num_prefills == 0
-                )
+                if pack_in_filter:
+                    indices, counts = indices
                 if compact:
-                    indptr, packed = _compact_dcp_indices(cast(torch.Tensor, indices))
+                    indptr, packed = _compact_dcp_indices(
+                        cast(torch.Tensor, indices), counts
+                    )
                 else:
                     indptr = (
                         torch.arange(

@@ -16,7 +16,8 @@ between workgroups. The workgroups that write and read the values of a head run 
 XCC b % 8), so a reader finds them in its L2. That is only speed: every fourth read of a wait goes past the L2.
 """
 
-from dataclasses import dataclass
+import os
+from dataclasses import dataclass, replace
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -94,6 +95,12 @@ P_K, P_Q, KD, QD, FIRST, FA, SUM_K, SUM_Q, SUM_O, G_K, G_Q = (
 )
 
 
+# Requests with at most 6 slots (up to 5 draft tokens) use a build that computes 6 tokens instead of 8 and asks
+# for f_a together with K. Same results, no other flag or wait. VLLM_ROCM_KDA_FLOW_SHORT=1 switches it on.
+SHORT_TOKENS = 6
+SHORT_REQUESTS = os.environ.get("VLLM_ROCM_KDA_FLOW_SHORT", "0") == "1"
+
+
 @dataclass(frozen=True)
 class FlowShape:
     """Row bucket. A tile holds `units` blocks of 16 columns x `el` elements of K. A wave multiplies wu blocks of
@@ -107,6 +114,7 @@ class FlowShape:
     we: int
     wb: int
     slots: int = 6  # tiles in the LDS ring
+    toks: int = MAXT  # tokens per request that are computed; the layout of all buffers stays that for MAXT
 
     @property
     def parts(self):
@@ -290,7 +298,7 @@ def rmem(v, n, ty):
 
 
 def _build(sh: FlowShape, stamps: bool = False):
-    R, NT, seqs = sh.rows, sh.tasks, sh.seqs
+    R, NT, seqs, TOK = sh.rows, sh.tasks, sh.seqs, sh.toks
     WFB_STRIDE = HD + LDS_PAD
 
     @fx.struct
@@ -327,7 +335,11 @@ def _build(sh: FlowShape, stamps: bool = False):
     class TagLds:
         tag: fx.Array[fx.Int32, 4, 16]
 
-    name = f"kda_flow_r{R}" + ("_stamps" if stamps else "")
+    name = (
+        f"kda_flow_r{R}"
+        + ("" if TOK == MAXT else f"_t{TOK}")
+        + ("_stamps" if stamps else "")
+    )
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def kernel(
@@ -502,11 +514,12 @@ def _build(sh: FlowShape, stamps: bool = False):
             return [v.bitcast(fx.Float32) for v in vals]
 
         @traced
-        def poll_far(spots, tag):
+        def poll_far(spots, tag, got=None):
             """The same for pairs from all XCCs. A look goes to memory and takes about 2 us beside the weight stream, so two
-            of them are on their way in turns."""
-            a = read_pairs(spots, CPOL_DEV)
-            rocdl.s_sleep(16)
+            of them are on their way in turns. `got`: a first read that was issued some time ago."""
+            a = read_pairs(spots, CPOL_DEV) if got is None else got
+            if const_expr(got is None):
+                rocdl.s_sleep(16)
             b = read_pairs(spots, CPOL_DEV)
             vals, stale = fresh(a, tag)
             timed_out, t0, spin = fx.Int32(0), fx.Int64(0), fx.Int32(0)
@@ -1006,9 +1019,9 @@ def _build(sh: FlowShape, stamps: bool = False):
         def _project(S, j, kind):
             """State rows x decayed k or q of all tokens. A lane stores one of the 32 sums of two tokens."""
             step = (
-                4 if NT == 1 else 2
+                4 if NT == 1 and TOK == MAXT else 2
             )  # tokens at a time, as many as the registers next to the states can hold
-            for first in range(0, MAXT, step):
+            for first in range(0, TOK, step):
                 p = [
                     lds_v4(core.p.ptr, ((j * 2 + kind) * MAXT + first + t) * HD + k0)
                     for t in range(step)
@@ -1053,7 +1066,7 @@ def _build(sh: FlowShape, stamps: bool = False):
             """Pairs of a column for the tokens of a request (or the lane's token), part 0."""
             bos, n = meta[1], meta[2]
             rows = (
-                [bos + fx.min(fx.Int32(t), n - 1) for t in range(MAXT)]
+                [bos + fx.min(fx.Int32(t), n - 1) for t in range(TOK)]
                 if token is None
                 else [bos + token]
             )
@@ -1078,9 +1091,9 @@ def _build(sh: FlowShape, stamps: bool = False):
         def _conv(x, old, w):
             """Causal convolution over the tokens and SiLU for the lane's channel."""
             hist = [fx.Float32(v) for v in old] + x
-            acc = [hist[t] * w[0] for t in range(MAXT)]
+            acc = [hist[t] * w[0] for t in range(TOK)]
             for i in range_constexpr(1, CONV_W):
-                acc = [hw_fma(hist[t + i], w[i], acc[t]) for t in range(MAXT)]
+                acc = [hw_fma(hist[t + i], w[i], acc[t]) for t in range(TOK)]
             return [a * hw_sigmoid(a) for a in acc]
 
         def _store_history(old, x, meta, head):
@@ -1090,7 +1103,7 @@ def _build(sh: FlowShape, stamps: bool = False):
                 (fx.Int32(i) < meta[2] + 2).select(
                     at + i * i32_stride_cs_pos, fx.Int32(NOWHERE)
                 )
-                for i in range(MAXT + 2)
+                for i in range(TOK + 2)
             ]
             vals = [
                 [
@@ -1100,7 +1113,7 @@ def _build(sh: FlowShape, stamps: bool = False):
                 for k in range(3)
             ]
             for k in range_constexpr(3):
-                for i in range_constexpr(MAXT + 2):
+                for i in range_constexpr(TOK + 2):
                     bo.buffer_store(
                         vals[k][i],
                         buf,
@@ -1110,7 +1123,7 @@ def _build(sh: FlowShape, stamps: bool = False):
 
         def _put_lengths(y, j, stage):
             """Sums of squares over the channels of this wave, for every token."""
-            s = lane_sums([[v * v for v in y]])[0]
+            s = lane_sums([[v * v for v in y] + [fx.Float32(0.0)] * (MAXT - TOK)])[0]
             fx.ptr_store(
                 s,
                 core.ss.ptr
@@ -1129,19 +1142,28 @@ def _build(sh: FlowShape, stamps: bool = False):
             return [
                 (got[t // 4][0][t % 4] + got[t // 4][1][t % 4])
                 + (got[t // 4][2][t % 4] + got[t // 4][3][t % 4])
-                for t in range(MAXT)
+                for t in range(TOK)
             ]
 
         def _couple(j, kind, stage):
             """g[t][i] = sum over the channels of k_i * a_(i+1) * .. * a_t * y_t for i <= t: what the update of token i
             adds to the product of the state with y after token t. Each wave takes two tokens."""
             await_flags(P_K + kind, 8 + 4 * j, 4)
-            r = [lds_v4(core.r.ptr, (j * MAXT + i) * HD + k0) for i in range(MAXT)]
+            r = [lds_v4(core.r.ptr, (j * MAXT + i) * HD + k0) for i in range(TOK)]
             y = [
                 lds_v4(core.p.ptr, ((j * 2 + kind) * MAXT + wave % 4 + 4 * s) * HD + k0)
                 for s in range(2)
             ]
-            s = lane_sums([[dot4(v, u) for u in y for v in r]])[0]
+            s = lane_sums(
+                [
+                    [
+                        v
+                        for u in y
+                        for v in [dot4(v, u) for v in r]
+                        + [fx.Float32(0.0)] * (MAXT - TOK)
+                    ]
+                ]
+            )[0]
             at = (
                 (j * 2 + kind) * MAXT + wave % 4 + (lane // 16) * 4
             ) * MAXT + lane // 2 % MAXT
@@ -1168,9 +1190,7 @@ def _build(sh: FlowShape, stamps: bool = False):
             slope = hw_exp2(alog * fx.Float32(LOG2E)) * fx.Float32(-LOG2E)
             bound = f32_lower_bound * fx.Float32(LOG2E)
             # Both halves of the lanes hold the 8 tokens, the upper half takes the second block.
-            x = [
-                bf16_round((h == 0).select(low[t], high[t])) + dtb for t in range(MAXT)
-            ]
+            x = [bf16_round((h == 0).select(low[t], high[t])) + dtb for t in range(TOK)]
             return [
                 hw_exp2(bound * hw_rcp(fx.Float32(1.0) + hw_exp2(v * slope))) for v in x
             ]
@@ -1227,7 +1247,7 @@ def _build(sh: FlowShape, stamps: bool = False):
             if meta[0] != 0:
                 _tokens(meta, head, j, w, old, dtb, alog, nw)
             else:
-                _store_rows([fx.Float32(0.0).to(fx.BFloat16)] * MAXT, meta, head)
+                _store_rows([fx.Float32(0.0).to(fx.BFloat16)] * TOK, meta, head)
 
         @traced
         def _tokens(meta, head, j, w, old, dtb, alog, nw):
@@ -1250,30 +1270,34 @@ def _build(sh: FlowShape, stamps: bool = False):
             looks = [_first_look(meta, fx.Int32(rnd), unit, col) for rnd in range(4)]
             early = read_pairs(looks[0], CPOL_SE, 1)
             poll(looks[0], tag, early, 1)
-            k_in = _sums(poll(k_at, tag, read_pairs(k_at, CPOL_SE)))
+            near = read_pairs(k_at, CPOL_SE)
+            far = (
+                read_pairs(a_at, CPOL_DEV) if TOK < MAXT else None
+            )  # behind K: loads are counted in order
+            k_in = _sums(poll(k_at, tag, near))
             stamp(9, 8)
             k = _conv(k_in, old[1], w[1])
 
             # f_a and beta, decays and their running products
-            y = _sums(poll_far(a_at, tag))
-            fa = [v.to(fx.BFloat16) for v in y[:MAXT]]
-            for t in range_constexpr(MAXT):
+            y = _sums(poll_far(a_at, tag, far))
+            fa = [v.to(fx.BFloat16) for v in y[:TOK]]
+            for t in range_constexpr(TOK):
                 fx.ptr_store(fa[t], core.fa.ptr + ((j * MAXT + t) * WFB_STRIDE + chan))
-            fx.ptr_store(hw_sigmoid(y[MAXT]), core.beta.ptr + (j * MAXT + lane % MAXT))
+            fx.ptr_store(hw_sigmoid(y[TOK]), core.beta.ptr + (j * MAXT + lane % MAXT))
             set_flag(FA)
             await_flags(FA, 8 + 4 * j, 4)
             stamp(8, 8)
             a = _decays(j, dtb, alog)
             acum = [a[0]]
-            for t in range_constexpr(1, MAXT):
+            for t in range_constexpr(1, TOK):
                 acum.append(acum[-1] * a[t])
 
             # Decayed k for the products with the state, k_i / (a_0 .. a_i) for the couplings
             p, r = (
-                [k[t] * acum[t] for t in range(MAXT)],
-                [k[t] * hw_rcp(acum[t]) for t in range(MAXT)],
+                [k[t] * acum[t] for t in range(TOK)],
+                [k[t] * hw_rcp(acum[t]) for t in range(TOK)],
             )
-            for t in range_constexpr(MAXT):
+            for t in range_constexpr(TOK):
                 fx.ptr_store(p[t], core.p.ptr + ((j * 2 * MAXT + t) * HD + chan))
                 fx.ptr_store(r[t], core.r.ptr + ((j * MAXT + t) * HD + chan))
             set_flag(P_K)
@@ -1286,8 +1310,8 @@ def _build(sh: FlowShape, stamps: bool = False):
             q_in = _sums(poll(q_at, tag, read_pairs(q_at, CPOL_SE)))
             stamp(11, 8)
             q = _conv(q_in, old[0], w[0])
-            p = [q[t] * acum[t] for t in range(MAXT)]
-            for t in range_constexpr(MAXT):
+            p = [q[t] * acum[t] for t in range(TOK)]
+            for t in range_constexpr(TOK):
                 fx.ptr_store(p[t], core.p.ptr + (((j * 2 + 1) * MAXT + t) * HD + chan))
             set_flag(P_Q)
             _put_lengths(q, j, SUM_Q)
@@ -1318,11 +1342,9 @@ def _build(sh: FlowShape, stamps: bool = False):
             size = _lengths(j, SUM_O)
             outs = [
                 outs[t] * hw_rsq(size[t] * fx.Float32(1.0 / HD) + f32_norm_eps) * nw
-                for t in range(MAXT)
+                for t in range(TOK)
             ]
-            _store_records(
-                a, [k[t] * scale_k[t] for t in range(MAXT)], errs, meta, head
-            )
+            _store_records(a, [k[t] * scale_k[t] for t in range(TOK)], errs, meta, head)
             _store_history(old, (q_in, k_in, v_in), meta, head)
             stamp(14, 8)
 
@@ -1330,7 +1352,7 @@ def _build(sh: FlowShape, stamps: bool = False):
             gate = _sums(poll(g_at, tag, read_pairs(g_at, CPOL_SE)))
             stamp(15, 8)
             _store_rows(
-                [(outs[t] * hw_sigmoid(gate[t])).to(fx.BFloat16) for t in range(MAXT)],
+                [(outs[t] * hw_sigmoid(gate[t])).to(fx.BFloat16) for t in range(TOK)],
                 meta,
                 head,
             )
@@ -1346,31 +1368,31 @@ def _build(sh: FlowShape, stamps: bool = False):
                         lds_v4(core.g.ptr, ((j * 2 + kind) * MAXT + t) * MAXT + 4 * i)
                         for i in range(t // 4 + 1)
                     ]
-                    for t in range(MAXT)
+                    for t in range(TOK)
                 ]
                 for kind in range(2)
             )
             x, y = (
                 [
                     fx.ptr_load(core.sp.ptr + (((j * 2 + kind) * MAXT + t) * HD + chan))
-                    for t in range(MAXT)
+                    for t in range(TOK)
                 ]
                 for kind in range(2)
             )
             beta = [lds_v4(core.beta.ptr, j * MAXT + 4 * i) for i in range(2)]
             errs = []
-            for i in range_constexpr(MAXT):
+            for i in range_constexpr(TOK):
                 errs.append((v[i] - x[i] * scale_k[i]) * beta[i // 4][i % 4])
                 e = errs[i] * scale_k[i]
                 x = [
                     hw_fma(e, g[t][i // 4][i % 4], x[t]) if t > i else x[t]
-                    for t in range(MAXT)
+                    for t in range(TOK)
                 ]
                 y = [
                     hw_fma(e, gq[t][i // 4][i % 4], y[t]) if t >= i else y[t]
-                    for t in range(MAXT)
+                    for t in range(TOK)
                 ]
-            return errs, [bf16_round(y[t] * scale_q[t]) for t in range(MAXT)]
+            return errs, [bf16_round(y[t] * scale_q[t]) for t in range(TOK)]
 
         def _store_rows(rows, meta, head):
             """Output rows of the tokens that the request has."""
@@ -1381,9 +1403,9 @@ def _build(sh: FlowShape, stamps: bool = False):
                 (fx.Int32(t) < meta[2]).select(
                     (meta[1] + t) * PROJ + head * HD + chan, fx.Int32(NOWHERE)
                 )
-                for t in range(MAXT)
+                for t in range(TOK)
             ]
-            for t in range_constexpr(MAXT):
+            for t in range_constexpr(TOK):
                 buf_copy_store(buf, place[t], rows[t], fx.BFloat16)
 
         def _store_records(a, k, errs, meta, head):
@@ -1396,7 +1418,7 @@ def _build(sh: FlowShape, stamps: bool = False):
                 fx.Int64(fx.ptrtoint(arg_rec)) + base * 4, num_records_bytes=size
             )
             place = []
-            for t in range_constexpr(1, MAXT):
+            for t in range_constexpr(1, TOK):
                 slot = uniform(
                     rocdl.readlane(
                         T.i32, as_ir_value(meta[6]), as_ir_value(fx.Int32(t))
@@ -1408,7 +1430,7 @@ def _build(sh: FlowShape, stamps: bool = False):
                 place.append(
                     keep.select((t - 1) * i32_stride_rec_tok + chan, fx.Int32(NOWHERE))
                 )
-            for t in range_constexpr(1, MAXT):
+            for t in range_constexpr(1, TOK):
                 for i, v in enumerate((a[t], k[t], errs[t])):
                     bo.buffer_store(
                         v,
@@ -1542,9 +1564,9 @@ def scratch(device: torch.device, rows: int) -> dict[str, torch.Tensor]:
     return _SCRATCH[key]
 
 
-def compiled(rows: int, stamps: bool = False):
-    if (rows, stamps) not in _COMPILED:
-        launch, name = _build(SHAPES[rows], stamps)
+def compiled(rows: int, stamps: bool = False, toks: int = MAXT):
+    if (rows, stamps, toks) not in _COMPILED:
+        launch, name = _build(replace(SHAPES[rows], toks=toks), stamps)
         bf, f4, i4 = (
             ptr_arg(torch.zeros(16, dtype=d), e)
             for d, e in (
@@ -1595,8 +1617,8 @@ def compiled(rows: int, stamps: bool = False):
         st = kp._inspect_elf(c, name, THREADS)
         if st["occ"] < 1 or st["spills"] != 0:
             raise RuntimeError(f"{name}: {st}")
-        _COMPILED[rows, stamps] = c, st
-    return _COMPILED[rows, stamps]
+        _COMPILED[rows, stamps, toks] = c, st
+    return _COMPILED[rows, stamps, toks]
 
 
 def run_flow(
@@ -1625,7 +1647,9 @@ def run_flow(
     **_unused,
 ):
     sc = scratch(x.device, rows)
-    c, _st = compiled(rows, stamps)
+    # A request never has more tokens than slots (see _request).
+    short = SHORT_REQUESTS and num_slots <= SHORT_TOKENS and not SHAPES[rows].joint
+    c, _st = compiled(rows, stamps, SHORT_TOKENS if short else MAXT)
     bf, f4, i4 = fx.BFloat16, fx.Float32, fx.Int32
     c(
         ptr_arg(x, bf),

@@ -544,6 +544,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         # copy on every step. This is on the hot path for TP forward passes, so
         # keep ROCm on the base-class collective to avoid a decode regression.
         if current_platform.is_rocm():
+            from vllm.models.kimi_k3.amd.hip_kernels import hip_kernel
             from vllm.models.kimi_k3.amd.hip_kernels.gather import try_all_gather, words
 
             out = try_all_gather(self.aiter_ar_comm, input_, dim)
@@ -551,6 +552,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 out = self._maybe_aiter_all_gather(input_, dim)
             if out is not None:
                 return out
+            order = hip_kernel("gather_order")
+            if order is not None and order.takes(input_, dim, self.world_size):
+                gathered = super().all_gather(words(input_, dim).contiguous(), 0)
+                return order.ordered(gathered, dim, self.world_size).view(input_.dtype)
             return super().all_gather(words(input_, dim), dim).view(input_.dtype)
 
         input_size = input_.size()

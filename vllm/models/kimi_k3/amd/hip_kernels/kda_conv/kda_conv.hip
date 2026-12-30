@@ -49,8 +49,8 @@ DI void wgb() { asm volatile("s_wait_dscnt 0" ::: "memory"); __builtin_amdgcn_s_
 
 struct ConvArgs {
     const uint16_t *x, *w; uint16_t* st; const int32_t* ci; const uint8_t* hi; const int32_t* qsl; uint16_t* out;
-    int64_t sx, s_seq, s_dim, s_tok, s_ci; int32_t n_seq, T, pad, KD, VD, BT;
-};
+    int64_t sx, s_seq, s_dim, s_tok, s_ci; int32_t n_seq, T, pad, KD, VD, BT, wf;
+};                                                                                                        // wf: 1 if the weight is FP32, 0 if it is BF16
 
 // Kernel arguments as they lie in memory. The head jobs read their part through a hidden pointer, otherwise the compiler keeps all of it in registers during the loop
 struct Kernarg { const uint16_t *x, *wt; const int32_t* qsl; uint16_t* out; const int32_t* ci; const uint8_t* hi; int32_t sx, n_seq, T, BT, groups, s_ci; ConvArgs all; };
@@ -116,7 +116,7 @@ template <int N> DI void code_prefetch() {
 }
 // What every wave needs is preloaded into registers, the head part reads the rest from the argument block. Tile tr has BT rows.
 #define SIG const uint16_t *x, const uint16_t *wt, const int32_t* qsl, uint16_t* out, const int32_t* ci, const uint8_t* hi, int32_t sx, int32_t n_seq, int32_t T, int32_t BT, int32_t groups, int32_t s_ci
-template <int TW> __global__ void __launch_bounds__(TW / 128 * 96, 1) kda_conv_qkv_kernel(SIG, const ConvArgs all) {
+template <int TW, bool WF> __global__ void __launch_bounds__(TW / 128 * 96, 1) kda_conv_qkv_kernel(SIG, const ConvArgs all) {
     constexpr int TEAMS = 3, RB = 8, NS = 3, R = 6, W = 3 * TW, NC = 9; constexpr uint32_t P = TW * 2, HALO = R * RB * P, TL = HALO + 3 * P;
     constexpr int WT = TW / 128, LW = WT / 2, RL = RB / LW, W2 = LW + LW / 2;                              // waves per team, those that load, rows per tensor operation, first wave that stores first half blocks
     code_prefetch<TW == 1024 ? 100 : 100>();
@@ -138,8 +138,8 @@ template <int TW> __global__ void __launch_bounds__(TW / 128 * 96, 1) kda_conv_q
     load(0);
     if (t0 && rows > 0 && w == 0) load2d(RFL(L + HALO), xb - 3 * sxb, P, 3, (uint32_t)sxb);
     // Taps of the four channels of the lane
-    const AS1 char* const wp = (const AS1 char*)wt + (int64_t)c0 * 8; const uint32_t lo = lane * 32;
-    const v4u wa = *(const AS1 v4u*)(wp + lo), wb = *(const AS1 v4u*)(wp + lo + 16);
+    const AS1 char* const wp = (const AS1 char*)wt + (int64_t)c0 * (WF ? 16 : 8); const uint32_t lo = lane * (WF ? 64 : 32); v4u wq[WF ? 4 : 2];     // FP32: one channel each, BF16: two
+    UNROLL for (int i = 0; i < (WF ? 4 : 2); ++i) wq[i] = *(const AS1 v4u*)(wp + lo + i * 16);
     // Rows that this tile must not write, one bit per row, 32 per lane: rows behind the tile and the first three of a sequence (the head jobs write them)
     uint32_t bits; { const int v = rows - (lane & 7) * 32; bits = v <= 0 ? 0xFFFFFFFFu : v >= 32 ? 0u : 0xFFFFFFFFu << (v & 31); }
     for (int q = 0; q < n_seq; q += 32) {
@@ -150,8 +150,16 @@ template <int TW> __global__ void __launch_bounds__(TW / 128 * 96, 1) kda_conv_q
     }
     const auto is_job = [&] { hd.a = RFL(hd.a); hd.L = RFL(hd.L) - hd.a; hd.slot = RFL(hd.slot); hd.init = RFL(hd.init); return hd.L > 0 && hd.slot != far_args().pad; };
     uint32_t hm = 0xFFFF0000u; asm("" : "+s"(hm));
-    const v2f w0a = {asf(wa.x << 16), asf(wa.z << 16)}, w1a = {asf(wa.x & hm), asf(wa.z & hm)}, w2a = {asf(wa.y << 16), asf(wa.w << 16)}, w3a = {asf(wa.y & hm), asf(wa.w & hm)};
-    const v2f w0b = {asf(wb.x << 16), asf(wb.z << 16)}, w1b = {asf(wb.x & hm), asf(wb.z & hm)}, w2b = {asf(wb.y << 16), asf(wb.w << 16)}, w3b = {asf(wb.y & hm), asf(wb.w & hm)};
+    v2f w0a, w1a, w2a, w3a, w0b, w1b, w2b, w3b;
+    if constexpr (WF) {
+        const v4u c0t = wq[0], c1t = wq[1], c2t = wq[2], c3t = wq[3];
+        w0a = {asf(c0t.x), asf(c1t.x)}; w1a = {asf(c0t.y), asf(c1t.y)}; w2a = {asf(c0t.z), asf(c1t.z)}; w3a = {asf(c0t.w), asf(c1t.w)};
+        w0b = {asf(c2t.x), asf(c3t.x)}; w1b = {asf(c2t.y), asf(c3t.y)}; w2b = {asf(c2t.z), asf(c3t.z)}; w3b = {asf(c2t.w), asf(c3t.w)};
+    } else {
+        const v4u wa = wq[0], wb = wq[1];
+        w0a = {asf(wa.x << 16), asf(wa.z << 16)}; w1a = {asf(wa.x & hm), asf(wa.z & hm)}; w2a = {asf(wa.y << 16), asf(wa.w << 16)}; w3a = {asf(wa.y & hm), asf(wa.w & hm)};
+        w0b = {asf(wb.x << 16), asf(wb.z << 16)}; w1b = {asf(wb.x & hm), asf(wb.z & hm)}; w2b = {asf(wb.y << 16), asf(wb.w << 16)}; w3b = {asf(wb.y & hm), asf(wb.w & hm)};
+    }
     const Taps tp{w0a, w1a, w2a, w3a, w0b, w1b, w2b, w3b};
     UNROLL for (int k = 1; k < NS - 1; ++k) load(k);                                                       // late, so that the first block of all workgroups comes first
     // Waves that store: next own rows (waves below W2 the second half of block b - 2, the others the first half of block b - 1), number, address, place in the ring
@@ -206,6 +214,7 @@ template <int TW> __global__ void __launch_bounds__(TW / 128 * 96, 1) kda_conv_q
 extern "C" int kda_conv_launch(const ConvArgs* p, int groups, hipStream_t s) {
     (void)hipGetLastError();
     if ((p->KD != 3072 && p->KD != 1536) || p->VD != p->KD || p->BT < 4 || p->BT > 256 || (p->BT < 8 && p->BT < p->T) || groups < 3 * ((p->T + p->BT - 1) / p->BT)) return -1;
-    if (p->KD == 3072) kda_conv_qkv_kernel<1024><<<groups, 768, 0, s>>>(ARGS); else kda_conv_qkv_kernel<512><<<groups, 384, 0, s>>>(ARGS);
+    if (p->KD == 3072) { if (p->wf) kda_conv_qkv_kernel<1024, true><<<groups, 768, 0, s>>>(ARGS); else kda_conv_qkv_kernel<1024, false><<<groups, 768, 0, s>>>(ARGS); }
+    else if (p->wf) kda_conv_qkv_kernel<512, true><<<groups, 384, 0, s>>>(ARGS); else kda_conv_qkv_kernel<512, false><<<groups, 384, 0, s>>>(ARGS);
     return (int)hipGetLastError();
 }
