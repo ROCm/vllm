@@ -30,6 +30,33 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def split_disk_path(
+    disk_path: str, rank: int, num_slots: int, slot_bytes: int
+) -> list[tuple[str, int]]:
+    """Files of one rank as (path, number of slots).
+
+    `disk_path` is one path for all GPUs, or one entry per GPU separated by
+    commas, which spreads the files over several disks. An entry may itself
+    name several files, `path:GB+path`: each takes the given size, the last
+    one the remaining slots.
+    """
+    entries = disk_path.split(",")
+    parts = entries[rank % len(entries)].split("+")
+    files: list[tuple[str, int]] = []
+    left = num_slots
+    for i, part in enumerate(parts):
+        path, _, size_gb = part.partition(":")
+        n = left
+        if i < len(parts) - 1:
+            n = min(left, int(float(size_gb) * 1e9 // slot_bytes))
+        if n > 0:
+            files.append((f"{path}.rank_{rank}", n))
+        left -= n
+    if len({path for path, _ in files}) != len(files):
+        raise ValueError(f"disk_path names a file twice: {disk_path!r}")
+    return files
+
+
 class SimpleCPUOffloadWorker:
     """Worker-side handler for CPU offloading transfers."""
 
@@ -220,15 +247,17 @@ class SimpleCPUOffloadWorker:
         )
 
         assert self.disk_path is not None
-        rank_path = f"{self.disk_path}.rank_{device.index or 0}"
+        rank = device.index or 0
+        disk_files = split_disk_path(
+            self.disk_path, rank, self.num_cpu_blocks, total_bytes_per_block
+        )
         self._backend = DiskBackend()
         self._backend.init(
             unique_gpu_caches,
             device,
             self.load_stream,
             self.store_stream,
-            rank_path,
-            self.num_cpu_blocks,
+            disk_files,
             total_bytes_per_block,
             self.disk_buffer_slots,
             self.use_page_cache,

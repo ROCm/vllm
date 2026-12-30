@@ -65,9 +65,9 @@ _ENABLE_K1_PER_HEAD_BAR = True
 _K1_PER_HEAD_MAX_M = 16
 _REC_WAVES = 8  # recurrence waves for one or two draft sequences
 _FORCE_NUM_WARPS: int | None = None
-CPOL_NT = 0x01      # th:TH_LOAD_NT / th:TH_STORE_NT (stream without evicting L2)
-CPOL_HT = 0x02      # th:TH_LOAD_HT / th:TH_STORE_HT (pin hot tensors in L2)
-CPOL_DEV = 0x10     # scope:SCOPE_DEV
+CPOL_NT = 0x01  # th:TH_LOAD_NT / th:TH_STORE_NT (stream without evicting L2)
+CPOL_HT = 0x02  # th:TH_LOAD_HT / th:TH_STORE_HT (pin hot tensors in L2)
+CPOL_DEV = 0x10  # scope:SCOPE_DEV
 CPOL_DEV_HT = 0x12  # th:TH_STORE_HT scope:SCOPE_DEV (write-through & pin in GL2!)
 WAIT_TICKS = 5 * 100_000_000  # 5 s watchdog at 100 MHz
 
@@ -80,6 +80,9 @@ N_OUT = 7168
 CONV_W = 4
 MAXT = 8
 MAX_DECODE_TOKENS = 48
+# Up to this many requests kda_flow_gfx1250 is faster: its recurrence runs while in_proj
+# is still loading.
+FLOW_MAX_SEQS = 2
 LOG2E = 1.0 / math.log(2.0)
 Q_SCALE = HD**-0.5  # 0.08838834764831845
 
@@ -127,7 +130,9 @@ def xcc_tile_out(bid):
     """XCC-local contiguous mapping for 224 o_proj tiles (exact 28 tiles/XCC)."""
     xcc = uniform(bid & fx.Int32(7))
     slot = uniform(bid >> fx.Int32(3))
-    return uniform((slot < fx.Int32(28)).select(xcc * fx.Int32(28) + slot, fx.Int32(N_OUT)))
+    return uniform(
+        (slot < fx.Int32(28)).select(xcc * fx.Int32(28) + slot, fx.Int32(N_OUT))
+    )
 
 
 def lds_barrier():
@@ -312,7 +317,9 @@ def reduce_kd_batch_f32(vs, lane):
         xi = x.bitcast(fx.Int32)
         for ln in (7, 15, 23, 31):
             out.append(
-                fx.Int32(rocdl.readlane(T.i32, as_ir_value(xi), as_ir_value(fx.Int32(ln)))).bitcast(fx.Float32)
+                fx.Int32(
+                    rocdl.readlane(T.i32, as_ir_value(xi), as_ir_value(fx.Int32(ln)))
+                ).bitcast(fx.Float32)
             )
     return out
 
@@ -470,7 +477,9 @@ def _retire_onrm_tags(arg_onrm, start, count, stale):
     buf = ptr_buf_tensor(arg_onrm, fx.Int32, unit_elems=4)
     v4 = fx.Vector.from_elements([fx.Int32(0), stale, fx.Int32(0), stale], fx.Int32)
     for off in range(fx.Int32(0), count, fx.Int32(1)):
-        buf_copy_store(buf, start + off, v4, fx.Int32, unit_elems=4, cache_modifier=CPOL_DEV)
+        buf_copy_store(
+            buf, start + off, v4, fx.Int32, unit_elems=4, cache_modifier=CPOL_DEV
+        )
     comm_ops.waitcnt_stores()
 
 
@@ -589,7 +598,9 @@ def bar_head_arrive_k1(
                     # be used again within the next half-range.
                     if (tag_k1 & fx.Int32(0x7FFFFFFF)) == fx.Int32(0):
                         _retire_onrm_tags(
-                            arg_onrm, fx.Int32(0), fx.Int32(BLOCKS * MAXT // 2),
+                            arg_onrm,
+                            fx.Int32(0),
+                            fx.Int32(BLOCKS * MAXT // 2),
                             tag_k1 - fx.Int32(1),
                         )
                     for x_i in range_constexpr(8):
@@ -630,9 +641,7 @@ def bar_head_wait_k1(
         cur_fa = fx.Int32(
             buf_copy_load(fa_buf, fx.Int32(0), fx.Int32, cache_modifier=CPOL_DEV)
         )
-        done = ((cur_h - target_h) >= fx.Int32(0)) & (
-            (cur_fa - tag_k1) >= fx.Int32(0)
-        )
+        done = ((cur_h - target_h) >= fx.Int32(0)) & ((cur_fa - tag_k1) >= fx.Int32(0))
         timed_out = fx.Int32(0)
         t0 = fx.Int64(0)
         spin = fx.Int32(0)
@@ -750,7 +759,9 @@ class KdaPersistKey:
     per_head_bar: bool = False  # k1_pre M<=16 only (see run_kda_persist)
 
 
-def select_num_warps(m_bucket: int, nvch: int, stage_mode: str, single_tok: bool) -> int:
+def select_num_warps(
+    m_bucket: int, nvch: int, stage_mode: str, single_tok: bool
+) -> int:
     if _FORCE_NUM_WARPS is not None:
         return _FORCE_NUM_WARPS
     # Measured (cold-L2 ABBA vs polish_base): 16w wins for k1_pre M<=16 (-0.2..-0.7 us, bit-exact state).
@@ -765,14 +776,24 @@ def _gemm_cfg_in(m_bucket: int, num_warps: int = 8):
     """Tuned 8-wave (256T) or 16-wave (512T) TDM+WMMA config for in_proj (N=12448, K=7168, 195 CTAs)."""
     if num_warps == 16:
         if m_bucket <= 16:
-            return dict(tile_m=16, tile_n=64, tile_k=256, m_warp=1, n_warp=4, k_warp=4, nb=7)
+            return dict(
+                tile_m=16, tile_n=64, tile_k=256, m_warp=1, n_warp=4, k_warp=4, nb=7
+            )
         if m_bucket <= 32:
-            return dict(tile_m=32, tile_n=64, tile_k=256, m_warp=1, n_warp=4, k_warp=4, nb=6)
-        return dict(tile_m=48, tile_n=64, tile_k=256, m_warp=1, n_warp=4, k_warp=4, nb=5)
+            return dict(
+                tile_m=32, tile_n=64, tile_k=256, m_warp=1, n_warp=4, k_warp=4, nb=6
+            )
+        return dict(
+            tile_m=48, tile_n=64, tile_k=256, m_warp=1, n_warp=4, k_warp=4, nb=5
+        )
     if m_bucket <= 16:
-        return dict(tile_m=16, tile_n=64, tile_k=256, m_warp=1, n_warp=2, k_warp=4, nb=7)
+        return dict(
+            tile_m=16, tile_n=64, tile_k=256, m_warp=1, n_warp=2, k_warp=4, nb=7
+        )
     if m_bucket <= 32:
-        return dict(tile_m=32, tile_n=64, tile_k=256, m_warp=2, n_warp=2, k_warp=2, nb=6)
+        return dict(
+            tile_m=32, tile_n=64, tile_k=256, m_warp=2, n_warp=2, k_warp=2, nb=6
+        )
     return dict(tile_m=48, tile_n=64, tile_k=256, m_warp=1, n_warp=2, k_warp=4, nb=5)
 
 
@@ -780,14 +801,24 @@ def _gemm_cfg_out(m_bucket: int, num_warps: int = 8):
     """Tuned 8-wave (256T) or 16-wave (512T) TDM+WMMA config for o_proj (N=7168, K=3072, 224 CTAs)."""
     if num_warps == 16:
         if m_bucket <= 16:
-            return dict(tile_m=16, tile_n=32, tile_k=512, m_warp=1, n_warp=2, k_warp=8, nb=5)
+            return dict(
+                tile_m=16, tile_n=32, tile_k=512, m_warp=1, n_warp=2, k_warp=8, nb=5
+            )
         if m_bucket <= 32:
-            return dict(tile_m=32, tile_n=32, tile_k=256, m_warp=2, n_warp=2, k_warp=4, nb=7)
-        return dict(tile_m=48, tile_n=32, tile_k=256, m_warp=1, n_warp=2, k_warp=8, nb=6)
+            return dict(
+                tile_m=32, tile_n=32, tile_k=256, m_warp=2, n_warp=2, k_warp=4, nb=7
+            )
+        return dict(
+            tile_m=48, tile_n=32, tile_k=256, m_warp=1, n_warp=2, k_warp=8, nb=6
+        )
     if m_bucket <= 16:
-        return dict(tile_m=16, tile_n=32, tile_k=512, m_warp=1, n_warp=2, k_warp=4, nb=5)
+        return dict(
+            tile_m=16, tile_n=32, tile_k=512, m_warp=1, n_warp=2, k_warp=4, nb=5
+        )
     if m_bucket <= 32:
-        return dict(tile_m=32, tile_n=32, tile_k=256, m_warp=2, n_warp=2, k_warp=2, nb=7)
+        return dict(
+            tile_m=32, tile_n=32, tile_k=256, m_warp=2, n_warp=2, k_warp=2, nb=7
+        )
     return dict(tile_m=48, tile_n=32, tile_k=256, m_warp=1, n_warp=2, k_warp=4, nb=6)
 
 
@@ -875,7 +906,9 @@ def _emit_tdm_gemm_stage(
 
     gt_a = fx.Tensor(fx.make_view(arg_x, fx.make_layout((i32_m, K), (K, 1))))
     atom_a, coord_a = fx.rocdl.cdna5.make_tiled_tdm_atom(
-        fx.rocdl.TensorLoad(cache_modifier=2),  # TH_LOAD_HT: pin A (X / core_out) in L2!
+        fx.rocdl.TensorLoad(
+            cache_modifier=2
+        ),  # TH_LOAD_HT: pin A (X / core_out) in L2!
         gt_a,
         fx.make_layout((tile_m, tile_k), (lds_a_stride, 1)),
         (tile_m, tile_k),
@@ -885,7 +918,9 @@ def _emit_tdm_gemm_stage(
 
     gt_b = fx.Tensor(fx.make_view(arg_w, fx.make_layout((N, K), (K, 1))))
     atom_b, coord_b = fx.rocdl.cdna5.make_tiled_tdm_atom(
-        fx.rocdl.TensorLoad(cache_modifier=1),  # TH_LOAD_NT: stream 178MB/44MB weights without evicting L2!
+        fx.rocdl.TensorLoad(
+            cache_modifier=1
+        ),  # TH_LOAD_NT: stream 178MB/44MB weights without evicting L2!
         gt_b,
         fx.make_layout((tile_n, tile_k), (lds_b_stride, 1)),
         (tile_n, tile_k),
@@ -1090,10 +1125,15 @@ def _emit_tdm_gemm_stage(
                         lds_barrier()
                         na, nb = load_all((cidx + 1) % num_buffers)
                         p_accs = wmma_all(p_accs, ca, cb)
-                        results = yield list(p_accs) + list(na) + list(nb) + [
-                            lidx + 1,
-                            cidx + 1,
-                        ]
+                        results = (
+                            yield list(p_accs)
+                            + list(na)
+                            + list(nb)
+                            + [
+                                lidx + 1,
+                                cidx + 1,
+                            ]
+                        )
                     accs = list(results[:n_accs])
                     cur_a = list(results[n_accs : n_accs + n_af])
                     cur_b = list(results[n_accs + n_af : n_accs + n_af + n_bf])
@@ -1142,14 +1182,35 @@ def _emit_tdm_gemm_stage(
                                 + 4,
                                 result_type=vec4_f32_g,
                             )
-                            s_e = [s_lo[0], s_lo[1], s_lo[2], s_lo[3], s_hi[0], s_hi[1], s_hi[2], s_hi[3]]
+                            s_e = [
+                                s_lo[0],
+                                s_lo[1],
+                                s_lo[2],
+                                s_lo[3],
+                                s_hi[0],
+                                s_hi[1],
+                                s_hi[2],
+                                s_hi[3],
+                            ]
                             for kw in range_constexpr(1, k_warp):
-                                off_kw = ((base_mn + kw) * n_accs + idx) * (WAVE_SIZE * 8) + lane * 8
-                                k_lo = fx.ptr_load(red_ptr + off_kw, result_type=vec4_f32_g)
-                                k_hi = fx.ptr_load(red_ptr + (off_kw + 4), result_type=vec4_f32_g)
+                                off_kw = ((base_mn + kw) * n_accs + idx) * (
+                                    WAVE_SIZE * 8
+                                ) + lane * 8
+                                k_lo = fx.ptr_load(
+                                    red_ptr + off_kw, result_type=vec4_f32_g
+                                )
+                                k_hi = fx.ptr_load(
+                                    red_ptr + (off_kw + 4), result_type=vec4_f32_g
+                                )
                                 s_e = [
-                                    s_e[0] + k_lo[0], s_e[1] + k_lo[1], s_e[2] + k_lo[2], s_e[3] + k_lo[3],
-                                    s_e[4] + k_hi[0], s_e[5] + k_hi[1], s_e[6] + k_hi[2], s_e[7] + k_hi[3],
+                                    s_e[0] + k_lo[0],
+                                    s_e[1] + k_lo[1],
+                                    s_e[2] + k_lo[2],
+                                    s_e[3] + k_lo[3],
+                                    s_e[4] + k_hi[0],
+                                    s_e[5] + k_hi[1],
+                                    s_e[6] + k_hi[2],
+                                    s_e[7] + k_hi[3],
                                 ]
                             acc_v = fx.Vector.from_elements(s_e, fx.Float32)
                         else:
@@ -1274,7 +1335,9 @@ def _emit_kda_core_stage(
 
     gt_wfb = fx.Tensor(fx.make_view(arg_w_fb, fx.make_layout((PROJ, HD), (HD, 1))))
     atom_wfb, coord_wfb = fx.rocdl.cdna5.make_tiled_tdm_atom(
-        fx.rocdl.TensorLoad(cache_modifier=2),  # TH_LOAD_HT: w_fb reused across S*NVCH CTAs!
+        fx.rocdl.TensorLoad(
+            cache_modifier=2
+        ),  # TH_LOAD_HT: w_fb reused across S*NVCH CTAs!
         gt_wfb,
         fx.make_layout((HD, HD), (WFB_STRIDE, 1)),
         (HD, HD),
@@ -1336,14 +1399,15 @@ def _emit_kda_core_stage(
         fx.copy(atom_wfb, tg_wfb[None, fx.Int32(0)], ts_wfb[None, 0])
 
     def _issue_tdm_rstate(slot_in_u, i_h_u, v0_u):
-        rs_off = (
-            fx.Int64(slot_in_u) * fx.Int64(i32_stride_state_slot)
-            + fx.Int64((i_h_u * fx.Int32(HD) + v0_u) * fx.Int32(HD))
+        rs_off = fx.Int64(slot_in_u) * fx.Int64(i32_stride_state_slot) + fx.Int64(
+            (i_h_u * fx.Int32(HD) + v0_u) * fx.Int32(HD)
         )
         rs_ptr = fx.add_offset(arg_rstate, fx.Uint64(rs_off))
         gt_rs = fx.Tensor(fx.make_view(rs_ptr, fx.make_layout((VCH, HD), (HD, 1))))
         atom_rs, coord_rs = fx.rocdl.cdna5.make_tiled_tdm_atom(
-            fx.rocdl.TensorLoad(cache_modifier=1),  # TH_LOAD_NT: stream FP32 state without evicting L2!
+            fx.rocdl.TensorLoad(
+                cache_modifier=1
+            ),  # TH_LOAD_NT: stream FP32 state without evicting L2!
             gt_rs,
             fx.make_layout((VCH, HD), (HD, 1)),
             (VCH, HD),
@@ -1403,9 +1467,7 @@ def _emit_kda_core_stage(
                 isr_buf4 = _rstate_slot_buf4(rslot)
                 rh_off4 = (i_h * fx.Int32(HD * HD)) // 4
                 isr_k4_off = rh_off4 + k4_off
-                isr_ra = buf_copy_load(
-                    isr_buf4, isr_k4_off, fx.Float32, unit_elems=4
-                )
+                isr_ra = buf_copy_load(isr_buf4, isr_k4_off, fx.Float32, unit_elems=4)
                 isr_rk = buf_copy_load(
                     isr_buf4,
                     isr_k4_off + fx.Int32(HD // 4),
@@ -1461,7 +1523,9 @@ def _emit_kda_core_stage(
             if const_expr(SINGLE_TOK):
                 raw0 = uniform(buf_copy_load(idx_buf, idx_base, fx.Int32))
                 slot0 = uniform(
-                    ((raw0 > 0) & (raw0 < i32_num_state_slots)).select(raw0, fx.Int32(0))
+                    ((raw0 > 0) & (raw0 < i32_num_state_slots)).select(
+                        raw0, fx.Int32(0)
+                    )
                 )
                 if tid == 0:
                     fx.ptr_store(slot0, plds.s_slots.ptr + fx.Int32(0))
@@ -1475,7 +1539,9 @@ def _emit_kda_core_stage(
                 raw_acc = uniform(buf_copy_load(acc_buf, i_n, fx.Int32))
                 raw0 = uniform(buf_copy_load(idx_buf, idx_base, fx.Int32))
                 slot0 = uniform(
-                    ((raw0 > 0) & (raw0 < i32_num_state_slots)).select(raw0, fx.Int32(0))
+                    ((raw0 > 0) & (raw0 < i32_num_state_slots)).select(
+                        raw0, fx.Int32(0)
+                    )
                 )
                 bos = cu0
                 n_tok_raw = fx.min(
@@ -1564,7 +1630,8 @@ def _emit_kda_core_stage(
                     )
                     wk_v4 = buf_copy_load(
                         convw_buf4,
-                        (fx.Int32(CONV_W * PROJ) + t_q * fx.Int32(PROJ) + h_off + k0) // 4,
+                        (fx.Int32(CONV_W * PROJ) + t_q * fx.Int32(PROJ) + h_off + k0)
+                        // 4,
                         fx.Float32,
                         unit_elems=4,
                     )
@@ -1593,7 +1660,8 @@ def _emit_kda_core_stage(
                     ]
                     _store_v4_lds(klds.s_conv_w.ptr + (t_q * fx.Int32(HD) + k0), wq_v4)
                     _store_v4_lds(
-                        klds.s_conv_w.ptr + ((fx.Int32(CONV_W) + t_q) * fx.Int32(HD) + k0),
+                        klds.s_conv_w.ptr
+                        + ((fx.Int32(CONV_W) + t_q) * fx.Int32(HD) + k0),
                         wk_v4,
                     )
                     if k0 < fx.Int32(VCH):
@@ -1603,7 +1671,9 @@ def _emit_kda_core_stage(
                             wv_v4,
                         )
                     for q in range_constexpr(3):
-                        fx.ptr_store(hq_l[q], klds.s_conv_h.ptr + (fx.Int32(q * HD) + c_id))
+                        fx.ptr_store(
+                            hq_l[q], klds.s_conv_h.ptr + (fx.Int32(q * HD) + c_id)
+                        )
                 else:
                     t4 = tid - fx.Int32(128)  # 0..127
                     col_k = h_off + t4
@@ -1652,7 +1722,11 @@ def _emit_kda_core_stage(
                         fx.ptr_store(nw_v, klds.s_nw.ptr + t4)
 
                 if const_expr(CACHE_UPD):
-                    if (seed > 0) & (wave >= fx.Int32(1)) & ((wave - fx.Int32(1)) < seed):
+                    if (
+                        (seed > 0)
+                        & (wave >= fx.Int32(1))
+                        & ((wave - fx.Int32(1)) < seed)
+                    ):
                         rw = uniform(wave - fx.Int32(1))
                         raw_rs_8 = (
                             fx.Int32(0)
@@ -1757,7 +1831,9 @@ def _emit_kda_core_stage(
             if const_expr(SINGLE_TOK):
                 raw0 = uniform(raw0_v)
                 slot0 = uniform(
-                    ((raw0 > 0) & (raw0 < i32_num_state_slots)).select(raw0, fx.Int32(0))
+                    ((raw0 > 0) & (raw0 < i32_num_state_slots)).select(
+                        raw0, fx.Int32(0)
+                    )
                 )
                 if tid == 0:
                     fx.ptr_store(slot0, plds.s_slots.ptr + fx.Int32(0))
@@ -1767,10 +1843,14 @@ def _emit_kda_core_stage(
                 slot_seed = slot0
             else:
                 raw0 = fx.Int32(
-                    rocdl.readlane(T.i32, as_ir_value(slot_raw_lane), as_ir_value(fx.Int32(0)))
+                    rocdl.readlane(
+                        T.i32, as_ir_value(slot_raw_lane), as_ir_value(fx.Int32(0))
+                    )
                 )
                 slot0 = uniform(
-                    ((raw0 > 0) & (raw0 < i32_num_state_slots)).select(raw0, fx.Int32(0))
+                    ((raw0 > 0) & (raw0 < i32_num_state_slots)).select(
+                        raw0, fx.Int32(0)
+                    )
                 )
                 cu0 = uniform(cu0_v)
                 cu1 = uniform(cu1_v)
@@ -1807,9 +1887,13 @@ def _emit_kda_core_stage(
                     ).select(slot_raw_lane, fx.Int32(0))
                     fx.ptr_store(clamped, plds.s_slots.ptr + tid)
                 if const_expr(CACHE_UPD and (not EXT_REC)):
-                    rw_idx = uniform(fx.min(fx.max(wave, fx.Int32(1)), fx.Int32(MAXT - 1)))
+                    rw_idx = uniform(
+                        fx.min(fx.max(wave, fx.Int32(1)), fx.Int32(MAXT - 1))
+                    )
                     raw_rs_v = fx.Int32(
-                        rocdl.readlane(T.i32, as_ir_value(slot_raw_lane), as_ir_value(rw_idx))
+                        rocdl.readlane(
+                            T.i32, as_ir_value(slot_raw_lane), as_ir_value(rw_idx)
+                        )
                     )
 
             valid_i = ((slot0 > 0) & (slot_seed > 0) & (n_tok > 0)).select(
@@ -1845,7 +1929,11 @@ def _emit_kda_core_stage(
                 cs_buf_a = _conv_slot_buf1(slot0)
                 if wave < fx.Int32(8):
                     if const_expr(CACHE_UPD):
-                        if (seed > 0) & (wave >= fx.Int32(1)) & ((wave - fx.Int32(1)) < seed):
+                        if (
+                            (seed > 0)
+                            & (wave >= fx.Int32(1))
+                            & ((wave - fx.Int32(1)) < seed)
+                        ):
                             _do_replay_rec_wave(i_h, v0, rec_row_u, raw_rs_v)
                 elif wave < fx.Int32(12):
                     c_id = tid - fx.Int32(256)  # 0..127
@@ -1912,13 +2000,7 @@ def _emit_kda_core_stage(
         if tid < n_tok * fx.Int32(vecs_per_tok):
             g_v8 = buf_copy_load(
                 proj_bf16_8,
-                (
-                    (bos + t_o) * fx.Int32(N_IN)
-                    + fx.Int32(3 * PROJ)
-                    + h_off
-                    + v0
-                    + v_blk
-                )
+                ((bos + t_o) * fx.Int32(N_IN) + fx.Int32(3 * PROJ) + h_off + v0 + v_blk)
                 // 8,
                 fx.BFloat16,
                 unit_elems=8,
@@ -1954,16 +2036,12 @@ def _emit_kda_core_stage(
                 buf_copy_store(
                     onrm_buf,
                     onrm_base + ch,
-                    fx.Vector.from_elements(
-                        [ss.bitcast(fx.Int32), tag_u], fx.Int32
-                    ),
+                    fx.Vector.from_elements([ss.bitcast(fx.Int32), tag_u], fx.Int32),
                     fx.Int32,
                     unit_elems=2,
                     cache_modifier=CPOL_DEV,
                 )
-                tot_ss = poll_onrm_sum(
-                    onrm_buf, onrm_base, NVCH, tag_u, health_i64
-                )
+                tot_ss = poll_onrm_sum(onrm_buf, onrm_base, NVCH, tag_u, health_i64)
                 fx.ptr_store(tot_ss, klds.s_onrm.ptr + wave)
 
         lds_barrier()
@@ -1985,17 +2063,14 @@ def _emit_kda_core_stage(
             y_el = []
             for e in range_constexpr(4):
                 y_el.append(
-                    (
-                        o_lo[e] * rstd * nw_lo[e] * hw_sigmoid(fx.Float32(g_v8[e]))
-                    ).to(fx.BFloat16)
+                    (o_lo[e] * rstd * nw_lo[e] * hw_sigmoid(fx.Float32(g_v8[e]))).to(
+                        fx.BFloat16
+                    )
                 )
             for e in range_constexpr(4):
                 y_el.append(
                     (
-                        o_hi[e]
-                        * rstd
-                        * nw_hi[e]
-                        * hw_sigmoid(fx.Float32(g_v8[e + 4]))
+                        o_hi[e] * rstd * nw_hi[e] * hw_sigmoid(fx.Float32(g_v8[e + 4]))
                     ).to(fx.BFloat16)
                 )
             buf_copy_store(
@@ -2053,8 +2128,7 @@ def _emit_kda_core_stage(
                     p_last = n_cs - fx.Int32(1)
                     buf_copy_store(
                         cs_buf1_t,
-                        (qkv_w * fx.Int32(PROJ) + h_off + c_w)
-                        * i32_stride_cs_dim
+                        (qkv_w * fx.Int32(PROJ) + h_off + c_w) * i32_stride_cs_dim
                         + p_last,
                         fx.ptr_load(
                             plds.s_conv_save.ptr
@@ -2075,10 +2149,7 @@ def _emit_kda_core_stage(
                         )
                         v_b = fx.ptr_load(
                             plds.s_conv_save.ptr
-                            + (
-                                fx.Int32((p2 + 1) * CONV_SAVE_STRIDE + 256)
-                                + t256
-                            )
+                            + (fx.Int32((p2 + 1) * CONV_SAVE_STRIDE + 256) + t256)
                         )
                         buf_copy_store(
                             cs_buf2,
@@ -2091,8 +2162,7 @@ def _emit_kda_core_stage(
                     p_last = n_cs - fx.Int32(1)
                     buf_copy_store(
                         cs_buf1_t,
-                        (fx.Int32(2 * PROJ) + h_off + v0 + t256)
-                        * i32_stride_cs_dim
+                        (fx.Int32(2 * PROJ) + h_off + v0 + t256) * i32_stride_cs_dim
                         + p_last,
                         fx.ptr_load(
                             plds.s_conv_save.ptr
@@ -2110,9 +2180,7 @@ def _emit_kda_core_stage(
             if const_expr(NVCH == 1) or (ch == 0):
                 qkv_w = t256 // fx.Int32(HD)
                 c_w = t256 % fx.Int32(HD)
-                cs_w = (
-                    qkv_w * fx.Int32(PROJ) + h_off + c_w
-                ) * i32_stride_cs_dim
+                cs_w = (qkv_w * fx.Int32(PROJ) + h_off + c_w) * i32_stride_cs_dim
                 for pw_idx in range(fx.Int32(0), n_cs, fx.Int32(1)):
                     pw = fx.Int32(pw_idx)
                     buf_copy_store(
@@ -2126,9 +2194,7 @@ def _emit_kda_core_stage(
                         unit_elems=1,
                     )
             if t256 < fx.Int32(VCH):
-                cs_wv = (
-                    fx.Int32(2 * PROJ) + h_off + v0 + t256
-                ) * i32_stride_cs_dim
+                cs_wv = (fx.Int32(2 * PROJ) + h_off + v0 + t256) * i32_stride_cs_dim
                 for pw_idx in range(fx.Int32(0), n_cs, fx.Int32(1)):
                     pw = fx.Int32(pw_idx)
                     buf_copy_store(
@@ -2136,11 +2202,7 @@ def _emit_kda_core_stage(
                         cs_wv + pw * i32_stride_cs_pos,
                         fx.ptr_load(
                             plds.s_conv_save.ptr
-                            + (
-                                pw * fx.Int32(CONV_SAVE_STRIDE)
-                                + fx.Int32(256)
-                                + t256
-                            )
+                            + (pw * fx.Int32(CONV_SAVE_STRIDE) + fx.Int32(256) + t256)
                         ),
                         fx.BFloat16,
                         unit_elems=1,
@@ -2225,10 +2287,12 @@ def _emit_kda_core_stage(
                     + fx.Int32(4 * PROJ)
                     + lane_h * fx.Int32(8)
                 ) // 8
-                w0_row_off = (col_base + lane_r) * fx.Int32(WFB_STRIDE) + lane_h * fx.Int32(8)
-                w1_row_off = (
-                    col_base + fx.Int32(16) + lane_r
-                ) * fx.Int32(WFB_STRIDE) + lane_h * fx.Int32(8)
+                w0_row_off = (col_base + lane_r) * fx.Int32(
+                    WFB_STRIDE
+                ) + lane_h * fx.Int32(8)
+                w1_row_off = (col_base + fx.Int32(16) + lane_r) * fx.Int32(
+                    WFB_STRIDE
+                ) + lane_h * fx.Int32(8)
                 fa_lo = [
                     buf_copy_load(
                         proj_bf16_8,
@@ -2291,8 +2355,12 @@ def _emit_kda_core_stage(
                     fa_t = _rmem_vec(
                         fa_lo[j].shuffle(fa_hi[j], list(range(16))), 16, fx.BFloat16
                     )
-                    wb0_t = _rmem_vec(w00.shuffle(w01, list(range(16))), 16, fx.BFloat16)
-                    wb1_t = _rmem_vec(w10.shuffle(w11, list(range(16))), 16, fx.BFloat16)
+                    wb0_t = _rmem_vec(
+                        w00.shuffle(w01, list(range(16))), 16, fx.BFloat16
+                    )
+                    wb1_t = _rmem_vec(
+                        w10.shuffle(w11, list(range(16))), 16, fx.BFloat16
+                    )
                     fx.gemm(wmma_atom, acc0_t, fa_t, wb0_t, acc0_t)
                     fx.gemm(wmma_atom, acc1_t, fa_t, wb1_t, acc1_t)
 
@@ -2305,15 +2373,13 @@ def _emit_kda_core_stage(
                     # These clamped f_b and conv computations write to
                     # private LDS only. All output writes retain n_tok masks.
                     for t in range_constexpr(T_LIMIT):
-                        if const_expr(SINGLE_TOK or short_spec) or (fx.Int32(t) < n_tok):
+                        if const_expr(SINGLE_TOK or short_spec) or (
+                            fx.Int32(t) < n_tok
+                        ):
                             g0 = bf16_round(acc0_v[t]) + dtb0
                             g1 = bf16_round(acc1_v[t]) + dtb1
-                            sig0 = hw_rcp(
-                                fx.Float32(1.0) + hw_exp2(g0 * neg_ea_l2)
-                            )
-                            sig1 = hw_rcp(
-                                fx.Float32(1.0) + hw_exp2(g1 * neg_ea_l2)
-                            )
+                            sig0 = hw_rcp(fx.Float32(1.0) + hw_exp2(g0 * neg_ea_l2))
+                            sig1 = hw_rcp(fx.Float32(1.0) + hw_exp2(g1 * neg_ea_l2))
                             fx.ptr_store(
                                 hw_exp2(lb_l2 * sig0),
                                 plds.s_a.ptr + (fx.Int32(t * HD) + col_base + lane_r),
@@ -2321,19 +2387,21 @@ def _emit_kda_core_stage(
                             fx.ptr_store(
                                 hw_exp2(lb_l2 * sig1),
                                 plds.s_a.ptr
-                                + (
-                                    fx.Int32(t * HD)
-                                    + col_base
-                                    + fx.Int32(16)
-                                    + lane_r
-                                ),
+                                + (fx.Int32(t * HD) + col_base + fx.Int32(16) + lane_r),
                             )
             else:
                 if const_expr(NWARPS == 16):
                     # 16-wave 4-way parallel prologue:
                     # w0..3: f_b WMMA | w4..7: Q conv1d | w8..11: K conv1d | w12..15: V conv1d!
-                    t_cl = [fx.min(fx.Int32(t), n_tok - fx.Int32(1)) for t in range_constexpr(T_LIMIT)]
-                    save_qk = fx.Int32(1) if const_expr(NVCH == 1) else (ch == fx.Int32(0)).select(fx.Int32(1), fx.Int32(0))
+                    t_cl = [
+                        fx.min(fx.Int32(t), n_tok - fx.Int32(1))
+                        for t in range_constexpr(T_LIMIT)
+                    ]
+                    save_qk = (
+                        fx.Int32(1)
+                        if const_expr(NVCH == 1)
+                        else (ch == fx.Int32(0)).select(fx.Int32(1), fx.Int32(0))
+                    )
                     if wave < fx.Int32(8):
                         c_id = tid - fx.Int32(128)  # 0..127 (Q)
                         ch_q = h_off + c_id
@@ -2349,18 +2417,47 @@ def _emit_kda_core_stage(
                             )
                             for t in range_constexpr(T_LIMIT)
                         ]
-                        wq = [fx.ptr_load(klds.s_conv_w.ptr + (fx.Int32(q * HD) + c_id)) for q in range_constexpr(CONV_W)]
-                        hq = [fx.Float32(fx.ptr_load(klds.s_conv_h.ptr + (fx.Int32(q * HD) + c_id))) for q in range_constexpr(3)]
+                        wq = [
+                            fx.ptr_load(klds.s_conv_w.ptr + (fx.Int32(q * HD) + c_id))
+                            for q in range_constexpr(CONV_W)
+                        ]
+                        hq = [
+                            fx.Float32(
+                                fx.ptr_load(
+                                    klds.s_conv_h.ptr + (fx.Int32(q * HD) + c_id)
+                                )
+                            )
+                            for q in range_constexpr(3)
+                        ]
                         if save_qk != 0:
-                            fx.ptr_store(hq[1].to(fx.BFloat16), plds.s_conv_save.ptr + c_id)
-                            fx.ptr_store(hq[2].to(fx.BFloat16), plds.s_conv_save.ptr + (fx.Int32(CONV_SAVE_STRIDE) + c_id))
+                            fx.ptr_store(
+                                hq[1].to(fx.BFloat16), plds.s_conv_save.ptr + c_id
+                            )
+                            fx.ptr_store(
+                                hq[2].to(fx.BFloat16),
+                                plds.s_conv_save.ptr
+                                + (fx.Int32(CONV_SAVE_STRIDE) + c_id),
+                            )
                         hq0, hq1, hq2 = hq[0], hq[1], hq[2]
                         for t in range_constexpr(T_LIMIT):
-                            if const_expr(SINGLE_TOK or short_spec) or (fx.Int32(t) < n_tok):
-                                aq = hw_fma(xq[t], wq[3], hw_fma(hq2, wq[2], hw_fma(hq1, wq[1], hq0 * wq[0])))
-                                fx.ptr_store(aq * hw_sigmoid(aq), klds.s_q.ptr + (fx.Int32(t * HD) + c_id))
+                            if const_expr(SINGLE_TOK or short_spec) or (
+                                fx.Int32(t) < n_tok
+                            ):
+                                aq = hw_fma(
+                                    xq[t],
+                                    wq[3],
+                                    hw_fma(hq2, wq[2], hw_fma(hq1, wq[1], hq0 * wq[0])),
+                                )
+                                fx.ptr_store(
+                                    aq * hw_sigmoid(aq),
+                                    klds.s_q.ptr + (fx.Int32(t * HD) + c_id),
+                                )
                                 if save_qk != 0:
-                                    fx.ptr_store(xq[t].to(fx.BFloat16), plds.s_conv_save.ptr + (fx.Int32((2 + t) * CONV_SAVE_STRIDE) + c_id))
+                                    fx.ptr_store(
+                                        xq[t].to(fx.BFloat16),
+                                        plds.s_conv_save.ptr
+                                        + (fx.Int32((2 + t) * CONV_SAVE_STRIDE) + c_id),
+                                    )
                                 hq0, hq1, hq2 = hq1, hq2, xq[t]
                     elif wave < fx.Int32(12):
                         c_id = tid - fx.Int32(256)  # 0..127 (K)
@@ -2377,18 +2474,53 @@ def _emit_kda_core_stage(
                             )
                             for t in range_constexpr(T_LIMIT)
                         ]
-                        wk = [fx.ptr_load(klds.s_conv_w.ptr + (fx.Int32((CONV_W + q) * HD) + c_id)) for q in range_constexpr(CONV_W)]
-                        hk = [fx.Float32(fx.ptr_load(klds.s_conv_h.ptr + (fx.Int32((3 + q) * HD) + c_id))) for q in range_constexpr(3)]
+                        wk = [
+                            fx.ptr_load(
+                                klds.s_conv_w.ptr + (fx.Int32((CONV_W + q) * HD) + c_id)
+                            )
+                            for q in range_constexpr(CONV_W)
+                        ]
+                        hk = [
+                            fx.Float32(
+                                fx.ptr_load(
+                                    klds.s_conv_h.ptr + (fx.Int32((3 + q) * HD) + c_id)
+                                )
+                            )
+                            for q in range_constexpr(3)
+                        ]
                         if save_qk != 0:
-                            fx.ptr_store(hk[1].to(fx.BFloat16), plds.s_conv_save.ptr + (fx.Int32(128) + c_id))
-                            fx.ptr_store(hk[2].to(fx.BFloat16), plds.s_conv_save.ptr + (fx.Int32(CONV_SAVE_STRIDE + 128) + c_id))
+                            fx.ptr_store(
+                                hk[1].to(fx.BFloat16),
+                                plds.s_conv_save.ptr + (fx.Int32(128) + c_id),
+                            )
+                            fx.ptr_store(
+                                hk[2].to(fx.BFloat16),
+                                plds.s_conv_save.ptr
+                                + (fx.Int32(CONV_SAVE_STRIDE + 128) + c_id),
+                            )
                         hk0, hk1, hk2 = hk[0], hk[1], hk[2]
                         for t in range_constexpr(T_LIMIT):
-                            if const_expr(SINGLE_TOK or short_spec) or (fx.Int32(t) < n_tok):
-                                ak = hw_fma(xk[t], wk[3], hw_fma(hk2, wk[2], hw_fma(hk1, wk[1], hk0 * wk[0])))
-                                fx.ptr_store(ak * hw_sigmoid(ak), plds.s_k.ptr + (fx.Int32(t * HD) + c_id))
+                            if const_expr(SINGLE_TOK or short_spec) or (
+                                fx.Int32(t) < n_tok
+                            ):
+                                ak = hw_fma(
+                                    xk[t],
+                                    wk[3],
+                                    hw_fma(hk2, wk[2], hw_fma(hk1, wk[1], hk0 * wk[0])),
+                                )
+                                fx.ptr_store(
+                                    ak * hw_sigmoid(ak),
+                                    plds.s_k.ptr + (fx.Int32(t * HD) + c_id),
+                                )
                                 if save_qk != 0:
-                                    fx.ptr_store(xk[t].to(fx.BFloat16), plds.s_conv_save.ptr + (fx.Int32((2 + t) * CONV_SAVE_STRIDE + 128) + c_id))
+                                    fx.ptr_store(
+                                        xk[t].to(fx.BFloat16),
+                                        plds.s_conv_save.ptr
+                                        + (
+                                            fx.Int32((2 + t) * CONV_SAVE_STRIDE + 128)
+                                            + c_id
+                                        ),
+                                    )
                                 hk0, hk1, hk2 = hk1, hk2, xk[t]
                     else:
                         c_id = tid - fx.Int32(384)  # 0..127 (V)
@@ -2406,16 +2538,55 @@ def _emit_kda_core_stage(
                                 )
                                 for t in range_constexpr(T_LIMIT)
                             ]
-                            wv = [fx.ptr_load(klds.s_conv_w.ptr + (fx.Int32((2 * CONV_W + q) * HD) + c_id)) for q in range_constexpr(CONV_W)]
-                            hv = [fx.Float32(fx.ptr_load(klds.s_conv_h.ptr + (fx.Int32((6 + q) * HD) + c_id))) for q in range_constexpr(3)]
-                            fx.ptr_store(hv[1].to(fx.BFloat16), plds.s_conv_save.ptr + (fx.Int32(256) + c_id))
-                            fx.ptr_store(hv[2].to(fx.BFloat16), plds.s_conv_save.ptr + (fx.Int32(CONV_SAVE_STRIDE + 256) + c_id))
+                            wv = [
+                                fx.ptr_load(
+                                    klds.s_conv_w.ptr
+                                    + (fx.Int32((2 * CONV_W + q) * HD) + c_id)
+                                )
+                                for q in range_constexpr(CONV_W)
+                            ]
+                            hv = [
+                                fx.Float32(
+                                    fx.ptr_load(
+                                        klds.s_conv_h.ptr
+                                        + (fx.Int32((6 + q) * HD) + c_id)
+                                    )
+                                )
+                                for q in range_constexpr(3)
+                            ]
+                            fx.ptr_store(
+                                hv[1].to(fx.BFloat16),
+                                plds.s_conv_save.ptr + (fx.Int32(256) + c_id),
+                            )
+                            fx.ptr_store(
+                                hv[2].to(fx.BFloat16),
+                                plds.s_conv_save.ptr
+                                + (fx.Int32(CONV_SAVE_STRIDE + 256) + c_id),
+                            )
                             hv0, hv1, hv2 = hv[0], hv[1], hv[2]
                             for t in range_constexpr(T_LIMIT):
-                                if const_expr(SINGLE_TOK or short_spec) or (fx.Int32(t) < n_tok):
-                                    av = hw_fma(xv[t], wv[3], hw_fma(hv2, wv[2], hw_fma(hv1, wv[1], hv0 * wv[0])))
-                                    fx.ptr_store(av * hw_sigmoid(av), klds.s_v.ptr + (fx.Int32(t * VCH) + c_id))
-                                    fx.ptr_store(xv[t].to(fx.BFloat16), plds.s_conv_save.ptr + (fx.Int32((2 + t) * CONV_SAVE_STRIDE + 256) + c_id))
+                                if const_expr(SINGLE_TOK or short_spec) or (
+                                    fx.Int32(t) < n_tok
+                                ):
+                                    av = hw_fma(
+                                        xv[t],
+                                        wv[3],
+                                        hw_fma(
+                                            hv2, wv[2], hw_fma(hv1, wv[1], hv0 * wv[0])
+                                        ),
+                                    )
+                                    fx.ptr_store(
+                                        av * hw_sigmoid(av),
+                                        klds.s_v.ptr + (fx.Int32(t * VCH) + c_id),
+                                    )
+                                    fx.ptr_store(
+                                        xv[t].to(fx.BFloat16),
+                                        plds.s_conv_save.ptr
+                                        + (
+                                            fx.Int32((2 + t) * CONV_SAVE_STRIDE + 256)
+                                            + c_id
+                                        ),
+                                    )
                                     hv0, hv1, hv2 = hv1, hv2, xv[t]
                 else:
                     # Waves 4..7 (t4 = 0..127): Q, K, V conv1d + SiLU (L1-cached proj cpol=0!)
@@ -2424,7 +2595,10 @@ def _emit_kda_core_stage(
                     ch_q = h_off + c_id
                     ch_k = fx.Int32(PROJ) + ch_q
                     ch_v = fx.Int32(2 * PROJ) + h_off + v0 + c_vl
-                    t_cl = [fx.min(fx.Int32(t), n_tok - fx.Int32(1)) for t in range_constexpr(T_LIMIT)]
+                    t_cl = [
+                        fx.min(fx.Int32(t), n_tok - fx.Int32(1))
+                        for t in range_constexpr(T_LIMIT)
+                    ]
                     xq = [
                         fx.Float32(
                             buf_copy_load(
@@ -2461,39 +2635,133 @@ def _emit_kda_core_stage(
                         )
                         for t in range_constexpr(T_LIMIT)
                     ]
-                    wq = [fx.ptr_load(klds.s_conv_w.ptr + (fx.Int32(q * HD) + c_id)) for q in range_constexpr(CONV_W)]
-                    wk = [fx.ptr_load(klds.s_conv_w.ptr + (fx.Int32((CONV_W + q) * HD) + c_id)) for q in range_constexpr(CONV_W)]
-                    wv = [fx.ptr_load(klds.s_conv_w.ptr + (fx.Int32((2 * CONV_W + q) * HD) + c_id)) for q in range_constexpr(CONV_W)]
-                    hq = [fx.Float32(fx.ptr_load(klds.s_conv_h.ptr + (fx.Int32(q * HD) + c_id))) for q in range_constexpr(3)]
-                    hk = [fx.Float32(fx.ptr_load(klds.s_conv_h.ptr + (fx.Int32((3 + q) * HD) + c_id))) for q in range_constexpr(3)]
-                    hv = [fx.Float32(fx.ptr_load(klds.s_conv_h.ptr + (fx.Int32((6 + q) * HD) + c_id))) for q in range_constexpr(3)]
+                    wq = [
+                        fx.ptr_load(klds.s_conv_w.ptr + (fx.Int32(q * HD) + c_id))
+                        for q in range_constexpr(CONV_W)
+                    ]
+                    wk = [
+                        fx.ptr_load(
+                            klds.s_conv_w.ptr + (fx.Int32((CONV_W + q) * HD) + c_id)
+                        )
+                        for q in range_constexpr(CONV_W)
+                    ]
+                    wv = [
+                        fx.ptr_load(
+                            klds.s_conv_w.ptr + (fx.Int32((2 * CONV_W + q) * HD) + c_id)
+                        )
+                        for q in range_constexpr(CONV_W)
+                    ]
+                    hq = [
+                        fx.Float32(
+                            fx.ptr_load(klds.s_conv_h.ptr + (fx.Int32(q * HD) + c_id))
+                        )
+                        for q in range_constexpr(3)
+                    ]
+                    hk = [
+                        fx.Float32(
+                            fx.ptr_load(
+                                klds.s_conv_h.ptr + (fx.Int32((3 + q) * HD) + c_id)
+                            )
+                        )
+                        for q in range_constexpr(3)
+                    ]
+                    hv = [
+                        fx.Float32(
+                            fx.ptr_load(
+                                klds.s_conv_h.ptr + (fx.Int32((6 + q) * HD) + c_id)
+                            )
+                        )
+                        for q in range_constexpr(3)
+                    ]
 
-                    save_qk = fx.Int32(1) if const_expr(NVCH == 1) else (ch == fx.Int32(0)).select(fx.Int32(1), fx.Int32(0))
+                    save_qk = (
+                        fx.Int32(1)
+                        if const_expr(NVCH == 1)
+                        else (ch == fx.Int32(0)).select(fx.Int32(1), fx.Int32(0))
+                    )
                     if save_qk != 0:
                         fx.ptr_store(hq[1].to(fx.BFloat16), plds.s_conv_save.ptr + c_id)
-                        fx.ptr_store(hq[2].to(fx.BFloat16), plds.s_conv_save.ptr + (fx.Int32(CONV_SAVE_STRIDE) + c_id))
-                        fx.ptr_store(hk[1].to(fx.BFloat16), plds.s_conv_save.ptr + (fx.Int32(128) + c_id))
-                        fx.ptr_store(hk[2].to(fx.BFloat16), plds.s_conv_save.ptr + (fx.Int32(CONV_SAVE_STRIDE + 128) + c_id))
+                        fx.ptr_store(
+                            hq[2].to(fx.BFloat16),
+                            plds.s_conv_save.ptr + (fx.Int32(CONV_SAVE_STRIDE) + c_id),
+                        )
+                        fx.ptr_store(
+                            hk[1].to(fx.BFloat16),
+                            plds.s_conv_save.ptr + (fx.Int32(128) + c_id),
+                        )
+                        fx.ptr_store(
+                            hk[2].to(fx.BFloat16),
+                            plds.s_conv_save.ptr
+                            + (fx.Int32(CONV_SAVE_STRIDE + 128) + c_id),
+                        )
                     if c_id < fx.Int32(VCH):
-                        fx.ptr_store(hv[1].to(fx.BFloat16), plds.s_conv_save.ptr + (fx.Int32(256) + c_id))
-                        fx.ptr_store(hv[2].to(fx.BFloat16), plds.s_conv_save.ptr + (fx.Int32(CONV_SAVE_STRIDE + 256) + c_id))
+                        fx.ptr_store(
+                            hv[1].to(fx.BFloat16),
+                            plds.s_conv_save.ptr + (fx.Int32(256) + c_id),
+                        )
+                        fx.ptr_store(
+                            hv[2].to(fx.BFloat16),
+                            plds.s_conv_save.ptr
+                            + (fx.Int32(CONV_SAVE_STRIDE + 256) + c_id),
+                        )
 
                     hq0, hq1, hq2 = hq[0], hq[1], hq[2]
                     hk0, hk1, hk2 = hk[0], hk[1], hk[2]
                     hv0, hv1, hv2 = hv[0], hv[1], hv[2]
                     for t in range_constexpr(T_LIMIT):
-                        if const_expr(SINGLE_TOK or short_spec) or (fx.Int32(t) < n_tok):
-                            aq = hw_fma(xq[t], wq[3], hw_fma(hq2, wq[2], hw_fma(hq1, wq[1], hq0 * wq[0])))
-                            ak = hw_fma(xk[t], wk[3], hw_fma(hk2, wk[2], hw_fma(hk1, wk[1], hk0 * wk[0])))
-                            av = hw_fma(xv[t], wv[3], hw_fma(hv2, wv[2], hw_fma(hv1, wv[1], hv0 * wv[0])))
-                            fx.ptr_store(aq * hw_sigmoid(aq), klds.s_q.ptr + (fx.Int32(t * HD) + c_id))
-                            fx.ptr_store(ak * hw_sigmoid(ak), plds.s_k.ptr + (fx.Int32(t * HD) + c_id))
+                        if const_expr(SINGLE_TOK or short_spec) or (
+                            fx.Int32(t) < n_tok
+                        ):
+                            aq = hw_fma(
+                                xq[t],
+                                wq[3],
+                                hw_fma(hq2, wq[2], hw_fma(hq1, wq[1], hq0 * wq[0])),
+                            )
+                            ak = hw_fma(
+                                xk[t],
+                                wk[3],
+                                hw_fma(hk2, wk[2], hw_fma(hk1, wk[1], hk0 * wk[0])),
+                            )
+                            av = hw_fma(
+                                xv[t],
+                                wv[3],
+                                hw_fma(hv2, wv[2], hw_fma(hv1, wv[1], hv0 * wv[0])),
+                            )
+                            fx.ptr_store(
+                                aq * hw_sigmoid(aq),
+                                klds.s_q.ptr + (fx.Int32(t * HD) + c_id),
+                            )
+                            fx.ptr_store(
+                                ak * hw_sigmoid(ak),
+                                plds.s_k.ptr + (fx.Int32(t * HD) + c_id),
+                            )
                             if c_id < fx.Int32(VCH):
-                                fx.ptr_store(av * hw_sigmoid(av), klds.s_v.ptr + (fx.Int32(t * VCH) + c_id))
-                                fx.ptr_store(xv[t].to(fx.BFloat16), plds.s_conv_save.ptr + (fx.Int32((2 + t) * CONV_SAVE_STRIDE + 256) + c_id))
+                                fx.ptr_store(
+                                    av * hw_sigmoid(av),
+                                    klds.s_v.ptr + (fx.Int32(t * VCH) + c_id),
+                                )
+                                fx.ptr_store(
+                                    xv[t].to(fx.BFloat16),
+                                    plds.s_conv_save.ptr
+                                    + (
+                                        fx.Int32((2 + t) * CONV_SAVE_STRIDE + 256)
+                                        + c_id
+                                    ),
+                                )
                             if save_qk != 0:
-                                fx.ptr_store(xq[t].to(fx.BFloat16), plds.s_conv_save.ptr + (fx.Int32((2 + t) * CONV_SAVE_STRIDE) + c_id))
-                                fx.ptr_store(xk[t].to(fx.BFloat16), plds.s_conv_save.ptr + (fx.Int32((2 + t) * CONV_SAVE_STRIDE + 128) + c_id))
+                                fx.ptr_store(
+                                    xq[t].to(fx.BFloat16),
+                                    plds.s_conv_save.ptr
+                                    + (fx.Int32((2 + t) * CONV_SAVE_STRIDE) + c_id),
+                                )
+                                fx.ptr_store(
+                                    xk[t].to(fx.BFloat16),
+                                    plds.s_conv_save.ptr
+                                    + (
+                                        fx.Int32((2 + t) * CONV_SAVE_STRIDE + 128)
+                                        + c_id
+                                    ),
+                                )
                             hq0, hq1, hq2 = hq1, hq2, xq[t]
                             hk0, hk1, hk2 = hk1, hk2, xk[t]
                             hv0, hv1, hv2 = hv1, hv2, xv[t]
@@ -2512,7 +2780,9 @@ def _emit_kda_core_stage(
                         qss = wave_sum_f32(qss_p)
                         qsc = hw_rsq(qss + fx.Float32(1e-6)) * fx.Float32(Q_SCALE)
                         for e in range_constexpr(4):
-                            fx.ptr_store(qv[e] * qsc, klds.s_q.ptr + (t_base + fx.Int32(e)))
+                            fx.ptr_store(
+                                qv[e] * qsc, klds.s_q.ptr + (t_base + fx.Int32(e))
+                            )
                 else:
                     t_k = wave - fx.Int32(8)
                     if t_k < n_tok:
@@ -2524,7 +2794,9 @@ def _emit_kda_core_stage(
                         kss = wave_sum_f32(kss_p)
                         ksc = hw_rsq(kss + fx.Float32(1e-6))
                         for e in range_constexpr(4):
-                            fx.ptr_store(kv[e] * ksc, plds.s_k.ptr + (t_base + fx.Int32(e)))
+                            fx.ptr_store(
+                                kv[e] * ksc, plds.s_k.ptr + (t_base + fx.Int32(e))
+                            )
             else:
                 if wave < n_tok:
                     t_base = wave * fx.Int32(HD) + k0
@@ -2549,7 +2821,8 @@ def _emit_kda_core_stage(
 
             S = [
                 fx.ptr_load(
-                    klds.s_rstate.ptr + ((v_wave_local + fx.Int32(r)) * fx.Int32(HD) + k0),
+                    klds.s_rstate.ptr
+                    + ((v_wave_local + fx.Int32(r)) * fx.Int32(HD) + k0),
                     result_type=vec4_f32,
                 )
                 for r in range_constexpr(ROWS)
@@ -2703,9 +2976,7 @@ def _emit_kda_core_stage(
                     qd_part.append(
                         hw_fma(u2, qt[2], u0 * qt[0]) + hw_fma(u3, qt[3], u1 * qt[1])
                     )
-                    new_S.append(
-                        fx.Vector.from_elements([u0, u1, u2, u3], fx.Float32)
-                    )
+                    new_S.append(fx.Vector.from_elements([u0, u1, u2, u3], fx.Float32))
 
                 # Prefetch next token's at/kt BEFORE qd reduction + rstate/re_out stores!
                 t_nxt = fx.min(t_cur + fx.Int32(1), n_tok - fx.Int32(1))
@@ -2732,7 +3003,9 @@ def _emit_kda_core_stage(
                             _store_rstate_rows(st_out_buf0, st_head_base, new_S)
                     else:
                         if lane == 0:
-                            re_base = (t_cur - fx.Int32(1)) * fx.Int32(VCH) + v_wave_local
+                            re_base = (t_cur - fx.Int32(1)) * fx.Int32(
+                                VCH
+                            ) + v_wave_local
                             for r in range_constexpr(ROWS):
                                 fx.ptr_store(
                                     err_list[r],
@@ -2793,7 +3066,10 @@ def _emit_kda_core_stage(
         """Waves 0..3: decay projection of f_a."""
         fa = [
             buf_copy_load(
-                proj_bf16_8, fa_at + fx.Int32(j * 2), fx.BFloat16, unit_elems=8,
+                proj_bf16_8,
+                fa_at + fx.Int32(j * 2),
+                fx.BFloat16,
+                unit_elems=8,
                 cache_modifier=0,
             )
             for j in range_constexpr(8)
@@ -2808,7 +3084,9 @@ def _emit_kda_core_stage(
             wb.append(
                 [
                     fx.ptr_load(
-                        fx.add_offset(klds.s_wfb.ptr, fx.Uint64(off + fx.Int32(j * 16))),
+                        fx.add_offset(
+                            klds.s_wfb.ptr, fx.Uint64(off + fx.Int32(j * 16))
+                        ),
                         result_type=vec8_bf16,
                     )
                     for j in range_constexpr(8)
@@ -2816,14 +3094,20 @@ def _emit_kda_core_stage(
             )
         zero = _after_loads(fx.Float32(0.0))
         for h in range_constexpr(2):
-            accs.append(_rmem_vec(fx.Vector.from_elements([zero] * 8, fx.Float32), 8, fx.Float32))
+            accs.append(
+                _rmem_vec(
+                    fx.Vector.from_elements([zero] * 8, fx.Float32), 8, fx.Float32
+                )
+            )
         for j in range_constexpr(4):
             fa_t = _rmem_vec(
                 fa[2 * j].shuffle(fa[2 * j + 1], list(range(16))), 16, fx.BFloat16
             )
             for h in range_constexpr(2):
                 wb_t = _rmem_vec(
-                    wb[h][2 * j].shuffle(wb[h][2 * j + 1], list(range(16))), 16, fx.BFloat16
+                    wb[h][2 * j].shuffle(wb[h][2 * j + 1], list(range(16))),
+                    16,
+                    fx.BFloat16,
                 )
                 fx.gemm(wmma_atom, accs[h], fa_t, wb_t, accs[h])
         acc_v = [fx.Vector(a.load()) for a in accs]
@@ -2868,14 +3152,17 @@ def _emit_kda_core_stage(
             for r in range_constexpr(T_LIMIT + 2):
                 fx.ptr_store(
                     raw[r + 1],
-                    plds.s_conv_save.ptr + (fx.Int32(r * CONV_SAVE_STRIDE + save_col) + c_col),
+                    plds.s_conv_save.ptr
+                    + (fx.Int32(r * CONV_SAVE_STRIDE + save_col) + c_col),
                 )
 
     @traced
     def _short_norm(base, scale):
         """L2-normalize one token row, one row per wave."""
         x = fx.ptr_load(base, result_type=vec4_f32)
-        ss = wave_sum_f32(hw_fma(x[2], x[2], x[0] * x[0]) + hw_fma(x[3], x[3], x[1] * x[1]))
+        ss = wave_sum_f32(
+            hw_fma(x[2], x[2], x[0] * x[0]) + hw_fma(x[3], x[3], x[1] * x[1])
+        )
         sc = hw_rsq(ss + fx.Float32(1e-6))
         if const_expr(scale is not None):
             sc = sc * fx.Float32(scale)
@@ -2904,19 +3191,29 @@ def _emit_kda_core_stage(
         row0 = wave * fx.Int32(REC_ROWS)
         toks = []
         for t in range_constexpr(T_LIMIT):
-            at = fx.ptr_load(plds.s_a.ptr + (fx.Int32(t * HD) + k0), result_type=vec4_f32)
-            kt = fx.ptr_load(plds.s_k.ptr + (fx.Int32(t * HD) + k0), result_type=vec4_f32)
-            qt = fx.ptr_load(klds.s_q.ptr + (fx.Int32(t * HD) + k0), result_type=vec4_f32)
+            at = fx.ptr_load(
+                plds.s_a.ptr + (fx.Int32(t * HD) + k0), result_type=vec4_f32
+            )
+            kt = fx.ptr_load(
+                plds.s_k.ptr + (fx.Int32(t * HD) + k0), result_type=vec4_f32
+            )
+            qt = fx.ptr_load(
+                klds.s_q.ptr + (fx.Int32(t * HD) + k0), result_type=vec4_f32
+            )
             vt = _row_vals(klds.s_v.ptr + (fx.Int32(t * VCH) + row0))
             bt = fx.ptr_load(klds.s_beta.ptr + fx.Int32(t))
             toks.append((at, kt, qt, vt, bt))
         qd, errs, first = [], [], None
         for t in range_constexpr(T_LIMIT):
             at, kt, qt, vt, bt = toks[t]
-            dec = [[S[r][e] * at[e] for e in range_constexpr(4)] for r in range_constexpr(REC_ROWS)]
+            dec = [
+                [S[r][e] * at[e] for e in range_constexpr(4)]
+                for r in range_constexpr(REC_ROWS)
+            ]
             kd = dpp16_sum_batch_f32(
                 [
-                    hw_fma(d[2], kt[2], d[0] * kt[0]) + hw_fma(d[3], kt[3], d[1] * kt[1])
+                    hw_fma(d[2], kt[2], d[0] * kt[0])
+                    + hw_fma(d[3], kt[3], d[1] * kt[1])
                     for d in dec
                 ]
             )
@@ -2925,7 +3222,10 @@ def _emit_kda_core_stage(
                 err = (vt[r] - kd[r]) * bt
                 errs.append(err)
                 u = [hw_fma(err, kt[e], dec[r][e]) for e in range_constexpr(4)]
-                qd.append(hw_fma(u[2], qt[2], u[0] * qt[0]) + hw_fma(u[3], qt[3], u[1] * qt[1]))
+                qd.append(
+                    hw_fma(u[2], qt[2], u[0] * qt[0])
+                    + hw_fma(u[3], qt[3], u[1] * qt[1])
+                )
                 nxt.append(fx.Vector.from_elements(u, fx.Float32))
             S = nxt
             if const_expr(t == 0):
@@ -2935,7 +3235,9 @@ def _emit_kda_core_stage(
             for t in range_constexpr(T_LIMIT):
                 for r in range_constexpr(REC_ROWS):
                     at_r = fx.Int32(t * VCH + r) + row0
-                    fx.ptr_store(bf16_round(o_all[t * REC_ROWS + r]), klds.s_o.ptr + at_r)
+                    fx.ptr_store(
+                        bf16_round(o_all[t * REC_ROWS + r]), klds.s_o.ptr + at_r
+                    )
                     if const_expr(t > 0):
                         fx.ptr_store(
                             errs[t * REC_ROWS + r],
@@ -2953,8 +3255,12 @@ def _emit_kda_core_stage(
             base4 = ((i_h * fx.Int32(HD) + v0 + row0) * fx.Int32(HD) + k0) // 4
             for r in range_constexpr(REC_ROWS):
                 buf_copy_store(
-                    st_buf, base4 + fx.Int32(r * (HD // 4)), first[r], fx.Float32,
-                    unit_elems=4, cache_modifier=CPOL_NT,
+                    st_buf,
+                    base4 + fx.Int32(r * (HD // 4)),
+                    first[r],
+                    fx.Float32,
+                    unit_elems=4,
+                    cache_modifier=CPOL_NT,
                 )
 
     @traced
@@ -2997,7 +3303,8 @@ def _emit_kda_core_stage(
             if tid < fx.Int32(T_LIMIT):
                 buf_copy_store(
                     onrm_buf,
-                    ((i_n * fx.Int32(HV) + i_h) * fx.Int32(MAXT) + tid) * fx.Int32(NVCH) + ch,
+                    ((i_n * fx.Int32(HV) + i_h) * fx.Int32(MAXT) + tid) * fx.Int32(NVCH)
+                    + ch,
                     fx.Vector.from_elements([fx.Int32(0), tag_u], fx.Int32),
                     fx.Int32,
                     unit_elems=2,
@@ -3019,7 +3326,9 @@ def _emit_kda_core_stage(
                     bv = fx.Float32(
                         buf_copy_load(
                             proj_bf16_1,
-                            (bos + lane) * fx.Int32(N_IN) + fx.Int32(4 * PROJ + HD) + i_h,
+                            (bos + lane) * fx.Int32(N_IN)
+                            + fx.Int32(4 * PROJ + HD)
+                            + i_h,
                             fx.BFloat16,
                             unit_elems=1,
                             cache_modifier=0,
@@ -3045,8 +3354,14 @@ def _emit_kda_core_stage(
                 ]
                 recs = [
                     (
-                        fx.ptr_load(klds.s_ra.ptr + (fx.Int32(j * HD) + k0), result_type=vec4_f32),
-                        fx.ptr_load(klds.s_rk.ptr + (fx.Int32(j * HD) + k0), result_type=vec4_f32),
+                        fx.ptr_load(
+                            klds.s_ra.ptr + (fx.Int32(j * HD) + k0),
+                            result_type=vec4_f32,
+                        ),
+                        fx.ptr_load(
+                            klds.s_rk.ptr + (fx.Int32(j * HD) + k0),
+                            result_type=vec4_f32,
+                        ),
                         _row_vals(klds.s_re.ptr + (fx.Int32(j * VCH) + row0)),
                     )
                     for j in range_constexpr(T_LIMIT - 1)
@@ -3096,10 +3411,8 @@ def _emit_kda_core_stage(
                                     + (
                                         fx.Int64(rec_row_u)
                                         * fx.Int64(i32_stride_rec_row)
-                                        + fx.Int64(i_h)
-                                        * fx.Int64(i32_stride_rec_head)
-                                        + fx.Int64(t_rec)
-                                        * fx.Int64(i32_stride_rec_tok)
+                                        + fx.Int64(i_h) * fx.Int64(i32_stride_rec_head)
+                                        + fx.Int64(t_rec) * fx.Int64(i32_stride_rec_tok)
                                     )
                                     * 4
                                 )
@@ -3109,18 +3422,12 @@ def _emit_kda_core_stage(
                                 if const_expr(NVCH == 1) or (ch == 0):
                                     ra_s = fx.ptr_load(
                                         plds.s_a.ptr
-                                        + (
-                                            (t_rec + fx.Int32(1)) * fx.Int32(HD)
-                                            + k0
-                                        ),
+                                        + ((t_rec + fx.Int32(1)) * fx.Int32(HD) + k0),
                                         result_type=vec4_f32,
                                     )
                                     rk_s = fx.ptr_load(
                                         plds.s_k.ptr
-                                        + (
-                                            (t_rec + fx.Int32(1)) * fx.Int32(HD)
-                                            + k0
-                                        ),
+                                        + ((t_rec + fx.Int32(1)) * fx.Int32(HD) + k0),
                                         result_type=vec4_f32,
                                     )
                                     k4_off = k0 // 4
@@ -3143,10 +3450,7 @@ def _emit_kda_core_stage(
                                 if lane < fx.Int32(VCH // 4):
                                     re_s = fx.ptr_load(
                                         plds.s_re_out.ptr
-                                        + (
-                                            t_rec * fx.Int32(VCH)
-                                            + lane * fx.Int32(4)
-                                        ),
+                                        + (t_rec * fx.Int32(VCH) + lane * fx.Int32(4)),
                                         result_type=vec4_f32,
                                     )
                                     buf_copy_store(
@@ -3235,10 +3539,14 @@ def _emit_kda_core_stage(
                 if const_expr(SINGLE_TOK or (NVCH == 1)):
                     if tasks_per_xcc > fx.Int32(32):
                         lds_barrier()
-                        for k_off in range(slot + fx.Int32(32), tasks_per_xcc, fx.Int32(32)):
+                        for k_off in range(
+                            slot + fx.Int32(32), tasks_per_xcc, fx.Int32(32)
+                        ):
                             task_k = uniform(xcc * tasks_per_xcc + fx.Int32(k_off))
                             _phase_a_preload(task_k)
-                            i_hk = uniform((task_k % fx.Int32(HV * NVCH)) // fx.Int32(NVCH))
+                            i_hk = uniform(
+                                (task_k % fx.Int32(HV * NVCH)) // fx.Int32(NVCH)
+                            )
                             tag_k = uniform(per_head_wait_fn(i_hk))
                             _phase_b_compute(tag_k)
                             _phase_c_writeback()
@@ -3261,7 +3569,9 @@ def _emit_kda_core_stage(
                     if slot < tasks_per_xcc:
                         _phase_c_writeback()
                         lds_barrier()
-                    for k_off in range(slot + fx.Int32(32), tasks_per_xcc, fx.Int32(32)):
+                    for k_off in range(
+                        slot + fx.Int32(32), tasks_per_xcc, fx.Int32(32)
+                    ):
                         _phase_a_preload(xcc * tasks_per_xcc + fx.Int32(k_off))
                         lds_barrier()
                         _phase_b_compute(tag_cur)
@@ -3372,6 +3682,7 @@ def _build_kernel(key: KdaPersistKey):
     class PersistLds:
         """Small (~14..19.5 KB) KDA writeback state kept OUTSIDE StageLds so o_proj
         W_o TDM preload overlaps directly with deferred replay_rec + conv_state stores!"""
+
         s_a: fx.Array[fx.Float32, MAXT * HD, 16]
         s_k: fx.Array[fx.Float32, MAXT * HD, 16]
         s_re_out: fx.Array[fx.Float32, (MAXT - 1) * VCH, 16]
@@ -3398,17 +3709,20 @@ def _build_kernel(key: KdaPersistKey):
         s_onrm: fx.Array[fx.Float32, 16, 16]
 
     if key.stage_mode == "k1_pre":
+
         @fx.union
         class StageLds:
             in_ab: InAbLds
             red: RedLds
             kda: KdaLds
     elif key.stage_mode == "k2a_oproj":
+
         @fx.union
         class StageLds:
             out_ab: OutAbLds
             red: RedLds
     else:
+
         @fx.union
         class StageLds:
             in_ab: InAbLds
@@ -3493,12 +3807,16 @@ def _build_kernel(key: KdaPersistKey):
         #   [51..58]: per-CTA zero-atomic monotonic cta_gen[0..255] (128B-strided)
         bar1_xcc_i64 = bar_base_i64 + fx.Int64(xcc_u) * fx.Int64(4096)
         bar1_glb_i64 = bar_base_i64 + fx.Int64(8 * 4096)
-        bar2_xcc_i64 = bar_base_i64 + fx.Int64(9 * 4096) + fx.Int64(xcc_u) * fx.Int64(4096)
+        bar2_xcc_i64 = (
+            bar_base_i64 + fx.Int64(9 * 4096) + fx.Int64(xcc_u) * fx.Int64(4096)
+        )
         bar2_glb_i64 = bar_base_i64 + fx.Int64(17 * 4096)
         bar_head0_i64 = bar_base_i64 + fx.Int64(18 * 4096)
         bar_fa_i64 = bar_base_i64 + fx.Int64(42 * 4096)
         bar_fa_xcc0_i64 = bar_base_i64 + fx.Int64(43 * 4096)
-        cta_gen_i64 = bar_base_i64 + fx.Int64(51 * 4096) + fx.Int64(uniform(bid)) * fx.Int64(128)
+        cta_gen_i64 = (
+            bar_base_i64 + fx.Int64(51 * 4096) + fx.Int64(uniform(bid)) * fx.Int64(128)
+        )
         health_i64 = fx.Int64(fx.ptrtoint(arg_health))
 
         if const_expr(use_per_head_bar):
@@ -3541,9 +3859,7 @@ def _build_kernel(key: KdaPersistKey):
                 # gives two with four XCCs apiece. Read slots by lane before
                 # the arrival barrier, including for inactive CTAs. The clamp
                 # keeps every read within the active sequence table.
-                seq = uniform(
-                    fx.min(xcc_u >> fx.Int32(2), i32_num_seqs - fx.Int32(1))
-                )
+                seq = uniform(fx.min(xcc_u >> fx.Int32(2), i32_num_seqs - fx.Int32(1)))
                 idx0 = seq * i32_stride_idx_seq
                 cu_src = ptr_buf_tensor(arg_cu_seqlens, fx.Int32)
                 acc_src = ptr_buf_tensor(arg_num_acc, fx.Int32)
@@ -3579,7 +3895,11 @@ def _build_kernel(key: KdaPersistKey):
             klds = stage.kda.peek()
             core_dst = arg_core_buf if const_expr(key.stage_mode == "full") else arg_out
             bar2_arr = (
-                (lambda: grid_barrier_arrive_xcc(bar2_xcc_i64, bar2_glb_i64, tid, gen_ptr))
+                (
+                    lambda: grid_barrier_arrive_xcc(
+                        bar2_xcc_i64, bar2_glb_i64, tid, gen_ptr
+                    )
+                )
                 if const_expr(key.stage_mode == "full")
                 else None
             )
@@ -3662,11 +3982,13 @@ def _build_kernel(key: KdaPersistKey):
             # bar2_arrive already ran; issue B[0..1] W_o TDM -> hide deferred_wb() inside bar2 wait -> rolled o_proj!
             out_ab = stage.out_ab.peek()
             red_p = stage.red.peek().red.ptr
+
             def _wb_and_wait_bar2():
                 deferred_wb()
                 grid_barrier_wait_xcc(
                     bar2_glb_i64, health_i64, tid, gen_ptr, do_inv_l1=False
                 )
+
             _emit_tdm_gemm_stage(
                 tile_id=tile_out,
                 tid=tid,
@@ -3828,7 +4150,9 @@ def get_scratch(device: torch.device) -> dict[str, torch.Tensor]:
     return _SCRATCH_CACHE[idx]
 
 
-def compile_kda_persist(key: KdaPersistKey, device: torch.device) -> tuple[object, dict]:
+def compile_kda_persist(
+    key: KdaPersistKey, device: torch.device
+) -> tuple[object, dict]:
     """Compile offline (`compile_only=True`) and enforce occupancy >= 1 and 0 spills."""
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     ckey = (key, dev_idx)
@@ -3841,10 +4165,43 @@ def compile_kda_persist(key: KdaPersistKey, device: torch.device) -> tuple[objec
     p_i32 = ptr_arg(sc["dummy_i32"], fx.Int32)
     compiled = flyc.compile(
         launch,
-        p_bf16, p_bf16, p_bf16, p_f32, p_f32, p_f32, p_bf16, p_f32,
-        p_i32, p_i32, p_i32, p_bf16, p_bf16, p_bf16, p_f32, p_i32,
-        p_bf16, p_bf16, p_i32, p_i32, p_i32,
-        8, 1, 8, 16, 1, 7, 8, 1, 1, 1, 1, 1, 1, 1, -5.0, 1e-5,
+        p_bf16,
+        p_bf16,
+        p_bf16,
+        p_f32,
+        p_f32,
+        p_f32,
+        p_bf16,
+        p_f32,
+        p_i32,
+        p_i32,
+        p_i32,
+        p_bf16,
+        p_bf16,
+        p_bf16,
+        p_f32,
+        p_i32,
+        p_bf16,
+        p_bf16,
+        p_i32,
+        p_i32,
+        p_i32,
+        8,
+        1,
+        8,
+        16,
+        1,
+        7,
+        8,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        -5.0,
+        1e-5,
         fx.Stream(None),
         compile_only=True,
     )
@@ -3861,7 +4218,9 @@ def compile_kda_persist(key: KdaPersistKey, device: torch.device) -> tuple[objec
     return compiled, stats
 
 
-def _validate_cuda(t: torch.Tensor, name: str, dtype: torch.dtype, align: int = 2) -> None:
+def _validate_cuda(
+    t: torch.Tensor, name: str, dtype: torch.dtype, align: int = 2
+) -> None:
     if not (t.is_cuda and t.dtype == dtype and t.numel() > 0):
         raise ValueError(
             f"kda_persist: invalid {name}: cuda={t.is_cuda} dtype={t.dtype} numel={t.numel()}"
@@ -3993,7 +4352,46 @@ def run_kda_persist(
             and (replay_records.stride(1) & 3) == 0
             and (replay_records.stride(2) & 3) == 0
         )
-        assert replay_record_rows.is_contiguous() and replay_record_rows.numel() >= num_seqs
+        assert (
+            replay_record_rows.is_contiguous()
+            and replay_record_rows.numel() >= num_seqs
+        )
+
+    if (
+        stage_mode == "k1_pre"
+        and num_seqs <= FLOW_MAX_SEQS
+        and has_cu
+        and has_acc
+        and has_ext
+        and state_idx.dim() == 2
+        and (num_seqs == 1 or M >= 4)
+        and M <= num_seqs * num_slots
+        and replay_records.shape[2] >= max(num_slots - 1, 1)
+    ):
+        from vllm.models.kimi_k3.amd.kda_mono import kda_flow_gfx1250
+
+        return kda_flow_gfx1250.run_flow(
+            x=x,
+            w_in=w_in,
+            w_fb=w_fb,
+            a_log=a_log,
+            dt_bias=dt_bias,
+            conv_w=conv_w,
+            conv_state=conv_state,
+            rstate=rstate,
+            state_idx=state_idx,
+            cu_seqlens=cu_seqlens,
+            num_acc=num_acc,
+            norm_w=norm_w,
+            out=out,
+            num_seqs=num_seqs,
+            num_slots=num_slots,
+            lower_bound=lower_bound,
+            norm_eps=norm_eps,
+            replay_records=replay_records,
+            replay_record_rows=replay_record_rows,
+            rows=MAXT * num_seqs,
+        )
 
     m_bucket = select_m_bucket(M)
     nvch = select_nvch(num_seqs, single_tok) if stage_mode != "k2a_oproj" else 1

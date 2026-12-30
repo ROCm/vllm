@@ -40,6 +40,7 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
     FullAttentionManager,
+    MambaManager,
     SlidingWindowManager,
     get_kv_cache_kind,
 )
@@ -107,6 +108,14 @@ class StoreRequestState:
     num_stored_blocks: list[int]
     store_events: set[int] = field(default_factory=set)
     finished: bool = False
+    # Prefix length the request resumed from, GPU and CPU hits together.
+    num_cached_tokens: int = 0
+
+
+# At most this share of the GPU blocks waits for a store. A waiting block stays
+# referenced, so a backend that is slower than the requests would otherwise take
+# the whole GPU pool from them.
+MAX_STORE_BACKLOG = 0.5
 
 
 class _StoreAdmission(Enum):
@@ -133,6 +142,7 @@ class BoundaryStoreStats:
     published: int = 0
     stored: int = 0
     dropped_cpu_full: int = 0
+    dropped_backlog: int = 0
     dropped_request_gone: int = 0
     skipped_already_cached: int = 0
     skipped_in_flight: int = 0
@@ -455,6 +465,11 @@ class SimpleCPUOffloadScheduler:
                 request=request,
                 block_ids=tuple([] for _ in range(num_groups)),
                 num_stored_blocks=[0] * num_groups,
+                num_cached_tokens=(
+                    request.prefill_stats.num_cached_tokens
+                    if request.prefill_stats is not None
+                    else 0
+                ),
             )
 
         if num_local_tokens := self._pending_local_hits.pop(req_id, None):
@@ -715,7 +730,7 @@ class SimpleCPUOffloadScheduler:
         num_groups = len(self.cpu_kv_cache_config.kv_cache_groups)
         # Dedup against blocks already scheduled.
         in_flight = self._in_flight_store_gpu_blocks
-        num_free = cpu_block_pool.get_num_free_blocks()
+        num_free = self._get_num_storable_blocks()
 
         block_state = scheduler_output.kv_connector_block_state
         boundary_offloads = (
@@ -757,6 +772,10 @@ class SimpleCPUOffloadScheduler:
                     continue
                 if admission is _StoreAdmission.ALREADY_CACHED:
                     stats.skipped_already_cached += 1
+                    self._refresh_cpu_copy(gpu_block)
+                    continue
+                if num_free <= 0 and cpu_block_pool.get_num_free_blocks() > 0:
+                    stats.dropped_backlog += 1
                     continue
                 if num_free <= 0:
                     stats.dropped_cpu_full += 1
@@ -889,7 +908,7 @@ class SimpleCPUOffloadScheduler:
             self.cpu_coordinator.get_num_cacheable_tokens(confirmed_tokens),
             len(request.block_hashes) * self.hash_block_size,
         )
-        num_free = self.cpu_block_pool.get_num_free_blocks()
+        num_free = self._get_num_storable_blocks()
 
         for g, group_gpu_ids in enumerate(block_ids_by_group):
             if g not in self.prefix_cacheable_group_ids:
@@ -923,10 +942,10 @@ class SimpleCPUOffloadScheduler:
                         continue
                     gpu_block = recovered
                     gpu_block_id = gpu_block.block_id
-                if (
-                    self._classify_store_candidate(gpu_block)
-                    is not _StoreAdmission.READY
-                ):
+                admission = self._classify_store_candidate(gpu_block)
+                if admission is not _StoreAdmission.READY:
+                    if admission is _StoreAdmission.ALREADY_CACHED:
+                        self._refresh_cpu_copy(gpu_block)
                     advanced_per_group[g] += 1
                     continue
                 if len(gpu_block_ids) >= num_free:
@@ -1009,6 +1028,28 @@ class SimpleCPUOffloadScheduler:
                     block_meta.append(meta_by_hash)
 
         return gpu_block_ids, advanced_per_group, block_meta
+
+    def _get_num_storable_blocks(self) -> int:
+        """Return how many more GPU blocks may be stored now."""
+        assert self._gpu_block_pool is not None
+        limit = int(self._gpu_block_pool.num_gpu_blocks * MAX_STORE_BACKLOG)
+        return min(
+            self.cpu_block_pool.get_num_free_blocks(),
+            max(0, limit - len(self._in_flight_store_gpu_blocks)),
+        )
+
+    def _refresh_cpu_copy(self, gpu_block: "KVCacheBlock") -> None:
+        """Move the CPU copy of a block that was computed again to the MRU end.
+
+        The store is skipped, but the old copy can be the next one to be
+        evicted, which would leave a gap in the prefix of the running request.
+        """
+        cpu_block = self.cpu_block_pool.cached_block_hash_to_block.get_one_block(
+            gpu_block.block_hash
+        )
+        if cpu_block is not None:
+            self.cpu_block_pool.touch([cpu_block])
+            self.cpu_block_pool.free_blocks([cpu_block])
 
     def _classify_store_candidate(self, gpu_block: "KVCacheBlock") -> _StoreAdmission:
         if gpu_block.is_null:
@@ -1128,6 +1169,7 @@ class SimpleCPUOffloadScheduler:
                     and req_id not in self._pending_finished_stores
                 ):
                     self._requeue_cpu_prefix(state.request)
+                    self._deprioritize_superseded_state(state)
                     self._cleanup_store_request(req_id)
 
     def _process_store_completion(
@@ -1287,6 +1329,7 @@ class SimpleCPUOffloadScheduler:
                     store_state.finished = True  # Defer: stores in-flight
                 else:
                     self._requeue_cpu_prefix(request)
+                    self._deprioritize_superseded_state(store_state)
                     self._cleanup_store_request(req_id)
 
         return False, None
@@ -1319,7 +1362,7 @@ class SimpleCPUOffloadScheduler:
                 # positional scan above already selected it. Appending again
                 # would allocate two CPU blocks for one GPU block.
                 and partial_tail not in gpu_ids
-                and len(gpu_ids) < self.cpu_block_pool.get_num_free_blocks()
+                and len(gpu_ids) < self._get_num_storable_blocks()
             ):
                 gpu_ids.append(partial_tail)
                 if block_meta is not None:
@@ -1476,6 +1519,42 @@ class SimpleCPUOffloadScheduler:
         blocks = [blk for grp in hit for blk in grp if not blk.is_null]
         self.cpu_block_pool.touch(blocks)
         self.cpu_block_pool.free_blocks(reversed(blocks))
+
+    def _deprioritize_superseded_state(self, state: StoreRequestState) -> None:
+        """Evict the Mamba state first that a finished request superseded.
+
+        Every turn of a conversation stores one more state, and only the last
+        two can still be resumed from. The GPU cache manager applies this rule
+        to its own copies but does not see hits served from the CPU, so replay
+        the request on the managers of the CPU pool.
+        """
+        request = state.request
+        managers = [
+            (group_id, manager)
+            for group_id, manager in enumerate(
+                self.cpu_coordinator.single_type_managers
+            )
+            if group_id in self.prefix_cacheable_group_ids
+            and isinstance(manager, MambaManager)
+        ]
+        if not managers:
+            return
+        max_length = len(request.block_hashes) * self.hash_block_size
+        latest, num_latest, _ = self.cpu_coordinator.find_longest_cache_hit(
+            request.block_hashes, max_length
+        )
+        if num_latest <= state.num_cached_tokens:
+            return
+        resumed, num_resumed, _ = self.cpu_coordinator.find_longest_cache_hit(
+            request.block_hashes, state.num_cached_tokens
+        )
+        for group_id, manager in managers:
+            if num_resumed and num_resumed == state.num_cached_tokens:
+                manager._req_hit[request.request_id] = get_block_hash(
+                    resumed[group_id][-1].block_hash
+                )
+            manager._record_tip(request.request_id, latest[group_id][-1])
+            manager._deprioritize_superseded_state(request)
 
     def _cleanup_store_request(self, req_id: str) -> None:
         """Release store metadata for a request.

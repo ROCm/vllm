@@ -153,6 +153,22 @@ class KimiMLP(nn.Module):
                 "Only silu and situ are supported."
             )
         self._interleaved_gate_up = False
+        self._fast_situ_and_mul = None
+        if get_current_vllm_config().kernel_config.rocm_fast_situ_and_mul:
+            from vllm.platforms.rocm import on_gfx1250
+
+            if (
+                on_gfx1250()
+                and rocm_aiter_ops.is_enabled()
+                and isinstance(self.act_fn, SituAndMul)
+                and (self.act_fn.beta, self.act_fn.linear_beta) == (4.0, 25.0)
+            ):
+                from aiter.ops.flydsl.situ_and_mul_gfx1250 import situ_and_mul_gfx1250
+
+                self._fast_situ_and_mul = situ_and_mul_gfx1250
+                init_logger(__name__).info_once(
+                    "Kimi-K3 MLP activation: AITER situ_and_mul_gfx1250"
+                )
 
     def get_input_quant_key(self) -> QuantKey | None:
         return get_input_quant_key(self.gate_up_proj)
@@ -163,13 +179,18 @@ class KimiMLP(nn.Module):
             or x.shape[-1] == self.gate_up_proj.input_size
         ):
             gate_up, _ = self.gate_up_proj(x)
-            if self._interleaved_gate_up:
-                gate_up = (
-                    gate_up.view(*gate_up.shape[:-1], -1, 2, 16)
-                    .transpose(-3, -2)
-                    .reshape_as(gate_up)
+            if self._fast_situ_and_mul is not None:
+                x = self._fast_situ_and_mul(
+                    gate_up, interleaved=self._interleaved_gate_up
                 )
-            x = self.act_fn(gate_up)
+            else:
+                if self._interleaved_gate_up:
+                    gate_up = (
+                        gate_up.view(*gate_up.shape[:-1], -1, 2, 16)
+                        .transpose(-3, -2)
+                        .reshape_as(gate_up)
+                    )
+                x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
         return x
 
@@ -276,6 +297,8 @@ def _apply_attn_res(
     output_norm: RMSNorm | None = None,
     block_write_idx: int = -1,
     quant_key: QuantKey | None = None,
+    schedule: dict[str, Any] | None = None,
+    call_idx: int = -1,
 ) -> torch.Tensor | QuantizedActivation:
     fuse_quant = quant_key == kFp8DynamicTokenSym and not envs.VLLM_BATCH_INVARIANT
     result = attn_res(
@@ -292,6 +315,8 @@ def _apply_attn_res(
         quant_dtype=cast(torch.dtype, kFp8DynamicTokenSym.dtype)
         if fuse_quant
         else None,
+        schedule=schedule,
+        call_idx=call_idx,
     )
     if fuse_quant:
         assert isinstance(result, tuple)
@@ -314,6 +339,8 @@ def _all_reduce_attn_res(
     output_norm: RMSNorm | None = None,
     block_write_idx: int = -1,
     quant_key: QuantKey | None = None,
+    schedule: dict[str, Any] | None = None,
+    call_idx: int = -1,
 ) -> tuple[torch.Tensor | QuantizedActivation, torch.Tensor]:
     """AttnRes whose delta (or, without prefix_sum, prefix) is the TP all-reduce
     of this rank's partial: aiter's fused Lamport all-reduce + AttnRes where it
@@ -363,6 +390,8 @@ def _all_reduce_attn_res(
         output_norm=output_norm,
         block_write_idx=block_write_idx,
         quant_key=quant_key,
+        schedule=schedule,
+        call_idx=call_idx,
     ), new_prefix
 
 
@@ -548,6 +577,8 @@ class KimiMoE(nn.Module):
                     param.data.zero_()
         self.merged_front_weight: torch.Tensor | None = None
         self._merged_front_gluon = False
+        self._front_gemm_weight: torch.Tensor | None = None
+        self._front_gemm_max_tokens = 0
         self._mono_max_tokens = 0
 
     def _maybe_init_monokernel(self) -> None:
@@ -732,6 +763,9 @@ class KimiMoE(nn.Module):
         }
         self._stageb_ready = bool(use_persist and peer_ctx is not None)
         self._mono_max_tokens = kcfg.rocm_latent_moe_monokernel_max_tokens
+        if kcfg.rocm_moe_front_gemm:
+            self._front_gemm_weight = w_front_ilv
+            self._enable_front_gemm()
         if use_persist and self._mono_max_tokens > 0:
             from vllm.models.kimi_k3.amd.ops.latent_moe_persist_gfx1250 import (
                 _m_bucket,
@@ -789,12 +823,11 @@ class KimiMoE(nn.Module):
 
         runner, shared = self.experts, self.shared_experts
         # gfx1250: merged GEMM on aiter Gluon (hipBLASLt fp32-out takes ~340 us)
-        gluon = (
-            on_gfx1250()
-            and get_current_vllm_config().kernel_config.rocm_merged_moe_front
-        )
+        kcfg = get_current_vllm_config().kernel_config
+        front_gemm = on_gfx1250() and kcfg.rocm_moe_front_gemm
+        gluon = on_gfx1250() and kcfg.rocm_merged_moe_front and not front_gemm
         if (
-            not (on_gfx950() or gluon)
+            not (on_gfx950() or gluon or front_gemm)
             or not rocm_aiter_ops.is_enabled()
             or envs.VLLM_BATCH_INVARIANT
             or not isinstance(runner, ROCmLatentMoERunner)
@@ -815,7 +848,7 @@ class KimiMoE(nn.Module):
         layers = (shared.gate_up_proj, self.gate, self.routed_expert_down_proj)
         # shared gate_up shard: 1536 rows at TP8 (gfx950), 3072 at TP4 (gfx1250)
         if [tuple(layer.weight.shape) for layer in layers] != [
-            (3072 if gluon else 1536, 7168),
+            (3072 if gluon or front_gemm else 1536, 7168),
             (896, 7168),
             (3584, 7168),
         ] or not all(
@@ -824,14 +857,31 @@ class KimiMoE(nn.Module):
             for layer in layers
         ):
             return
-        merged = refill_derived(
-            self, "merged_front_weight", torch.cat([layer.weight for layer in layers])
-        )
+        if front_gemm:
+            from vllm.models.kimi_k3.amd.ops.latent_moe_mono_gfx1250 import (
+                make_interleaved_front_weight,
+            )
+
+            merged = refill_derived(
+                self,
+                "_front_gemm_weight",
+                make_interleaved_front_weight(*(layer.weight for layer in layers)),
+            )
+            shared._interleaved_gate_up = True
+        else:
+            merged = refill_derived(
+                self,
+                "merged_front_weight",
+                torch.cat([layer.weight for layer in layers]),
+            )
         start = 0
         for layer in layers:
             end = start + layer.weight.shape[0]
             layer.weight.data = merged[start:end]
             start = end
+        if front_gemm:
+            self._enable_front_gemm()
+            return
         runner.merged_front_core = self._merged_front_core
         self._merged_front_gluon = gluon
         if gluon:
@@ -892,6 +942,53 @@ class KimiMoE(nn.Module):
             runner._forward_impl(routed_input, router_logits, shared_input),
         )
 
+    def _enable_front_gemm(self) -> None:
+        kcfg = get_current_vllm_config().kernel_config
+        runner = cast(ROCmLatentMoERunner, self.experts)
+        runner.merged_front_core = self._front_gemm_core
+        self._front_gemm_max_tokens = kcfg.rocm_moe_front_gemm_max_tokens
+        init_logger(__name__).info_once(
+            "Kimi-K3.1 MoE front: one AITER GEMM launch for steps of %d to %d tokens",
+            self._mono_max_tokens + 1,
+            self._front_gemm_max_tokens,
+        )
+
+    def _front_gemm_core(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """gate_up with its activation, router and latent projection in one GEMM."""
+        from aiter.ops.flydsl.moe_front_gemm import moe_front_gemm
+
+        runner = cast(ROCmLatentMoERunner, self.experts)
+        shared = self.shared_experts
+        assert shared is not None and self._front_gemm_weight is not None
+        act = cast(SituAndMul, shared.act_fn)
+        num_tokens = hidden_states.shape[0]
+        shared_input = hidden_states.new_empty(
+            num_tokens, shared.gate_up_proj.weight.shape[0] // 2
+        )
+        router_logits = hidden_states.new_empty(
+            num_tokens, self.gate.weight.shape[0], dtype=torch.float32
+        )
+        routed_input = hidden_states.new_empty(num_tokens, self.moe_hidden_size)
+        if not moe_front_gemm(
+            hidden_states,
+            self._front_gemm_weight,
+            shared_input,
+            router_logits,
+            routed_input,
+            beta=act.beta,
+            linear_beta=act.linear_beta,
+        ):  # nothing was launched: no tile for this step or an unfit tensor
+            router_logits, _ = self.gate(hidden_states)
+            routed_input, shared_input = runner.apply_routed_input_transform(
+                hidden_states
+            )
+        return cast(
+            tuple[torch.Tensor, torch.Tensor],
+            runner._forward_impl(routed_input, router_logits, shared_input),
+        )
+
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         num_tokens, hidden_size = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_size)
@@ -904,7 +1001,10 @@ class KimiMoE(nn.Module):
             runner = cast(ROCmLatentMoERunner, self.experts)
             final_hidden_states = runner.forward_monokernel(hidden_states)
             return final_hidden_states.view(num_tokens, hidden_size)
-        if self.merged_front_weight is not None:
+        if (
+            self.merged_front_weight is not None
+            or num_tokens <= self._front_gemm_max_tokens
+        ):
             runner = cast(ROCmLatentMoERunner, self.experts)
             final_hidden_states = runner.forward_merged_front(hidden_states)
             return final_hidden_states.view(num_tokens, hidden_size)
@@ -1321,6 +1421,7 @@ class KimiDecoderLayer(nn.Module):
         *,
         attn_in_precomputed: torch.Tensor | None = None,
         next_attn_res: tuple | None = None,
+        schedule: dict[str, Any] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         prefix_sum = hidden_states
         attention_quant_key = (
@@ -1345,6 +1446,8 @@ class KimiDecoderLayer(nn.Module):
                 output_norm=self.input_layernorm,
                 block_write_idx=block_write_idx,
                 quant_key=attention_quant_key,
+                schedule=schedule,
+                call_idx=2 * self.layer_idx,
             )
         else:
             hidden_states = _apply_attn_res(
@@ -1357,6 +1460,8 @@ class KimiDecoderLayer(nn.Module):
                 output_norm=self.input_layernorm,
                 block_write_idx=block_write_idx,
                 quant_key=attention_quant_key,
+                schedule=schedule,
+                call_idx=2 * self.layer_idx,
             )
 
         mlp_valid_blocks = self.prev_valid_blocks + (
@@ -1376,7 +1481,11 @@ class KimiDecoderLayer(nn.Module):
         if use_stageb_k2:
             # K1: KDA/DSA returns core [M, 3072] (skipping standalone o_proj + AR!)
             core = self._run_self_attn(positions, hidden_states, skip_o_proj=True)
-            if core.is_cuda and core.dtype == torch.bfloat16 and core.shape == (m_tokens, 3072):
+            if (
+                core.is_cuda
+                and core.dtype == torch.bfloat16
+                and core.shape == (m_tokens, 3072)
+            ):
                 if not core.is_contiguous():
                     core = core.contiguous()
                 import vllm.models.kimi_k3.amd.ops.latent_moe_mono_gfx1250  # noqa: F401
@@ -1449,6 +1558,8 @@ class KimiDecoderLayer(nn.Module):
                 mlp_valid_blocks,
                 output_norm=self.post_attention_layernorm,
                 quant_key=mlp_quant_key,
+                schedule=schedule,
+                call_idx=2 * self.layer_idx + 1,
             )
             hidden_states = self.mlp(hidden_states)
             return prefix_sum, block_residual, hidden_states
@@ -1468,6 +1579,8 @@ class KimiDecoderLayer(nn.Module):
             delta=prefix_delta,
             output_norm=self.post_attention_layernorm,
             quant_key=mlp_quant_key,
+            schedule=schedule,
+            call_idx=2 * self.layer_idx + 1,
         )
 
         hidden_states = self.mlp(hidden_states)
@@ -1573,6 +1686,12 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
 
             self._k3_sp_prefill = SPPrefill(vllm_config)
 
+        self._attn_res_schedule = None
+        if vllm_config.kernel_config.rocm_attn_res_schedule:
+            from vllm.models.kimi_k3.amd.ops.attn_res_schedule import AttnResSchedule
+
+            self._attn_res_schedule = AttnResSchedule(vllm_config)
+
     def _new_block_residual(
         self, hidden_states: torch.Tensor, num_blocks: int
     ) -> torch.Tensor:
@@ -1647,6 +1766,11 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
             hidden_states = intermediate_tensors["hidden_states"]
             residual = intermediate_tensors["residual"]
 
+        schedule = None
+        if self._attn_res_schedule is not None:
+            # Ahead of the sequence-parallel branch: the first step allocates.
+            schedule = self._attn_res_schedule.start(self, hidden_states, step)
+
         sp = self._k3_sp_prefill
         if sp is not None and sp.eligible(
             hidden_states, positions, intermediate_tensors, step
@@ -1710,14 +1834,19 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
                 m_tok = hidden_states.shape[0]
                 stageb_active = (
                     layer._stageb_k2_ready()
-                    and 1 <= m_tok <= min(layer._stageb_k2_max_m, layer.mlp._mono_max_tokens)
+                    and 1
+                    <= m_tok
+                    <= min(layer._stageb_k2_max_m, layer.mlp._mono_max_tokens)
                     and hidden_states.is_cuda
                     and hidden_states.is_contiguous()
                     and hidden_states.dtype == torch.bfloat16
                     and hidden_states.shape[1] == 7168
                 )
                 next_attn_res = None
-                if stageb_active and (layer_idx + 1) not in self.aux_hidden_state_layers:
+                if (
+                    stageb_active
+                    and (layer_idx + 1) not in self.aux_hidden_state_layers
+                ):
                     if layer_idx + 1 < self.end_layer:
                         nxt = self.layers[layer_idx + 1]
                         nxt_qkey = (
@@ -1730,8 +1859,10 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
                         if (
                             nxt.use_attn_residuals
                             and nxt_qkey is None
-                            and nxt.self_attention_res_norm.weight.dtype == torch.bfloat16
-                            and nxt.self_attention_res_proj.weight.dtype == torch.bfloat16
+                            and nxt.self_attention_res_norm.weight.dtype
+                            == torch.bfloat16
+                            and nxt.self_attention_res_proj.weight.dtype
+                            == torch.bfloat16
                             and nxt.input_layernorm.weight.dtype == torch.bfloat16
                         ):
                             next_attn_res = (
@@ -1758,6 +1889,7 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
                     delta_is_partial,
                     attn_in_precomputed=attn_in_precomputed,
                     next_attn_res=next_attn_res,
+                    schedule=schedule,
                 )
                 if stageb_active and layer._last_stageb_k2_ran:
                     if next_attn_res is not None:
@@ -1799,6 +1931,8 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
                 self.output_attn_res_proj,
                 self.output_attn_res_norm,
                 attn_res_block_num,
+                schedule=schedule,
+                call_idx=2 * self.end_layer,
             )
         else:
             hidden_states = _apply_attn_res(
@@ -1808,6 +1942,8 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
                 self.output_attn_res_norm,
                 attn_res_block_num,
                 delta=prefix_delta,
+                schedule=schedule,
+                call_idx=2 * self.end_layer,
             )
         # NOTE: the final norm is applied in compute_logits instead of here.
         if aux_hidden_states:

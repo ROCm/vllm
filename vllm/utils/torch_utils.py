@@ -1059,6 +1059,20 @@ def eager_bypass_custom_op(
     return wrapper
 
 
+def is_plain_eager(x: torch.Tensor) -> bool:
+    """Whether a custom op called on `x` would do nothing but run its GPU body:
+    nothing is compiled or traced, no torch mode is active, `x` is a plain GPU
+    tensor. The caller can then run the body itself, which saves the dispatcher
+    pass of several µs."""
+    return (
+        not torch.compiler.is_compiling()
+        and type(x) is torch.Tensor
+        and x.is_cuda
+        and torch._C._len_torch_dispatch_stack() == 0
+        and torch._C._len_torch_function_stack() == 0
+    )
+
+
 # Keep this at the end of the module: it resolves current_platform, which can
 # load platform plugins that import from this (then partially initialized)
 # module, so everything else here must already be defined.

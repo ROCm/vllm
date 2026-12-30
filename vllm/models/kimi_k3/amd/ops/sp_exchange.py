@@ -9,16 +9,23 @@ from vllm.triton_utils import tl, triton
 
 @triton.jit
 def _publish(
-    X, Latent, Logits, Dest, rank, size,
-    PACK: tl.constexpr, BLOCK: tl.constexpr,
+    X,
+    Latent,
+    Logits,
+    Dest,
+    rank,
+    size,
+    PACK: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
     # Express all three regions in 32-bit words so FP32 scores stay exact.
     pid = tl.program_id(0)
     nx = size * 3584
     nl = size * 1792
     ng = size * 896
-    for block in range(pid, (nx + nl + ng if PACK else nx) // BLOCK,
-                       tl.num_programs(0)):
+    for block in range(
+        pid, (nx + nl + ng if PACK else nx) // BLOCK, tl.num_programs(0)
+    ):
         start = block * BLOCK
         index = start + tl.arange(0, BLOCK)
         if PACK:
@@ -48,6 +55,9 @@ class Exchange:
             raise ValueError("Expected four local ranks")
         self.rank = tp.rank_in_group
         self.buf = symm_mem.empty((8192 * 6272,), dtype=torch.int32, device=dev)
+        # The new buffer and its signal flags are cleared without a wait. A late
+        # clear would erase the signals of peers that are in their first barrier.
+        torch.cuda.synchronize(dev)
         self.handle = symm_mem.rendezvous(self.buf, tp.device_group.group_name)
         ptrs = self.handle.buffer_ptrs
         if len(ptrs) != 4 or not all(p and p % 256 == 0 for p in ptrs):

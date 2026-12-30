@@ -20,7 +20,11 @@ from vllm.utils.flashinfer import (
     is_flashinfer_cutedsl_bf16_gemm_supported,
 )
 from vllm.utils.platform_utils import num_compute_units
-from vllm.utils.torch_utils import direct_register_custom_op, eager_bypass_custom_op
+from vllm.utils.torch_utils import (
+    direct_register_custom_op,
+    eager_bypass_custom_op,
+    is_plain_eager,
+)
 
 logger = init_logger(__name__)
 
@@ -477,9 +481,35 @@ def lmhead_skinny_guard_permits(weight: torch.Tensor, n: int) -> bool:
     return False
 
 
+@functools.cache
+def _gfx1250_gemm() -> Callable[..., torch.Tensor] | None:
+    """The gemm_a16w16 of AITER if this process runs every 2D FP16 and BF16
+    GEMM on it (gfx1250), else None. The settings that decide it are fixed at
+    startup, so rocm_unquantized_gemm_impl does not check them per call.
+
+    It is the body of the AITER op, without a second pass through the
+    dispatcher: the caller runs inside a custom op already."""
+    from vllm.platforms.rocm import on_gfx1250
+
+    if (
+        envs.VLLM_BATCH_INVARIANT
+        or not on_gfx1250()
+        or not use_aiter_triton_gemm(1, 1, 1, torch.bfloat16)
+    ):
+        return None
+    from aiter.ops.triton.gemm_a16w16 import gemm_a16w16_
+
+    return getattr(gemm_a16w16_, "_eager_body", gemm_a16w16_)
+
+
 def rocm_unquantized_gemm_impl(
     x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None
 ) -> torch.Tensor:
+    if x.dim() == 2 and x.dtype in (torch.float16, torch.bfloat16):
+        gemm = _gfx1250_gemm()
+        if gemm is not None:
+            return gemm(x, weight, bias)
+
     if envs.VLLM_BATCH_INVARIANT:
         from vllm.model_executor.determinism.batch_invariant import (
             linear_batch_invariant,
@@ -625,6 +655,8 @@ def rocm_unquantized_gemm(
     # through the device-agnostic fallback instead of hard-crashing.
     if not x.is_cuda:
         return default_unquantized_gemm(layer, x, weight, bias)
+    if is_plain_eager(x):
+        return rocm_unquantized_gemm_impl(x, weight, bias)
     return torch.ops.vllm.rocm_unquantized_gemm(x, weight, bias)
 
 

@@ -7,6 +7,13 @@ from __future__ import annotations
 import torch
 import triton
 
+from vllm.logger import init_logger
+from vllm.models.kimi_k3.amd.dspark_mono.draft_head_gfx1250 import DraftHead
+from vllm.models.kimi_k3.amd.dspark_mono.draft_persist_gfx1250 import (
+    WINDOW,
+    DraftKey,
+    DraftPersist,
+)
 from vllm.models.kimi_k3.amd.dspark_mono.ops_gfx1250 import (
     CTX_ROWS,
     HEAD_DIM,
@@ -26,9 +33,14 @@ from vllm.models.kimi_k3.amd.dspark_mono.ops_gfx1250 import (
     markov_tdm,
     qkv_rope_kv_tdm,
 )
+from vllm.models.kimi_k3.amd.specialized_decode.runtime.peer import tp_agree
+
+logger = init_logger(__name__)
 
 MAX_QUERY_LEN = 8
 MAX_MARKOV_REQS = 16
+# Request buckets where one launch for the attention half of a layer beats four.
+FUSED_ATTENTION_REQS = (1, 2, 4)
 
 
 class DSparkMono:
@@ -65,6 +77,23 @@ class DSparkMono:
         )
         self.mk_best = buf(MAX_MARKOV_REQS * 16, dtype=torch.uint64)
         self.mk_cnt = buf(MAX_MARKOV_REQS * 32, dtype=torch.int32)
+        self.persist = DraftPersist(device)
+        for reqs in FUSED_ATTENTION_REQS:
+            for first_layer in (True, False):
+                self.persist.prepare(DraftKey(reqs, first_layer))
+        self.head: DraftHead | None = None
+
+    def connect_head(self, group, rank: int) -> None:
+        """Set up the shared head on all ranks of the CPU group `group`, or on none."""
+        ready = False
+        try:
+            head = DraftHead(self.device, group, rank)
+            head.prewarm()
+            ready = True
+        except RuntimeError as err:
+            logger.warning("DSpark draft head in one launch is off: %s", err)
+        if tp_agree(ready, group):
+            self.head = head
 
     @staticmethod
     def _check_kv(
@@ -128,6 +157,45 @@ class DSparkMono:
             value_cache,
             self.part_qkv,
             self.cnt_qkv,
+            eps,
+        )
+
+    def fuses_attention(
+        self, num_seqs: int, rows: int, max_query_len: int, window: int
+    ) -> bool:
+        """Whether `attention_half` serves a batch."""
+        bucket = self.persist.bucket(num_seqs, rows, max_query_len)
+        return bucket in FUSED_ATTENTION_REQS and window == WINDOW
+
+    def attention_half(
+        self,
+        w: dict[str, torch.Tensor],
+        cos_sin: torch.Tensor,
+        res_in: torch.Tensor,
+        h_in: torch.Tensor | None,
+        res_out: torch.Tensor | None,
+        positions: torch.Tensor,
+        meta: dict,
+        eps: float,
+    ) -> torch.Tensor:
+        """`qkv`, attention and this rank's part of o_proj in one launch."""
+        self._check_kv(meta["key_cache"], meta["value_cache"], meta["slot_mapping"])
+        return self.persist.attention_half(
+            w,
+            cos_sin,
+            res_in,
+            h_in,
+            res_out,
+            positions,
+            meta["slot_mapping"],
+            meta["key_cache"],
+            meta["value_cache"],
+            meta["block_table"],
+            meta["seq_lens"],
+            meta["query_start_loc"],
+            meta["num_seqs"],
+            meta["max_query_len"],
+            self.out[: res_in.shape[0]],
             eps,
         )
 

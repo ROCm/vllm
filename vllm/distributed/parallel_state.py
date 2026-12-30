@@ -60,6 +60,7 @@ from vllm.utils.network_utils import get_distributed_init_method
 from vllm.utils.system_utils import suppress_stdout
 from vllm.utils.torch_utils import (
     direct_register_custom_op,
+    is_plain_eager,
 )
 
 if TYPE_CHECKING:
@@ -745,7 +746,7 @@ class GroupCoordinator:
         if self.world_size == 1:
             return input_
 
-        if self.use_custom_op_call:
+        if self.use_custom_op_call and not is_plain_eager(input_):
             return torch.ops.vllm.all_reduce(input_, group_name=self.unique_name)
         else:
             return self._all_reduce_out_place(input_)
@@ -779,7 +780,7 @@ class GroupCoordinator:
             f"Invalid dim ({dim}) for input tensor with shape {input_.size()}"
         )
 
-        if self.use_custom_op_call:
+        if self.use_custom_op_call and not is_plain_eager(input_):
             return torch.ops.vllm.all_gather(
                 input_, dim, world_size, group_name=self.unique_name
             )

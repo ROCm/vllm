@@ -105,7 +105,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
         from vllm.distributed.device_communicators.flashinfer_pcie_ipc_all_reduce import (  # noqa: E501
             FlashInferPcieIpcAllReduce,
         )
-        from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
+        from vllm.distributed.device_communicators.pynccl import (
+            PyNcclCommunicator,
+            defer_comm_warmup_on_rocm,
+        )
         from vllm.distributed.device_communicators.quick_all_reduce import (
             QuickAllReduce,
         )
@@ -113,10 +116,15 @@ class CudaCommunicator(DeviceCommunicatorBase):
 
         self.pynccl_comm: PyNcclCommunicator | None = None
         if self.world_size > 1:
-            self.pynccl_comm = PyNcclCommunicator(
-                group=self.cpu_group if tcp_store_group is None else tcp_store_group,
-                device=self.device,
-            )
+            # The warm-up all-reduce makes RCCL allocate 2 to 3 GiB of buffers. Without
+            # it they come with the first real use, which most groups never have.
+            with defer_comm_warmup_on_rocm():
+                self.pynccl_comm = PyNcclCommunicator(
+                    group=(
+                        self.cpu_group if tcp_store_group is None else tcp_store_group
+                    ),
+                    device=self.device,
+                )
             if is_symmetric_memory_enabled():
                 register_nccl_symmetric_ops(self.pynccl_comm)
 

@@ -201,6 +201,34 @@ if TYPE_CHECKING:
 _MAX_SPLIT_SIZE_MB = 21
 
 
+def _wait_for_page_moves(timeout: float = 30.0, quiet_time: float = 1.0) -> None:
+    """Wait until the kernel has stopped moving pages between memory areas.
+
+    Loading the weights fills the host memory with file cache, and the kernel
+    compacts it afterwards. ROCm registers pinned host memory without locking
+    it. When its pages move, the driver stops all GPU queues of the process, and
+    a stop inside the first collective can block that collective for good.
+    """
+
+    def num_moved() -> int:
+        with open("/proc/vmstat") as f:
+            return next(int(x.split()[1]) for x in f if x.startswith("pgmigrate_succ"))
+
+    start = time.monotonic()
+    quiet_since, last = start, num_moved()
+    while (now := time.monotonic()) - quiet_since < quiet_time:
+        if now - start > timeout:
+            logger.warning("The kernel still moves pages after %.0f s.", timeout)
+            return
+        time.sleep(0.1)
+        moved = num_moved()
+        if moved - last > 1000:
+            quiet_since = time.monotonic()
+        last = moved
+    if (waited := time.monotonic() - start) > 2 * quiet_time:
+        logger.info("Waited %.1f s until the kernel had moved its pages.", waited)
+
+
 class Worker(WorkerBase):
     def __init__(
         self,
@@ -725,6 +753,7 @@ class Worker(WorkerBase):
 
         """
         maybe_apply_startup_plan(self)
+        _wait_for_page_moves()
 
         if kv_cache_memory_bytes := self.cache_config.kv_cache_memory_bytes:
             # still need a profile run which compiles the model for

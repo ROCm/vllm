@@ -34,6 +34,7 @@ class MetricName:
 OUTCOME_TO_FIELD = {
     "stored": "stored",
     "dropped_cpu_full": "dropped_cpu_full",
+    "dropped_backlog": "dropped_backlog",
     "dropped_request_gone": "dropped_request_gone",
     "dropped_null_block": "dropped_null_block",
     "dropped_not_hashed": "dropped_not_hashed",

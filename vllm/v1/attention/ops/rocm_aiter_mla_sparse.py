@@ -19,6 +19,7 @@ from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.triton_utils.launch_plans import LaunchPlans
 from vllm.utils.torch_utils import (
     LayerNameType,
     async_tensor_h2d,
@@ -494,6 +495,9 @@ def _cp_gather_indexer_quant_cache_gfx950_kernel(
     tl.store(dst_k_ptr + offset, val, mask=valid_block)
 
 
+_GATHER_PLANS = LaunchPlans(_cp_gather_indexer_quant_cache_kernel)
+
+
 def cp_gather_indexer_k_quant_cache_triton(
     k_cache: torch.Tensor,  # [num_blocks, block_size, head_dim + 4]
     k_fp8: torch.Tensor,
@@ -520,7 +524,7 @@ def cp_gather_indexer_k_quant_cache_triton(
         layout = "SHUFFLE" if indexer_k_cache_is_shuffled(block_size) else "NORMAL"
     else:
         layout = cache_layout
-    kernel_args = (
+    tensors = (
         k_cache_value,
         k_cache_scale,
         k_fp8,
@@ -528,6 +532,16 @@ def cp_gather_indexer_k_quant_cache_triton(
         block_table,
         cu_seqlen,
         token_to_seq,
+    )
+    key = None
+    if not _ON_GFX950:
+        key = _GATHER_PLANS.key(
+            *tensors, block_size, layout, block_tile_size, head_tile_size
+        )
+        if _GATHER_PLANS.repeat(key, *tensors):
+            return
+    kernel_args = (
+        *tensors,
         block_size,
         block_table_stride,
         k_cache_value.stride(0),
@@ -545,7 +559,9 @@ def cp_gather_indexer_k_quant_cache_triton(
             num_blocks,
         )
     else:
-        _cp_gather_indexer_quant_cache_kernel[grid](
+        _GATHER_PLANS.launch(
+            key,
+            grid,
             *kernel_args,
             num_tokens,
             cu_seqlen.shape[0] - 1,

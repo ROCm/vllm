@@ -97,6 +97,9 @@ def _workspace(nbytes: int, device: torch.device) -> _Workspace:
     if _workspace_buffer is None:
         group = get_tp_group().device_group
         storage = symm_mem.empty(nbytes, dtype=torch.uint8, device=device)
+        # The new buffer and its signal flags are cleared without a wait. A late
+        # clear would erase the signals of peers that are in their first barrier.
+        torch.accelerator.synchronize()
         handle = symm_mem.rendezvous(storage, group.group_name)
         peer_ptrs = torch.tensor(
             [

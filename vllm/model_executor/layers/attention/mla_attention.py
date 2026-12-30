@@ -1393,7 +1393,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 raise ValueError(f"Unsupported quant_key: {quant_key}")
             return quant_output
 
-        if self.use_pcp and output_padded.shape[0] > num_actual_toks:
+        if output_padded.shape[0] > num_actual_toks:
             output_padded[num_actual_toks:].zero_()
         return output_padded
 

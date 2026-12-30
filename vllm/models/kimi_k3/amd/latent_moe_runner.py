@@ -24,12 +24,13 @@ from vllm.model_executor.layers.fused_moe.prepare_finalize.no_dp_ep import (
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import (
     MoERunner,
     _layer_name_type,
+    _moe_forward_shared,
     _resolve_layer_name,
     get_layer_from_name,
 )
 from vllm.model_executor.layers.quantization.online.fp8 import Fp8PtpcOnlineLinearMethod
 from vllm.model_executor.layers.quantization.online.mxfp4 import Mxfp4OnlineLinearMethod
-from vllm.utils.torch_utils import direct_register_custom_op
+from vllm.utils.torch_utils import direct_register_custom_op, is_plain_eager
 
 if TYPE_CHECKING:
     from vllm.models.kimi_k3.amd.linear import KimiRoutedInputLinear
@@ -132,9 +133,12 @@ class ROCmLatentMoERunner(MoERunner):
         # hidden_shard += latent @ up_proj_shard.T, accumulated in the GEMM's
         # beta-add epilogue so folding in the shared partial costs no kernel.
         if self._gluon_up_proj:
-            torch.ops.vllm.kimi_k3_latent_up_proj_add(
-                latent, up_proj_shard, shared_output, shard_start
+            up_proj_add = (
+                _kimi_k3_latent_up_proj_add
+                if is_plain_eager(latent)
+                else torch.ops.vllm.kimi_k3_latent_up_proj_add
             )
+            up_proj_add(latent, up_proj_shard, shared_output, shard_start)
         else:
             hidden_shard.addmm_(latent, up_proj_shard.t())
 
@@ -198,7 +202,13 @@ class ROCmLatentMoERunner(MoERunner):
                 )
             )
 
-        result = self._forward_entry(
+        # _tail_shardable implies shared experts, so the entry is moe_forward_shared.
+        forward_entry = (
+            _moe_forward_shared
+            if is_plain_eager(hidden_states)
+            else self._forward_entry
+        )
+        result = forward_entry(
             hidden_states,
             router_logits,
             shared_experts_input,
@@ -221,7 +231,12 @@ class ROCmLatentMoERunner(MoERunner):
         return self._maybe_add_zero_expert_output(result)
 
     def forward_merged_front(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        shared_output, fused_output = torch.ops.vllm.kimi_k3_moe_front(
+        moe_front = (
+            _kimi_k3_moe_front
+            if is_plain_eager(hidden_states)
+            else torch.ops.vllm.kimi_k3_moe_front
+        )
+        shared_output, fused_output = moe_front(
             hidden_states, self._encode_layer_name(), self.moe_config.hidden_dim
         )
         result = self._shard_up_proj_tail(fused_output, shared_output, None)
@@ -358,10 +373,12 @@ def _kimi_k3_latent_up_proj_add(
     shared_output: torch.Tensor,
     shard_start: int,
 ) -> None:
-    from aiter.ops.triton.gemm.basic.gemm_a16w16 import gemm_a16w16
+    from aiter.ops.triton.gemm.basic.gemm_a16w16 import gemm_a16w16_
 
+    # Skip AITER's op too: this runs below a custom op or as a plain eager call.
+    gemm = getattr(gemm_a16w16_, "_eager_body", gemm_a16w16_)
     hidden_shard = shared_output.narrow(-1, shard_start, weight.shape[0])
-    gemm_a16w16(latent, weight, y=hidden_shard, add_residual=True)
+    gemm(latent, weight, y=hidden_shard, add_residual=True)
 
 
 def _kimi_k3_latent_up_proj_add_fake(

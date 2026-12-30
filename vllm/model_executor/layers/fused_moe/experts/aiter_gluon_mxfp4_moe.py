@@ -49,9 +49,9 @@ class AiterGluonMxfp4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
         super().__init__(moe_config, quant_config)
         self.topk = moe_config.experts_per_token
         self.flydsl = AiterFlydslMxfp4Experts(moe_config, quant_config)
-        self.gluon_min_tokens = (
-            get_current_vllm_config().kernel_config.aiter_gluon_moe_min_tokens
-        )
+        kernel_config = get_current_vllm_config().kernel_config
+        self.gluon_min_tokens = kernel_config.aiter_gluon_moe_min_tokens
+        self.use_a4w4 = kernel_config.aiter_gluon_moe_a4w4
         from aiter.ops.triton.moe import moe_op_gemm_a8w4
 
         # AITER builds with moe_a8w4_forward build the omar maps on the GPU.
@@ -212,13 +212,21 @@ class AiterGluonMxfp4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
             )
             return output
 
-        from aiter.ops.triton.moe.moe_op_gemm_a8w4 import moe_a8w4_forward
+        if self.use_a4w4:
+            from aiter.ops.flydsl.moe_a4w4_gfx1250 import (
+                moe_a4w4_forward as moe_forward,
+            )
+        else:
+            from aiter.ops.triton.moe.moe_op_gemm_a8w4 import (
+                moe_a8w4_forward as moe_forward,
+            )
 
         logger.info_once(
-            "Kimi-K3 routed MoE: AITER Gluon a8w4 chain (moe_a8w4_forward)",
+            "Kimi-K3 routed MoE: AITER %s chain",
+            "a4w4 (moe_a4w4_forward)" if self.use_a4w4 else "Gluon a8w4",
             scope="global",
         )
-        return moe_a8w4_forward(
+        return moe_forward(
             hidden_states,
             router_logits,
             self.gluon_weights,

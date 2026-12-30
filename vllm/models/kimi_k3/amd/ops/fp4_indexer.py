@@ -11,6 +11,7 @@ natural page holds its 64 keys' payloads token-major, then their scales.
 import torch
 
 from vllm.triton_utils import tl, triton
+from vllm.triton_utils.launch_plans import LaunchPlans
 
 
 def decode_tile_size(max_model_len: int, width: int, topk: int, heads: int) -> int:
@@ -215,6 +216,9 @@ def _quantize_prologue(
             tl.store(Cache + page * CS + 4096 + offset * 4 + tl.arange(0, 4), scales)
 
 
+_PROLOGUE_PLANS = LaunchPlans(_quantize_prologue)
+
+
 def quantize_prologue(
     q: torch.Tensor,
     keys: torch.Tensor,
@@ -233,6 +237,21 @@ def quantize_prologue(
     """One launch for quantize_queries(natural=True), the index weights and
     LayerNorm + store_keys(natural=True) of the raw keys; same bytes as those.
     slots=None (profiling run) skips the cache write."""
+    tensors = (
+        q,
+        keys,
+        values,
+        norm_weight,
+        norm_bias,
+        weights if slots is None else cache,
+        weights if slots is None else slots,
+        payload,
+        scales,
+        weights,
+    )
+    key = _PROLOGUE_PLANS.key(*tensors, slots is None, eps, weight_scale, softmax_scale)
+    if _PROLOGUE_PLANS.repeat(key, *tensors):
+        return
     rows, heads, _ = q.shape
     if q.stride(2) != 1 or keys.stride(1) != 1 or values.stride(1) != 1:
         raise ValueError("FP4 prologue requires unit-stride heads, keys and values")
@@ -245,17 +264,10 @@ def quantize_prologue(
         if slots.ndim != 1 or slots.numel() > rows or slots.stride(0) != 1:
             raise ValueError("Each key requires at most one slot entry")
     if rows:
-        _quantize_prologue[(rows, heads + 1)](
-            q,
-            keys,
-            values,
-            norm_weight,
-            norm_bias,
-            weights if slots is None else cache,
-            weights if slots is None else slots,
-            payload,
-            scales,
-            weights,
+        _PROLOGUE_PLANS.launch(
+            key,
+            (rows, heads + 1),
+            *tensors,
             0 if slots is None else slots.numel(),
             eps,
             weight_scale,

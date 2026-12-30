@@ -24,6 +24,7 @@ from vllm.model_executor.layers.attention.sparse_mla_attention import (
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
 from vllm.triton_utils import tl, triton
+from vllm.triton_utils.launch_plans import LaunchPlans
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import np_to_pinned_tensor
 from vllm.v1.attention.backend import (
@@ -96,6 +97,9 @@ def _pack_valid_rows(
     tl.store(dest + start + slot, value, keep)
 
 
+_PACK_PLANS = LaunchPlans(_pack_valid_rows)
+
+
 def _compact_dcp_indices(
     indices: torch.Tensor, counts: torch.Tensor | None = None
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -120,8 +124,12 @@ def _compact_dcp_indices(
         alloc = torch.empty if rows else torch.zeros
         indptr = alloc(rows + 1, dtype=torch.int32, device=indices.device)
     packed = torch.empty(indices.numel(), dtype=indices.dtype, device=indices.device)
-    if rows:
-        _pack_valid_rows[(rows,)](
+    tensors = (indices, indptr, packed, *([] if counts is None else [counts]))
+    key = _PACK_PLANS.key(*tensors)
+    if rows and not _PACK_PLANS.repeat(key, *tensors):
+        _PACK_PLANS.launch(
+            key,
+            (rows,),
             indices,
             indices.stride(0),
             indptr,

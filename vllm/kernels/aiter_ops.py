@@ -10,7 +10,7 @@ from vllm import ir
 from vllm._aiter_ops import is_aiter_found_and_supported
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import next_power_of_2
-from vllm.utils.torch_utils import direct_register_custom_op
+from vllm.utils.torch_utils import direct_register_custom_op, is_plain_eager
 
 current_platform.import_kernels()
 
@@ -97,12 +97,16 @@ def rms_norm(
     assert x.dtype in (torch.float16, torch.bfloat16)
     if weight is None:
         weight = torch.ones(x.shape[-1], device=x.device, dtype=x.dtype)
+    if is_plain_eager(x):
+        return _rms_norm_impl(x, weight, epsilon)
     return torch.ops.vllm_aiter.rms_norm(x, weight, epsilon)
 
 
 def _rms_norm_impl(x: Tensor, weight: Tensor, variance_epsilon: float) -> Tensor:
     from aiter import rms_norm
 
+    # Skip AITER's op too: this runs below a custom op or as a plain eager call.
+    rms_norm = getattr(rms_norm, "_eager_body", rms_norm)
     if x.dim() > 2:
         x_original_shape = x.shape
         x = x.reshape(-1, x_original_shape[-1])

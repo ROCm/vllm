@@ -17,7 +17,7 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.utils import refill_derived
 from vllm.platforms import current_platform
-from vllm.utils.torch_utils import direct_register_custom_op
+from vllm.utils.torch_utils import direct_register_custom_op, is_plain_eager
 
 logger = init_logger(__name__)
 
@@ -340,9 +340,12 @@ class GateLinear(ReplicatedLinear):
             torch.float32,
             torch.bfloat16,
         ):
-            output = torch.ops.vllm.fp32_router_gemm_dispatch(
-                x, self.weight, self.allow_bf16x3_router_gemm
+            router_gemm = (
+                fp32_router_gemm_dispatch_impl
+                if is_plain_eager(x)
+                else torch.ops.vllm.fp32_router_gemm_dispatch
             )
+            output = router_gemm(x, self.weight, self.allow_bf16x3_router_gemm)
             return self._return(output)
 
         # Tier 3: cuteDSL ll_fp32w_gemm (SM90+, bf16/fp32 in, fp32 out)

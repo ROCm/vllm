@@ -9,6 +9,8 @@
 
 
 import functools
+from collections.abc import Callable
+from typing import Any
 
 import torch
 
@@ -158,20 +160,16 @@ def _gluon_attn_res_importable() -> bool:
     return True
 
 
-def _use_gluon_attn_res(
-    prefix: torch.Tensor, blocks: torch.Tensor, num_blocks: int
-) -> bool:
-    """gfx1250 Gluon AttnRes (ROCm/aiter): bf16, hidden 7168, up to 8 blocks."""
+@functools.cache
+def _gluon_attn_res() -> tuple[Callable, Callable] | None:
+    """ROCm/aiter's Gluon AttnRes for gfx1250: the single call and the scheduled one."""
     from vllm.platforms.rocm import on_gfx1250
 
-    return (
-        on_gfx1250()
-        and prefix.dtype == torch.bfloat16
-        and prefix.shape[1] == 7168
-        and num_blocks <= 8
-        and blocks.stride(1) == prefix.shape[1]
-        and _gluon_attn_res_importable()
-    )
+    if not on_gfx1250() or not _gluon_attn_res_importable():
+        return None
+    from aiter.ops.triton.gluon.attn_res_gluon import attn_res, attn_res_inplace
+
+    return attn_res, attn_res_inplace
 
 
 def attn_res(
@@ -187,7 +185,11 @@ def attn_res(
     output_norm_eps: float,
     *,
     quant_dtype: torch.dtype | None = None,
+    schedule: dict[str, Any] | None = None,
+    call_idx: int = -1,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """`schedule` (AttnResSchedule.start) and the index of this call in it let the
+    call read block mixtures that an earlier call of the step computed."""
     num_tokens, hidden_size = prefix.shape
     assert prefix.stride(-1) == 1
     assert delta is None or delta.stride(-1) == 1
@@ -197,10 +199,33 @@ def attn_res(
     assert output_norm_weight is None or output_norm_weight.stride(-1) == 1
     if quant_dtype is not None:
         assert quant_dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
-    if _use_gluon_attn_res(prefix, blocks, num_blocks):
-        from aiter.ops.triton.gluon.attn_res_gluon import attn_res as gluon_attn_res
-
-        return gluon_attn_res(
+    gluon = _gluon_attn_res()
+    # bf16, hidden 7168, up to 8 blocks
+    if (
+        gluon is not None
+        and prefix.dtype == torch.bfloat16
+        and hidden_size == 7168
+        and num_blocks <= 8
+        and blocks.stride(1) == hidden_size
+    ):
+        # The other calls stay on the single-call kernels, tuned for each depth.
+        if schedule is not None and schedule["role"][call_idx] != "plain":
+            return gluon[1](
+                prefix,
+                delta,
+                blocks,
+                norm_weight,
+                qk_weight,
+                output_norm_weight,
+                num_blocks,
+                block_write_idx,
+                eps,
+                output_norm_eps,
+                quant_dtype=quant_dtype,
+                schedule=schedule,
+                call_idx=call_idx,
+            )
+        return gluon[0](
             prefix,
             delta,
             blocks,

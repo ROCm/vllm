@@ -1221,6 +1221,9 @@ class Scheduler(SchedulerInterface):
 
                 # Get already-cached tokens.
                 if request.num_computed_tokens == 0:
+                    if self._shares_running_prefill(request):
+                        skip_request(request_queue)
+                        continue
                     if request.resumable and self.num_hash_lookahead_tokens:
                         # Resident KV can retain a discarded streaming token's
                         # hash. Recomputing KV must use the current token sequence.
@@ -3044,6 +3047,31 @@ class Scheduler(SchedulerInterface):
         if ec_events:
             batch = ECEventBatch(ts=time.time(), events=ec_events)
             self.ec_event_publisher.publish(batch)
+
+    def _shares_running_prefill(self, request: Request) -> bool:
+        """Whether a running request is computing a prompt that starts `request`.
+
+        Requests with the same long context, e.g. the subagents of a session,
+        often arrive together. Admitting the next one while the first is still
+        being computed computes the context twice, so let it wait and hit the
+        cache instead. With one step of prefill left, waiting saves too little.
+        """
+        if (
+            not self.cache_config.enable_prefix_caching
+            or request.prefix_cache_hit_limit is not None
+        ):
+            return False
+        for other in self.running:
+            num_left = other.num_prompt_tokens - other.num_computed_tokens
+            if num_left <= self.max_num_scheduled_tokens:
+                continue
+            last = other.num_prompt_tokens // self.hash_block_size - 1
+            if (
+                0 <= last < min(len(other.block_hashes), len(request.block_hashes))
+                and other.block_hashes[last] == request.block_hashes[last]
+            ):
+                return True
+        return False
 
     def _ec_transfer_pending(self, request: Request, num_computed_tokens: int) -> bool:
         """Whether an encoder input this request needs is still in transit."""

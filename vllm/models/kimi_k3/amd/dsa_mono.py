@@ -44,11 +44,11 @@ if TYPE_CHECKING:
 
 _MAX_ROWS = 128  # verified crossover M* = 128 on gfx1250 (auto-fallback above)
 # Persistent FlyDSL monokernel M-thresholds (rows = batch * next_n). Above them the
-# persistent L2 sparse-MLA tail (DCP1) / DCP-L2a+L2b (DCP>1) is not faster than the
-# production Gluon/Triton chain (cold-L2 ABBA: 0.88-0.99x at M=24..48), so
+# persistent kernels are not faster than the production Gluon/Triton chain, so
 # forward_decode falls through to the production path. Merge rule: min() with any
-# other per-stage threshold (e.g. indexer).
-_PERSIST_DSA_DCP1_MAX_ROWS = 16
+# other per-stage threshold (e.g. indexer). DCP1 above 16 rows also asks
+# dsa_persist_gfx1250.faster_than_chain for the number of requests.
+_PERSIST_DSA_DCP1_MAX_ROWS = 48
 _PERSIST_DSA_DCP_MAX_ROWS = 16
 # Off: its sampled threshold misses on real contexts (many near-equal scores) and the
 # exact fallback then takes 3.5-4.4 ms a layer at 340K keys (production: 0.05 ms).
@@ -657,6 +657,14 @@ class KimiK3DSADecodeMono:
                 p_bt_idx = p_bt_idx[::p_per_req]
             mla_cache_u8 = rocm_aiter_ops.k3_mla_640()._k3_mla_640_cache(kv_cache)
             mla_bt = attn_metadata.block_table
+            from .dsa_persist_gfx1250 import (
+                faster_than_chain,
+                run_persist_dsa_dcp_back,
+                run_persist_dsa_dcp_front,
+                run_persist_dsa_dcp_mla,
+                run_persist_dsa_decode,
+            )
+
             if (
                 1 <= p_next_n <= 8
                 and 1 <= p_batch <= 32
@@ -674,14 +682,13 @@ class KimiK3DSADecodeMono:
                 and mla_cache_u8.stride(1) == 640
                 and mla_cache_u8.stride(2) == 1
                 and (mla_cache_u8.stride(0) * mla_cache_u8.element_size()) % 640 == 0
-            ):
-                from .dsa_persist_gfx1250 import (
-                    run_persist_dsa_dcp_back,
-                    run_persist_dsa_dcp_front,
-                    run_persist_dsa_dcp_mla,
-                    run_persist_dsa_decode,
+                and (
+                    dcp_ws > 1
+                    or faster_than_chain(
+                        rows, p_batch, mla_bt.shape[1], o_proj_weight is not None
+                    )
                 )
-
+            ):
                 if self.w_front is None:
                     self.build_weights()
                 assert self.w_front is not None and self.w_mid is not None

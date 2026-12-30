@@ -367,6 +367,21 @@ class KernelConfig:
     rocm_latent_moe_monokernel_max_tokens: int = Field(default=64, ge=1, le=128)
     """Largest decode batch size routed to rocm_latent_moe_monokernel (M* = 64)."""
 
+    rocm_moe_front_gemm: bool = False
+    """If True, on gfx1250 the front of a Kimi-K3.1 TP4 latent-MoE layer (router,
+    latent down-projection, shared-expert gate_up with its activation) runs as one
+    AITER GEMM launch for steps above the MoE monokernel's limit and up to
+    rocm_moe_front_gemm_max_tokens. Takes the place of rocm_merged_moe_front."""
+
+    rocm_moe_front_gemm_max_tokens: int = Field(default=7168, ge=1, le=7168)
+    """Largest step that runs rocm_moe_front_gemm; larger ones run three GEMMs."""
+
+    rocm_fast_situ_and_mul: bool = False
+    """If True, on gfx1250 the SiTU activation of the Kimi-K3 MLPs (beta 4, linear
+    beta 25) runs on AITER's situ_and_mul_gfx1250. It also reads the interleaved
+    gate_up output of rocm_latent_moe_monokernel and rocm_moe_front_gemm as it is,
+    which the default kernel needs reordered first."""
+
     rocm_latent_moe_routed_first: bool = False
     """If True, the Kimi-K3 ROCm latent MoE captures its routed experts before the
     aux-stream shared experts (same fork point and kernels), so HIP graph replay
@@ -407,6 +422,18 @@ class KernelConfig:
     one-shot all-reduce + AttnRes kernel) for steps of up to 128 rows; larger
     steps keep the all-reduce followed by AttnRes. The all-reduce is bit-exact;
     the AttnRes output may differ in the last bit (another fp32 sum order)."""
+
+    rocm_attn_res_schedule: bool = False
+    """If True, on gfx1250 eager Kimi-K3 steps of more than 1024 rows run AttnRes on
+    aiter's mix-ahead schedule: from the fifth block on, one call also computes the
+    block mixtures of up to 23 later calls. Allocates 23 FP32 rows per token of the
+    largest step it takes (5.4 GB at 8192 rows), which the KV cache loses. Results
+    differ in rounding only. Captured graphs, sequence-parallel prefill steps and
+    quantized inputs keep the single calls. Weights are read at the first step, so
+    do not reload them."""
+
+    rocm_attn_res_schedule_max_tokens: int = Field(default=8192, ge=1025)
+    """Largest step that runs rocm_attn_res_schedule. Its buffer has this size."""
 
     rocm_swa_split_draft_attn: bool = False
     """If True, on gfx1250 the Triton attention backend sends short multi-token
@@ -500,6 +527,11 @@ class KernelConfig:
     aiter_gluon_moe_min_tokens: int = Field(default=1, ge=1)
     """With moe_backend="aiter_gluon_a8w4": batches with fewer tokens run the
     AITER FlyDSL MoE kernel (same weights) instead of the Gluon chain."""
+
+    aiter_gluon_moe_a4w4: bool = False
+    """With moe_backend="aiter_gluon_a8w4": run the routed experts with MXFP4
+    activations (AITER moe_a4w4_forward) instead of MXFP8. Same weights and
+    layout; the outputs differ from a8w4, so check accuracy before serving."""
 
     sparse_indexer_topk_backend: SparseIndexerTopkBackend = "auto"
     """Backend for the DSA sparse indexer top-k kernel. Available options:

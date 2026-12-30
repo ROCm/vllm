@@ -67,8 +67,9 @@ KV_CACHE_MARGIN_FRACTION = 0.75
 # (kernel scratch, NCCL/RCCL buffers, lazily loaded code objects); the
 # allocator is capped to leave it free. The rest absorbs torch's fragmentation,
 # which scales with the transient where these do not: serving grew them by at
-# most 0.17 GiB on MI355 and not at all on GB200.
-KV_CACHE_NON_TORCH_RESERVE_BYTES = (2 if current_platform.is_rocm() else 1) << 29
+# most 0.17 GiB on MI355 and not at all on GB200. On gfx1250 every hardware
+# queue takes 0.63 GiB when a stream first uses it, up to four per process.
+KV_CACHE_NON_TORCH_RESERVE_BYTES = (6 if current_platform.is_rocm() else 1) << 29
 # Share of the headroom warmup leaves uncommitted, on top of the profiled
 # activation peak, for transients the profiling run does not exercise.
 KV_CACHE_WARMUP_RESERVE_FRACTION = 0.1

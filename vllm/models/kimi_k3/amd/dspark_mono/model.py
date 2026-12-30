@@ -12,7 +12,11 @@ from __future__ import annotations
 import torch
 
 from vllm.config import VllmConfig
-from vllm.distributed import tensor_model_parallel_all_gather
+from vllm.distributed import (
+    get_tp_group,
+    tensor_model_parallel_all_gather,
+    tensor_model_parallel_all_reduce,
+)
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.attention import get_attention_context
@@ -23,6 +27,7 @@ from vllm.model_executor.models.qwen3_dspark import (
 from vllm.v1.attention.backends.utils import set_triton_ptr_range
 
 from . import runtime as rt
+from .draft_head_gfx1250 import OWN, RANKS, VOCAB
 
 logger = init_logger(__name__)
 
@@ -158,30 +163,49 @@ class MonoQwen3DSparkModel(Qwen3DSparkModel):
 
         mono, res, h = self.mono, input_embeds, None
         flip = 0
+        fused = all(
+            mono.fuses_attention(
+                m["num_seqs"], rows, m["max_query_len"], m["sliding_window"]
+            )
+            for m in metas
+        )
         for i, (layer, meta) in enumerate(zip(self.layers, metas, strict=True)):
             res_out = mono.res[flip][:rows] if h is not None else None
-            mono.qkv(
-                self._mono_layers[i],
-                self._mono_cos_sin,
-                res,
-                h,
-                res_out,
-                positions,
-                meta["key_cache"],
-                meta["value_cache"],
-                meta["slot_mapping"],
-                self._rms_norm_eps,
-            )
+            if fused:
+                h = tensor_model_parallel_all_reduce(
+                    mono.attention_half(
+                        self._mono_layers[i],
+                        self._mono_cos_sin,
+                        res,
+                        h,
+                        res_out,
+                        positions,
+                        meta,
+                        self._rms_norm_eps,
+                    )
+                )
+            else:
+                mono.qkv(
+                    self._mono_layers[i],
+                    self._mono_cos_sin,
+                    res,
+                    h,
+                    res_out,
+                    positions,
+                    meta["key_cache"],
+                    meta["value_cache"],
+                    meta["slot_mapping"],
+                    self._rms_norm_eps,
+                )
+                attn_out = mono.attn_out[:rows]
+                self._mono_attention_stock(
+                    mono.q[:rows].view(rows, rt.Q_HEADS, rt.HEAD_DIM),
+                    meta,
+                    attn_out.view(rows, rt.Q_HEADS, rt.HEAD_DIM),
+                )
+                h, _ = layer.self_attn.o_proj(attn_out)
             if res_out is not None:
                 res, flip = res_out, flip ^ 1
-
-            attn_out = mono.attn_out[:rows]
-            self._mono_attention_stock(
-                mono.q[:rows].view(rows, rt.Q_HEADS, rt.HEAD_DIM),
-                meta,
-                attn_out.view(rows, rt.Q_HEADS, rt.HEAD_DIM),
-            )
-            h, _ = layer.self_attn.o_proj(attn_out)
 
             if "gate_up" in self.mono_stages:
                 res_out = mono.res[flip][:rows]
@@ -348,6 +372,9 @@ class MonoQwen3DSparkForCausalLM(Qwen3DSparkForCausalLM):
         model.mono = rt.DSparkMono(
             device, MAX_ROWS, max(self._mono_max_seqs, 16), MAX_CONTEXT_ROWS
         )
+        tp = get_tp_group()
+        if tp.world_size == RANKS:
+            model.mono.connect_head(tp.cpu_group, tp.rank_in_group)
         model.do_not_compile = True
         logger.info(
             "DSpark draft Gluon TDM monokernel enabled (gfx1250, %d-row cap).", MAX_ROWS
@@ -356,7 +383,8 @@ class MonoQwen3DSparkForCausalLM(Qwen3DSparkForCausalLM):
     def sample_sequential(
         self, speculator, num_reqs: int, head_hidden: torch.Tensor
     ) -> bool:
-        """Fused Gluon TDM Markov loop (1 launch/position); False = stock fallback."""
+        """LM head and Markov loop in one launch, or the Gluon TDM Markov loop
+        (1 launch/position); False = stock fallback."""
         mono, head = self.model.mono, self.model.markov_head
         cache = speculator.draft_logits
         n_spec = speculator.num_speculative_steps
@@ -403,23 +431,52 @@ class MonoQwen3DSparkForCausalLM(Qwen3DSparkForCausalLM):
         if not ok:
             return False
         num_sample = num_reqs * n_spec
-        hidden = head_hidden[speculator.sample_indices[:num_sample]]
-        # Keep the collective's rank-major buffer for the sampled TP4 shapes.
+        # Keep the vocabulary sharded for the sampled TP4 shapes.
         # Only bypass the post-gather vocabulary slice for an unpadded head.
         processor = self.logits_processor
-        rank_major = (
-            2 <= num_reqs <= 8
-            and n_spec in (4, 5, 7)
-            and cache is not None
-            and vocab == 163840
-            and self.lm_head.tp_size == 4
-            and self.lm_head.num_embeddings_per_partition * 4 == vocab
+        sharded = (
+            cache is not None
+            and vocab == VOCAB
+            and self.lm_head.tp_size == RANKS
+            and self.lm_head.num_embeddings_per_partition == OWN
             and processor.use_all_gather
             and processor.org_vocab_size == vocab
             and not processor.logits_as_input
             and processor.soft_cap is None
             and processor.head_dtype in (None, torch.bfloat16)
         )
+        weight = self.lm_head.weight
+        if (
+            sharded
+            and mono.head is not None
+            and mono.head.bucket(num_reqs, n_spec) is not None
+            and weight.dtype == head_hidden.dtype == torch.bfloat16
+            and weight.shape == (OWN, rt.HIDDEN)
+            and weight.is_contiguous()
+            and head_hidden.is_contiguous()
+            # Row (request, step) of the output is the one sampled for that step.
+            and speculator.sample_from_anchor
+            and speculator.num_query_per_req == n_spec
+        ):
+            mono.head.forward(
+                head_hidden,
+                weight,
+                w1,
+                w2,
+                speculator.input_buffers.input_ids,
+                speculator._anchor_idx,
+                speculator.draft_tokens,
+                speculator.sample_idx_mapping,
+                speculator.sample_pos,
+                speculator.temperature,
+                speculator.seeds,
+                cache.values,
+                num_reqs,
+                n_spec,
+            )
+            return True
+        hidden = head_hidden[speculator.sample_indices[:num_sample]]
+        rank_major = sharded and 2 <= num_reqs <= 8 and n_spec in (4, 5, 7)
         base_tp = 4 if rank_major else 1
         if rank_major:
             local_logits = self.compute_draft_logits_local(hidden)

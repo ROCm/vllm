@@ -10,7 +10,7 @@ from vllm._aiter_ops import rocm_aiter_ops
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig
 from vllm.distributed import divide, tensor_model_parallel_all_reduce
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_forward_context, in_piecewise_cudagraph
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
@@ -140,7 +140,8 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             self._fused_qkv_conv_fn = causal_conv1d_split_qkv_triton_tile_fn
             from vllm.models.kimi_k3.amd.hip_kernels import hip_kernel
 
-            if (kernel := hip_kernel("kda_conv")) is not None:
+            # The HIP kernel takes the conv state without speculative tokens only
+            if not self.num_spec and (kernel := hip_kernel("kda_conv")) is not None:
                 self._fused_qkv_conv_fn = kernel.causal_conv1d_split_qkv
 
         # Keep f_a before the narrow beta shard, then pad each TP-local row to
@@ -424,7 +425,13 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         positions: torch.Tensor,
         skip_o_proj: bool = False,
     ) -> torch.Tensor:
-        if self._kda_persist is not None and isinstance(hidden_states, torch.Tensor):
+        # Not in a prefill graph: it replays any batch, so the choice between this
+        # launch and the path below cannot be recorded.
+        if (
+            self._kda_persist is not None
+            and isinstance(hidden_states, torch.Tensor)
+            and not in_piecewise_cudagraph()
+        ):
             persist_out = self._forward_persist(hidden_states, skip_o_proj=skip_o_proj)
             if persist_out is not None:
                 if skip_o_proj:
@@ -449,14 +456,14 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
 
         # With the monokernel on, f_b_proj runs inside it (or in _forward's fallback)
         g1 = None
+        heads = self.local_num_heads, self.head_dim
         if self._kda_mono is None:
-            g1 = self.f_b_proj(f_a)[0]
-            g1 = rearrange(g1, "n (h d) -> 1 n h d", d=self.head_dim)
+            g1 = self.f_b_proj(f_a)[0].reshape(1, num_tokens, *heads)
         beta = beta.unsqueeze(0)
-        g2 = rearrange(g_proj_states, "... (h d) -> ... h d", d=self.head_dim)
+        g2 = g_proj_states.reshape(num_tokens, *heads)
 
         core_attn_out = torch.empty(
-            (1, num_tokens, self.local_num_heads, self.head_dim),
+            (1, num_tokens, *heads),
             dtype=projected_qkvgfab.dtype,
             device=projected_qkvgfab.device,
         )
@@ -469,7 +476,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             core_attn_out=core_attn_out,
             projected=projected_qkvgfab if g1 is None else None,
         )
-        core_attn_out = rearrange(core_attn_out, "1 n h d -> n (h d)")
+        core_attn_out = core_attn_out.reshape(num_tokens, self.local_projection_size)
         if skip_o_proj:
             return core_attn_out.contiguous()
         return self.o_proj(core_attn_out)[0]
@@ -662,6 +669,8 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         core_attn_out: torch.Tensor,
     ) -> bool:
         """Run the decode monokernel; False leaves the batch to the production path."""
+        if m.num_prefills != 0:
+            return False
         conv_state, recurrent_state = self.kv_cache
         if not is_conv_state_dim_first():
             conv_state = conv_state.transpose(-1, -2)
@@ -670,7 +679,6 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         if (
             n <= 0
             or n > self._kda_mono_max_m
-            or m.num_prefills != 0
             or (spec and (m.num_decodes != 0 or m.num_spec_decodes <= 0))
             or (not spec and m.num_decodes <= 0)
             or projected.dtype != torch.bfloat16
@@ -812,6 +820,10 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         spec_query_start_loc = m.spec_query_start_loc
         num_accepted_tokens = m.num_accepted_tokens
         num_actual_tokens = m.num_actual_tokens
+        if num_actual_tokens < core_attn_out.shape[1]:
+            # Padded rows of a graph: nothing writes them, but the layers after
+            # this one read them.
+            core_attn_out[:, num_actual_tokens:].zero_()
         if g1 is None:
             # Monokernel on: it takes the in_proj rows directly, else f_b_proj here
             assert projected is not None
@@ -819,10 +831,11 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                 return
             f_a_start = 4 * self.local_projection_size
             g1 = self.f_b_proj(projected[:, f_a_start : f_a_start + self.head_dim])[0]
-            g1 = rearrange(g1, "n (h d) -> 1 n h d", d=self.head_dim)
-        mixed_qkv = mixed_qkv[:num_actual_tokens]
-        g1 = g1[:, :num_actual_tokens]
-        beta = beta[:, :num_actual_tokens]
+            g1 = g1.reshape(1, g1.shape[0], self.local_num_heads, self.head_dim)
+        if num_actual_tokens != mixed_qkv.shape[0]:
+            mixed_qkv = mixed_qkv[:num_actual_tokens]
+            g1 = g1[:, :num_actual_tokens]
+            beta = beta[:, :num_actual_tokens]
 
         constant_caches = self.kv_cache
 
@@ -939,15 +952,8 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             )
             return
 
-        conv_weights = self.conv1d.weight.view(
-            self.conv1d.weight.size(0), self.conv1d.weight.size(2)
-        )
-        q_conv_weight, k_conv_weight, v_conv_weight = conv_weights.split(
-            self.local_projection_size, dim=0
-        )
-        q_conv_state, k_conv_state, v_conv_state = conv_state.split(
-            self.local_projection_size, dim=-2
-        )
+        conv_weights = self.conv1d.weight
+        conv_weights = conv_weights.view(conv_weights.size(0), conv_weights.size(2))
 
         # Split tokens into the multi-query spec-decode part and the remaining
         # (prefill / plain decode) part.
@@ -1102,6 +1108,12 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                     q_ns, k_ns, v_ns = mixed_qkv_ns.split(
                         self.local_projection_size, dim=-1
                     )
+                    q_conv_weight, k_conv_weight, v_conv_weight = conv_weights.split(
+                        self.local_projection_size, dim=0
+                    )
+                    q_conv_state, k_conv_state, v_conv_state = conv_state.split(
+                        self.local_projection_size, dim=-2
+                    )
 
                     def _prefill_conv(
                         x: torch.Tensor,
@@ -1124,7 +1136,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                     k_ns = _prefill_conv(k_ns, k_conv_state, k_conv_weight)
                     v_ns = _prefill_conv(v_ns, v_conv_state, v_conv_weight)
                 q_ns, k_ns, v_ns = (
-                    rearrange(x, "n (h d) -> 1 n h d", d=self.head_dim)
+                    x.reshape(1, x.shape[0], self.local_num_heads, self.head_dim)
                     for x in (q_ns, k_ns, v_ns)
                 )
 
