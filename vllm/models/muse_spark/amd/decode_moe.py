@@ -103,7 +103,7 @@ class MuseSparkDecodeMoE:
 
     @classmethod
     def create(cls, moe: "MuseSparkMoE") -> "MuseSparkDecodeMoE | None":
-        from .model import _supports_router_bf16x3_device as on_gfx950
+        from vllm.platforms.rocm import on_gfx950
 
         routed = moe.experts.routed_experts
         parallel = routed.moe_config.moe_parallel_config

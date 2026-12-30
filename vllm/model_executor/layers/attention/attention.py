@@ -537,6 +537,7 @@ class Attention(nn.Module, AttentionLayerBase):
                 or self.kv_cache_dtype.startswith("nvfp4")
             )
             and not self.kv_cache_dtype.endswith("per_token_head")
+            and not vllm_config.attention_config.disable_flashinfer_q_quantization
         ):
             is_per_head = (
                 hasattr(self, "q_scale") and self.q_scale.numel() == self.num_kv_heads
@@ -785,6 +786,10 @@ class Attention(nn.Module, AttentionLayerBase):
                     max_in_flight_steps=vllm_config.max_concurrent_batches,
                     num_lookahead_tokens=vllm_config.num_lookahead_tokens,
                 )
+            if not getattr(self, "same_step_hits", True):
+                return SlidingWindowManager.layer_config(
+                    spec, sliding_window=self.sliding_window, same_step_hits=False
+                )
             return SlidingWindowManager.layer_config(
                 spec, sliding_window=self.sliding_window
             )
@@ -797,6 +802,8 @@ class Attention(nn.Module, AttentionLayerBase):
                 dtype=self.kv_cache_torch_dtype,
                 kv_quant_mode=quant_mode,
             )
+            if not getattr(self, "same_step_hits", True):
+                return FullAttentionManager.layer_config(spec, same_step_hits=False)
             return FullAttentionManager.layer_config(spec)
 
 

@@ -987,6 +987,8 @@ class VllmConfig:
     def _maybe_enable_breakable_cudagraph(self) -> bool:
         if "VLLM_USE_BREAKABLE_CUDAGRAPH" in os.environ:
             enabled = envs.VLLM_USE_BREAKABLE_CUDAGRAPH
+        elif self.compilation_config.use_breakable_cudagraph:
+            return True
         elif self._uses_breakable_cudagraph_by_default():
             enabled = True
             logger.info_once(

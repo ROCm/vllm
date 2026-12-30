@@ -268,15 +268,20 @@ class MuseParser(ParserEngine):
     def is_reasoning_end_streaming(
         self, input_ids: Sequence[int], delta_ids: Iterable[int]
     ) -> bool:
+        """Also true at the header of the answer to the user, whose body
+        structured outputs constrain."""
         pos = len(input_ids)
         start = max(pos - len(list(delta_ids)), 0)
         while (pos := rfind_tokens(input_ids, self._message_ids, start, pos)) >= 0:
-            if self._header_ends_reasoning(input_ids, pos):
+            if self._header_ends_reasoning(input_ids, pos, answer_ends=True):
                 return True
         return False
 
-    def _header_ends_reasoning(self, input_ids: Sequence[int], pos: int) -> bool | None:
-        """True for a tool message, False for another role's message, else None."""
+    def _header_ends_reasoning(
+        self, input_ids: Sequence[int], pos: int, answer_ends: bool = False
+    ) -> bool | None:
+        """True for a tool message (with `answer_ends` for one to the user too),
+        False for another role's message, else None."""
         start = max(pos - _MAX_HEADER_TOKENS, 0)
         boundary = rfind_tokens(input_ids, self._boundary_ids, start, pos)
         begin = boundary + 1 if boundary >= 0 else start
@@ -287,7 +292,10 @@ class MuseParser(ParserEngine):
             and not header.startswith("assistant")
         ):
             return False
-        return True if _route_header(header)[0] == "TOOL_HEADER" else None
+        route, recipient = _route_header(header)
+        if route == "TOOL_HEADER" or (answer_ends and recipient == "user"):
+            return True
+        return None
 
     def extract_content_ids(self, input_ids: list[int]) -> list[int]:
         return []

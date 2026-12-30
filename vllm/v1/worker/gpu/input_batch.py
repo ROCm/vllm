@@ -20,12 +20,23 @@ if TYPE_CHECKING:
     )
 
 
+@dataclass(frozen=True)
+class BatchReuse:
+
+    key: tuple
+    idx_mapping: torch.Tensor
+    cu_num_logits: torch.Tensor
+    expanded_idx_mapping: torch.Tensor
+    expanded_local_pos: torch.Tensor
+
+
 class InputBuffers:
     def __init__(self, max_num_reqs: int, max_num_tokens: int, device: torch.device):
         self.max_num_reqs = max_num_reqs
         self.max_num_tokens = max_num_tokens
         self.device = device
 
+        self.reuse: BatchReuse | None = None
         self.input_ids = torch.zeros(max_num_tokens, dtype=torch.int32, device=device)
         self.positions = torch.zeros(max_num_tokens, dtype=torch.int64, device=device)
         self.is_padding = torch.zeros(max_num_tokens, dtype=torch.bool, device=device)
@@ -196,6 +207,7 @@ class InputBatch:
         input_buffers.query_start_loc[num_reqs + 1 :] = num_tokens
         query_start_loc = input_buffers.query_start_loc[: num_reqs_after_padding + 1]
 
+        input_buffers.reuse = None
         input_ids = input_buffers.input_ids[:num_tokens_after_padding].zero_()
         positions = input_buffers.positions[:num_tokens_after_padding].zero_()
 

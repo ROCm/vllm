@@ -224,7 +224,7 @@ def _format_verbose_triton_compile_details(kwargs: Mapping[str, object]) -> str:
         f"constexprs={_format_constants(fn, compile_info)}; "
         f"signature={_format_signature(compile_info)}; "
         f"extra_compile_info={_format_extra_compile_info(compile_info)}; "
-        f"key={_safe_repr(key)}"
+        f"key={_safe_repr(key, max_len=20000)}"
     )
 
 

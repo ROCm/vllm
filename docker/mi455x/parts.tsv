@@ -1,0 +1,14 @@
+# kind (want, fail, warn), times at least, pattern in the log, what it means
+want	1	Muse attention serves	attention, decode steps
+want	1	Muse prompt_attention serves	attention, prompt steps
+want	1	Muse prompts serves	prompt steps on four GPUs
+want	1	Muse dense serves \(	dense matrices in MXFP8
+want	1	Muse boundary serves \(	exchange between GPUs
+want	1	Muse experts serves	experts
+want	1	Muse owned_rows serves	decode steps of 40 rows and more
+want	1	Muse tail, check on vocabulary shards: on|Muse tail serves: the check on vocabulary shards	check of drafted tokens
+want	1	Muse tail serves: the draft's layers	draft layers
+want	1	Muse tail serves: the draft's walk on vocabulary shards	draft tokens
+want	1	successfully patched	fast tokenizer
+fail	0	Muse tail, check on vocabulary shards: (?!on)|score factors|switched off	parts that are off
+fail	0	Traceback \(most recent call last\)|HSA_STATUS_ERROR|hipError	errors

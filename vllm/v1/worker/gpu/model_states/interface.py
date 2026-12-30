@@ -4,6 +4,7 @@ from abc import ABC, abstractmethod
 from contextlib import nullcontext
 from typing import Any, ClassVar, cast
 
+import numpy as np
 import torch
 import torch.nn as nn
 
@@ -278,6 +279,14 @@ class ModelState(ABC):
         """Refresh the draft's decode attention metadata of all `attn_groups`
         in place. False, with nothing done, to leave it to the groups' own
         `update_draft_decode_metadata`."""
+        return False
+
+    def prepare_step_inputs(
+        self, runner: Any, slots: np.ndarray, starts: np.ndarray, reqs: int, tokens: int
+    ) -> tuple[torch.Tensor, Any] | None:
+        return None
+
+    def drafts_are_stored(self) -> bool:
         return False
 
     def prepare_draft_inputs(

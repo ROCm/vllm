@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+"""check host | server [LOG] | answers [URL]
+host     before a start: four free GPUs, links set up, driver, memory, host settings. `serve` runs it by itself
+server   reads the server's log (a file, or standard input: docker logs NAME 2>&1 | check server): do all parts of this preview serve?
+answers  beside a running server: ten questions with known answers
+Each line: ok, warn (works, but look at it) or FAIL. Exit code 1 if there is a FAIL."""
+import ctypes, glob, json, os, re, sys, urllib.request
+bad = 0
+def rd(p):
+    try: return open(p).read().strip()
+    except OSError: return ""
+def say(good, text, soft=False):
+    global bad; bad += not good and not soft; print(("ok   " if good else "warn " if soft else "FAIL ") + text, flush=True)
+def replay():
+    """Whether the driver repeats memory accesses (XNACK replay), as the runtime reports it; None: no answer."""
+    try: hsa = ctypes.CDLL("libhsa-runtime64.so.1")
+    except OSError: return None
+    if hsa.hsa_init(): return None
+    on = ctypes.c_bool(True); failed = hsa.hsa_system_get_info(0x206, ctypes.byref(on)); hsa.hsa_shut_down(); return None if failed else on.value
+def host():
+    g = sorted(os.path.dirname(p) for p in glob.glob("/sys/bus/pci/devices/*/ualink")); say(len(g) == 4 and os.path.exists("/dev/kfd"), f"{len(g)} of 4 GPUs, /dev/kfd {'there' if os.path.exists('/dev/kfd') else 'missing: docker run --device /dev/kfd --device /dev/dri; is the driver loaded?'}")
+    for d in g:
+        n = os.path.basename(d); m = rd(d + "/ualink/station_lane_en_bitmap"); say(bool(m) and set(m) == {"f"}, f"{n}: GPU links " + ("set up" if m and set(m) == {"f"} else "NOT set up: the operator of the rack switches them on, see prepare-host.sh check"))
+        used = int(rd(d + "/mem_info_vram_used") or 0) / 2**30; say(used < 4, f"{n}: {used:.0f} GiB in use" + ("" if used < 4 else ": another program is on this GPU"))
+    say(True, f"amdgpu driver {rd('/sys/module/amdgpu/version') or 'built into the kernel'}")
+    r = replay(); say(r is not True and r is not None, "XNACK replay is " + {False: "off", None: "not reported by the runtime", True: "ON: these kernels need a driver without it; boot the host with amdgpu.noretry=1 on its kernel command line"}[r], soft=r is None)
+    for f in ("vm/compaction_proactiveness", "kernel/numa_balancing"): v = rd("/proc/sys/" + f); say(v == "0", f"{f.replace('/', '.')} = {v} (0 is recommended)", soft=True)
+    k = {l.split(":")[0]: int(l.split()[1]) / 2**20 for l in open("/proc/meminfo")}; say(k["MemAvailable"] > 60, f"host memory: {k['MemTotal']:.0f} GiB, {k['MemAvailable']:.0f} GiB available (a server takes about 30)")
+    s = os.statvfs("/dev/shm"); say(s.f_bavail * s.f_frsize > 2**33, f"/dev/shm: {s.f_bavail * s.f_frsize / 2**30:.0f} GiB free (docker run --ipc host)")
+def server(log):
+    t = re.sub(r"\x1b\[[0-9;]*m", "", (open(log, errors="replace") if log else sys.stdin).read())
+    for l in open(os.environ.get("PARTS", "/opt/preview/parts.tsv")):
+        if l[0] == "#" or not l.strip(): continue
+        kind, times, pattern, what = l.rstrip("\n").split("\t"); n = len(re.findall(pattern, t))
+        if kind == "want": say(n >= int(times), f"{what}" + ("" if n >= int(times) else f": not in the log ({n} of {times})"))
+        else: say(n == 0, f"{what}: " + ("none" if n == 0 else re.search(r"[^\n]*(?:" + pattern + r")[^\n]*", t)[0][-200:]), soft=kind == "warn")
+def answers(url):
+    name = json.load(urllib.request.urlopen(url + "/v1/models", timeout=20))["data"][0]["id"]; right = 0
+    Q = {"Capital of France?": "Paris", "17 + 26 =": "43", "Chemical symbol of gold?": "Au", "How many days has a leap year?": "366", "Largest planet of the solar system?": "Jupiter", "12 times 12?": "144", "Author of Hamlet?": "Shakespeare", "Opposite of north?": "south", "Square root of 81?": "9", "Capital of Japan?": "Tokyo"}
+    def ask(q, a, seed):
+        b = {"model": name, "messages": [{"role": "user", "content": q + " Answer in one short sentence."}], "max_tokens": 4000, "seed": seed}   # the model's own default sampling
+        r = urllib.request.Request(url + "/v1/chat/completions", json.dumps(b).encode(), {"content-type": "application/json"}); c = json.load(urllib.request.urlopen(r, timeout=300))["choices"][0]
+        x = c["message"].get("content") or ""; return a.lower() in x.lower(), c["finish_reason"], x
+    again = 0
+    for q, a in Q.items():
+        for seed in (1, 2, 3):   # an answer can end at the token limit while the model still reasons: such a question is asked again, at most twice
+            good, end, text = ask(q, a, seed)
+            if good: break
+            print(f"     {'asked again' if seed < 3 else 'no right answer in three tries'}: {q} (ended by: {end}; answer: {text[:80]!r})", flush=True); again += seed < 3
+        right += good
+    say(right == len(Q), f"{right} of {len(Q)} known answers" + (f" ({again} asked again)" if again else ""))
+a = sys.argv[1:]
+if a[:1] == ["host"]: host()
+elif a[:1] == ["server"]: server(a[1] if len(a) > 1 else "")
+elif a[:1] == ["answers"]: answers(a[1] if len(a) > 1 else "http://127.0.0.1:8000")
+else: print(__doc__); sys.exit(2)
+sys.exit(bad > 0)

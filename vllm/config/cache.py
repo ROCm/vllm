@@ -455,6 +455,13 @@ class CacheConfig:
     'native' (vLLM native CPU offloading), 'lmcache'.
     KV offloading is only activated when kv_offloading_size is set."""
 
+    draft_kv_split_heads: bool = False
+    """Give each KV head of a DFlash or DSpark drafter's sliding-window layers a
+    layer region of its own in the shared pool, so that a block holds as many
+    times more drafter tokens as a layer has KV heads. The drafter has fewer
+    layers than the target's KV cache groups, so its blocks are mostly padding
+    otherwise."""
+
     def compile_factors(self) -> CompileFactors:
         """WARNING: Whenever a new field is added to this config, add it to
         `ignored_factors` if it does not affect the computation graph.

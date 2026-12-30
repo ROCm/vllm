@@ -642,7 +642,10 @@ class RocmPlatform(Platform):
     device_control_env_var: str = "CUDA_VISIBLE_DEVICES"
     # Set in pre_register_and_update, so it exists only on the driver; Ray
     # workers are separate processes and copy env vars by allowlist.
-    additional_env_vars: list[str] = ["GPU_PINNED_MIN_XFER_SIZE"]
+    additional_env_vars: list[str] = [
+        "GPU_PINNED_MIN_XFER_SIZE",
+        "DEBUG_HIP_DYNAMIC_QUEUES",
+    ]
     ray_noset_device_env_vars: list[str] = [
         "RAY_EXPERIMENTAL_NOSET_HIP_VISIBLE_DEVICES",
         "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES",
@@ -1119,6 +1122,8 @@ class RocmPlatform(Platform):
         # registration's MMU notifier makes KFD suspend our queues. In KB, so
         # 4 GiB.
         os.environ.setdefault("GPU_PINNED_MIN_XFER_SIZE", str(4 * 1024 * 1024))
+        if on_gfx1250():
+            os.environ.setdefault("DEBUG_HIP_DYNAMIC_QUEUES", "0")
 
     @classmethod
     def apply_config_platform_defaults(cls, vllm_config: "VllmConfig") -> None:
@@ -1283,8 +1288,7 @@ class RocmPlatform(Platform):
 
     @classmethod
     def use_custom_allreduce(cls) -> bool:
-        # We only enable custom allreduce for MI300 series
-        return any(gfx in _GCN_ARCH for gfx in ["gfx94", "gfx95"])
+        return any(gfx in _GCN_ARCH for gfx in ["gfx94", "gfx95", "gfx1250"])
 
     @classmethod
     def opaque_attention_op(cls) -> bool:

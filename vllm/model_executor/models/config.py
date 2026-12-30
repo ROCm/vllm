@@ -1022,6 +1022,12 @@ ERGO_STRICT_THINKING = (
 
 class ErgoForCausalLMConfig(VerifyAndUpdateConfig):
     @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        from vllm.models.ergo.amd.prefill_graphs import choose
+
+        choose(vllm_config)
+
+    @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
         # Ergo is served with strict thinking; it reads the Ergo tokenizer.
         if model_config.skip_tokenizer_init or model_config.tokenizer_mode != "ergo":

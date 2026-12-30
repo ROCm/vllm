@@ -1,0 +1,7 @@
+# sessions	max_num_seqs	max_num_batched_tokens	prefill_schedule_interval	draft_kv_split_heads	rccl_channels	prefix_cache_retention_interval	more_weights
+1	64	8192	24	off	-	-	1
+4	64	8192	24	off	-	-	1
+8	64	8192	32	off	-	-	1
+16	64	8192	24	off	-	-	1
+32	64	8192	24	off	-	-	1
+64	64	8192	8	off	8	131072	0

@@ -63,6 +63,7 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
     DFlashSlidingWindowManager,
+    FullAttentionManager,
     HiSparseDeviceManager,
     HiSparseHostManager,
     HiSparseHotManager,
@@ -3237,6 +3238,41 @@ def test_sliding_window_same_step_hits(same_step_hits: bool):
         assert manager.allocate_slots(
             copy, len(prompt) - num_computed, num_computed, blocks
         )
+
+
+@pytest.mark.parametrize("beside_window", [False, True])
+@pytest.mark.parametrize("same_step_hits", [True, False])
+def test_full_attention_same_step_hits(same_step_hits: bool, beside_window: bool):
+    block_size = 16
+    spec = AttentionSpec(
+        block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+    )
+    layer = FullAttentionManager.layer_config(spec, same_step_hits=same_step_hits)
+    groups = [new_kv_cache_group(["attn"], layer)]
+    if beside_window:
+        groups.append(new_kv_cache_group(["window"], sliding_window_layer(spec, 4)))
+    manager = make_kv_cache_manager(
+        KVCacheConfig(num_blocks=60, kv_cache_tensors=[], kv_cache_groups=groups),
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=block_size,
+    )
+    prompt = list(range(3 * block_size + 9))
+    first = make_request("0", prompt, block_size, sha256)
+    copy = make_request("1", prompt, block_size, sha256)
+
+    def step(num_new_tokens: int) -> bool:
+        manager.new_step_starts()
+        assert manager.allocate_slots(first, num_new_tokens)
+        first.num_computed_tokens += num_new_tokens
+        return manager.defers_hit(manager.get_computed_blocks(copy)[0])
+
+    assert step(2 * block_size) != same_step_hits
+    assert step(len(prompt) - 2 * block_size) != same_step_hits
+    assert manager.get_computed_blocks(copy)[1] == 3 * block_size
+
+    first.append_output_token_ids(7)
+    assert not step(1)
 
 
 def test_sliding_window_same_step_duplicate_keeps_warm_hit():
@@ -8188,3 +8224,50 @@ def test_kv_cache_manager_encapsulation_helpers():
     assert manager.get_num_free_blocks() == initial_free - 1
     manager.free_block_ids([fa_bid])
     assert manager.get_num_free_blocks() == initial_free
+
+
+@pytest.mark.parametrize(
+    "num_kept_blocks, num_hit_blocks",
+    [pytest.param(20, 8, id="branch"), pytest.param(10, 4, id="end-evicted")],
+)
+def test_retained_tails_are_evicted_with_their_prefix(num_kept_blocks, num_hit_blocks):
+    block_size = 16
+    spec = dict(block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32)
+    manager = make_kv_cache_manager(
+        kv_cache_config=KVCacheConfig(
+            num_blocks=64,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                new_kv_cache_group(["full"], AttentionSpec(**spec)),
+                new_kv_cache_group(["swa"], _swa_layer(2 * block_size, **spec)),
+            ],
+        ),
+        max_model_len=1024,
+        enable_caching=True,
+        hash_block_size=block_size,
+        retention_interval=4 * block_size,
+    )
+    pool = manager.block_pool
+    num_free_blocks = pool.get_num_free_blocks()
+
+    def run(request_id: str, token_ids: list[int]) -> int:
+        req = make_request(request_id, token_ids, block_size, sha256)
+        computed_blocks, num_hit, _ = manager.get_computed_blocks(req)
+        assert manager.allocate_slots(
+            req, len(token_ids) - num_hit, num_hit, computed_blocks
+        )
+        req.num_computed_tokens = len(token_ids)
+        manager.remove_skipped_blocks(request_id, len(token_ids))
+        manager.free(req)
+        assert pool.get_num_free_blocks() == num_free_blocks
+        return num_hit // block_size
+
+    turn_1 = list(range(12 * block_size))
+    assert run("turn_1", turn_1) == 0
+    assert run("other", list(range(7000, 7000 + 12 * block_size))) == 0
+    turn_2 = turn_1 + list(range(5000, 5000 + block_size))
+    assert run("turn_2", turn_2) == 12
+
+    pool.free_blocks(pool.get_new_blocks(num_free_blocks - num_kept_blocks))
+    branch = turn_1[: 9 * block_size] + list(range(9000, 9000 + 3 * block_size))
+    assert run("branch", branch) == num_hit_blocks

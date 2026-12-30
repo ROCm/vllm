@@ -19,7 +19,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kMxfp8Dynamic,
 )
-from vllm.model_executor.utils import replace_parameter
+from vllm.model_executor.utils import refill_derived, replace_parameter
 from vllm.platforms import current_platform
 
 from .Mxfp8LinearKernel import Mxfp8LinearKernel, Mxfp8LinearLayerConfig
@@ -78,6 +78,11 @@ class AiterFlyDSLMxfp8LinearKernel(Mxfp8LinearKernel):
             "weight_scale",
             weight_scale.contiguous().view(torch.float8_e8m0fnu),
         )
+        if _on_gfx1250():
+            from aiter.ops.shuffle import shuffle_mxfp8_bpreshuffle_scale
+
+            packed = shuffle_mxfp8_bpreshuffle_scale(layer.weight_scale.data)
+            refill_derived(layer, "packed_weight_scale", packed)
 
     def input_quant_key(self) -> QuantKey:
         # Row-major [M, K // 32] E8M0 scales, as RocmDotScaledMxfp8LinearKernel
@@ -96,6 +101,10 @@ class AiterFlyDSLMxfp8LinearKernel(Mxfp8LinearKernel):
         x: torch.Tensor | QuantizedActivation,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        keep = None
+        if _on_gfx1250() and not torch.compiler.is_compiling():
+            _held.clear()
+            keep = _hold
         qa = as_quantized_activation(x, self.input_quant_key())
         if qa is not None:
             out_dtype, in_shape = qa.orig_dtype, qa.orig_shape
@@ -108,17 +117,67 @@ class AiterFlyDSLMxfp8LinearKernel(Mxfp8LinearKernel):
         assert x_scale.shape == (x_q.shape[0], x_q.shape[1] // MXFP8_BLOCK_SIZE), (
             f"MXFP8 activation scale {tuple(x_scale.shape)} for {tuple(x_q.shape)}"
         )
-        out = rocm_aiter_ops.gemm_a8w8_blockscale_bpreshuffle(
-            x_q,
-            layer.weight,
-            x_scale.view(torch.float8_e8m0fnu),
-            layer.weight_scale,
-            out_dtype,
-        )
+        x_scale = x_scale.view(torch.float8_e8m0fnu)
+        if _on_gfx1250():
+            out = gemm_gfx1250(layer, x_q, x_scale, keep)
+        else:
+            out = rocm_aiter_ops.gemm_a8w8_blockscale_bpreshuffle(
+                x_q, layer.weight, x_scale, layer.weight_scale, out_dtype
+            )
         out = out.reshape(*in_shape[:-1], layer.weight.shape[0])
         if bias is not None:
             out = out + bias
         return out
+
+
+def _on_gfx1250() -> bool:
+    from vllm.platforms.rocm import on_gfx1250
+
+    return on_gfx1250()
+
+
+_held: list[torch.Tensor] = []
+
+
+def _hold(*tensors: torch.Tensor) -> None:
+    _held.extend(tensors)
+
+
+def gemm_gfx1250(
+    layer: torch.nn.Module, x: torch.Tensor, x_scale: torch.Tensor, keep=None, out=None
+) -> torch.Tensor:
+    from aiter.ops.flydsl.mxfp8_bpreshuffle_gemm_gfx1250 import (
+        run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250,
+    )
+    from aiter.ops.gemm_op_a8w8 import get_mxscale_bpreshuffle_config
+
+    (m, k), n = x.shape, layer.weight.shape[0]
+    weight, w_scale = layer.weight.data, layer.packed_weight_scale
+    row = get_mxscale_bpreshuffle_config(max(m, 8), n, k, "1x32")
+    if row is None:
+        row = get_mxscale_bpreshuffle_config(8192, n, k, "1x32")
+    stride = {} if keep is None else {"keep": keep}
+    if (inputs := weight.shape[1]) != k:
+        blocks, own = inputs // k, layer.tp_rank
+        if "_compute_" in str(row["kernelName"]):
+            weight = weight.view(-1)[own * k * 16 :][: n * k].view(n, k)
+            w_scale = w_scale.view(-1)[own * k :][: n * k // 32].view(n, k // 32)
+            stride["ldb"] = inputs
+        else:
+            weight = weight.view(n // 16, blocks, k * 16)[:, own].reshape(n, k)
+            w_scale = w_scale.view(n // 32, blocks, k)[:, own].reshape(n, k // 32)
+    x, x_scale = x.contiguous(), x_scale.contiguous()
+    if keep is not None:
+        keep(x, x_scale, weight, w_scale)
+    return run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
+        x,
+        weight,
+        x_scale,
+        w_scale,
+        x.new_empty(m, n, dtype=torch.bfloat16) if out is None else out,
+        str(row["kernelName"]),
+        **stride,
+    )
 
 
 def row_major_weight(layer: torch.nn.Module) -> torch.Tensor:

@@ -22,6 +22,9 @@ LDS round trips, ties broken towards the lower expert id).
 
 import torch
 
+from vllm.model_executor.layers.fused_moe.router.base_router import (
+    get_moe_padding_mask,
+)
 from vllm.triton_utils import tl, triton
 
 # Shape bounds, not model bounds: no checkpoint is assumed. _MAX_TOKENS limits
@@ -37,11 +40,20 @@ from vllm.triton_utils import tl, triton
 # (512, 896 and 1024 experts), and from 896 experts tie-free launches gain at
 # most 1.09x, so those routers keep AITER.
 _MAX_TOKENS = 1
+_MAX_TOKENS_GFX1250 = 256
+MAX_TOKENS_SKIP_PADDING = 448
 _MAX_EXPERTS = 512
 _MAX_TOPK = 8
 # One wave per token: every round's max is a pure in-wave reduction (no LDS
 # round trip / barrier), which is what bounds latency at decode batch sizes.
 _NUM_WARPS = 1
+
+
+def graph_padding(num_tokens: int) -> torch.Tensor | None:
+    if not torch.cuda.is_current_stream_capturing():
+        return None
+    padding = get_moe_padding_mask(num_tokens)
+    return None if padding is None else padding.view(torch.uint8)
 
 
 @triton.jit
@@ -50,6 +62,7 @@ def _sigmoid_bias_flat_topk_kernel(
     bias_ptr,
     topk_weights_ptr,
     topk_ids_ptr,
+    padding_ptr,
     stride_lm,
     stride_wm,
     stride_im,
@@ -59,6 +72,7 @@ def _sigmoid_bias_flat_topk_kernel(
     TOPK: tl.constexpr,
     BLOCK_K: tl.constexpr,
     RENORM: tl.constexpr,
+    PADDED: tl.constexpr,
 ):
     pid = tl.program_id(0)
     offs = tl.arange(0, BLOCK_E)
@@ -67,6 +81,7 @@ def _sigmoid_bias_flat_topk_kernel(
 
     x = tl.load(row + offs, mask=emask, other=0.0).to(tl.float32)
     b = tl.load(bias_ptr + offs, mask=emask, other=0.0).to(tl.float32)
+    padded = tl.load(padding_ptr + pid) != 0 if PADDED else False
     # Same formula as the AITER kernel: 1 / (1 + 2^(-x * log2(e))).
     s = 1.0 / (1.0 + tl.exp2(x * -1.4426950408889634))
     # NaN logits (e.g. padded CUDA-graph rows) must not win selection: like
@@ -98,7 +113,7 @@ def _sigmoid_bias_flat_topk_kernel(
         else:
             scale = routed_scaling_factor
         tl.store(w_row + rnd, s * scale, mask=picked)
-        tl.store(i_row + rnd, offs, mask=picked)
+        tl.store(i_row + rnd, tl.where(padded, -1, offs), mask=picked)
     else:
         # Exact ties: pack (order-preserving score, E-1-idx) into a unique
         # int64 key so equal scores resolve to the lower expert id.
@@ -128,7 +143,7 @@ def _sigmoid_bias_flat_topk_kernel(
         else:
             w = w * routed_scaling_factor
         tl.store(w_row + kk, w, mask=kmask)
-        tl.store(i_row + kk, ids, mask=kmask)
+        tl.store(i_row + kk, tl.where(padded, -1, ids), mask=kmask)
 
 
 def can_use_sigmoid_bias_flat_topk(
@@ -138,6 +153,7 @@ def can_use_sigmoid_bias_flat_topk(
     topk_ids: torch.Tensor,
     num_expert_group: int,
     topk_group: int,
+    max_tokens: int = _MAX_TOKENS_GFX1250,
 ) -> bool:
     if correction_bias is None:
         return False
@@ -150,10 +166,12 @@ def can_use_sigmoid_bias_flat_topk(
         return False
     if gating_output.dim() != 2 or gating_output.stride(-1) != 1:
         return False
+    from vllm.platforms.rocm import on_gfx1250
+
     num_tokens, num_experts = gating_output.shape
     topk = topk_ids.shape[-1]
     return (
-        num_tokens <= _MAX_TOKENS
+        num_tokens <= (max_tokens if on_gfx1250() else _MAX_TOKENS)
         and num_experts <= _MAX_EXPERTS
         and topk <= min(_MAX_TOPK, num_experts)
         and correction_bias.numel() == num_experts
@@ -173,9 +191,11 @@ def sigmoid_bias_flat_topk(
     topk_ids: torch.Tensor,
     need_renorm: bool,
     routed_scaling_factor: float = 1.0,
+    padding: torch.Tensor | None = None,
 ) -> None:
     """In-place equivalent of aiter.biased_grouped_topk when no group is
-    eliminated, i.e. topk_group >= num_expert_group."""
+    eliminated, i.e. topk_group >= num_expert_group. `padding`: uint8, rows that
+    are not 0 get expert -1."""
     # AITER rejects a bias whose dtype differs from the gating dtype, so
     # rocm_aiter_ops.biased_grouped_topk casts it before dispatching. Routers
     # commonly hold a bf16 gating output next to an fp32 correction bias, so
@@ -193,6 +213,7 @@ def sigmoid_bias_flat_topk(
         correction_bias,
         topk_weights,
         topk_ids,
+        topk_ids if padding is None else padding,
         gating_output.stride(0),
         topk_weights.stride(0),
         topk_ids.stride(0),
@@ -202,5 +223,6 @@ def sigmoid_bias_flat_topk(
         TOPK=topk,
         BLOCK_K=triton.next_power_of_2(topk),
         RENORM=bool(need_renorm),
+        PADDED=padding is not None,
         num_warps=_NUM_WARPS,
     )

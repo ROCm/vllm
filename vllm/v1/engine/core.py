@@ -79,6 +79,7 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_kv_cache_block_sizes,
     update_kv_cache_capacity,
 )
+from vllm.v1.core.prompt_hash_memo import remember_prompts
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -262,9 +263,13 @@ class EngineCore:
             )
             init_none_hash(caching_hash_fn)
 
-            self.request_block_hasher = get_request_block_hasher(
+            self.request_block_hasher = remember_prompts(
+                get_request_block_hasher(
+                    hash_block_size,
+                    caching_hash_fn,
+                    vllm_config.num_hash_lookahead_tokens,
+                ),
                 hash_block_size,
-                caching_hash_fn,
                 vllm_config.num_hash_lookahead_tokens,
             )
             self.prefix_hash_config = PrefixHashConfig(

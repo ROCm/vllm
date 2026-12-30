@@ -38,6 +38,8 @@ class UnfinalizedMoEOutput:
     # [num_tokens, top_k] global expert ids, for consumers that treat routes
     # per expert. Only set by experts that pass them on.
     topk_ids: torch.Tensor | None = None
+    slot_of_route: torch.Tensor | None = None
+    square_sums: torch.Tensor | None = None
 
 
 def route_major_moe_output(

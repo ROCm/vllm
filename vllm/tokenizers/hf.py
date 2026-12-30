@@ -225,7 +225,7 @@ def maybe_make_thread_pool(tokenizer: _T, copies: int = 1):
 
     og_tokenizer = copy.copy(tokenizer)
 
-    tokenizer_pool: queue.Queue[TokenizersBackend] = queue.Queue()
+    tokenizer_pool: queue.LifoQueue[TokenizersBackend] = queue.LifoQueue()
     for _ in range(copies):
         tokenizer_pool.put(copy.deepcopy(og_tokenizer))
 

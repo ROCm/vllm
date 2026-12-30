@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# serve SESSIONS [more vLLM options]: starts the model of this image with its draft model on the four GPUs of one node.
+#   SESSIONS   1, 4, 8, 16, 32 or 64: how many conversations run at once. Picks a row of settings.tsv; a number in between takes the next larger row
+#   more       further vLLM options; they override the defaults
+# Environment: MODELS (/models) directory with the weights | SERVE_HOST (127.0.0.1) SERVE_PORT (8000) | PRINT=1 show the command, start nothing | SKIP_CHECKS=1 start although `check host` reports a FAIL
+set -u; D=/opt/preview; die(){ echo "serve: $*" >&2; exit 2; }; . $D/model.env   # NAME TARGET DRAFT METHOD DRAFTS RULE OPTIONS PARSERS FORMATS BIND
+case ${1:-} in ''|-h|--help) sed -n '2,/^set -u/p' "$0" | grep '^#' | cut -c3-; exit 0;; *[!0-9]*) die "the first argument is the number of sessions, not '$1'";; esac
+n=$1; shift; row=$(awk -v n="$n" '!/^#/ && NF && $1 >= n {print; exit}' $D/settings.tsv); [ -n "$row" ] || row=$(tail -1 $D/settings.tsv)
+read -r s seqs rows every blocks channels keep more <<< "$row"; M=${MODELS:-/models}
+[ "${PRINT:-0}" = 1 ] || [ -n "$(ls -A "$M" 2>/dev/null)" ] || die "$M is empty: the weights are not mounted. docker run needs the full path of their directory: -v /path/to/weights:/models:ro (a name without / makes a new, empty volume)"
+for f in "$M/$TARGET/config.json" "$M/$DRAFT/config.json"; do [ -e "$f" ] || [ "${PRINT:-0}" = 1 ] || die "$f is missing: the directory mounted at $M must hold $TARGET/ and $DRAFT/"; done
+spec='{"method":"'$METHOD'","model":"'$M/$DRAFT'","num_speculative_tokens":'$DRAFTS',"attention_backend":"TRITON_ATTN","draft_sample_method":"probabilistic"'$RULE$DRAFT_MORE'}'
+A=(vllm serve "$M/$TARGET" --served-model-name "$NAME" --host "${SERVE_HOST:-127.0.0.1}" --port "${SERVE_PORT:-8000}" --distributed-executor-backend mp --tensor-parallel-size 4 --enable-expert-parallel
+   --attention-backend TRITON_ATTN --kv-cache-dtype fp8 --enable-prefix-caching --async-scheduling "${OPTIONS[@]}" --quantization-config "$FORMATS"
+   --max-num-seqs "$seqs" --max-num-batched-tokens "$rows" --prefill-schedule-interval "$every" --speculative-config "$spec")
+A+=("${PARSERS[@]}")
+[ "$blocks" = on ] && A+=(--draft-kv-split-heads); [ "$keep" = - ] || A+=(--prefix-cache-retention-interval "$keep"); [ "$channels" = - ] || export NCCL_MAX_NCHANNELS=${NCCL_MAX_NCHANNELS:-$channels}
+[ "$more" = - ] || export VLLM_MUSE_MORE_WEIGHTS=${VLLM_MUSE_MORE_WEIGHTS:-$more}
+if [ "$BIND" = 1 ]; then nodes=$(for g in /sys/bus/pci/devices/*/ualink; do [ -e "$g" ] && cat "$(dirname "$g")/numa_node"; done | tr '\n' ' '); [ "$(wc -w <<< "$nodes")" = 4 ] && [[ "$nodes" != *-1* ]] && A+=(--numa-bind --numa-bind-nodes $nodes); fi   # each worker on the CPU half of its GPU, read from this machine
+A+=("$@"); if [ "${PRINT:-0}" = 1 ]; then env | grep -E '^(VLLM_|NCCL_|HSA_|HIP_|FAST)' | sort; printf '%q ' "${A[@]}"; echo; exit 0; fi
+check host || [ "${SKIP_CHECKS:-0}" = 1 ] || die "the host is not ready, see FAIL above"; ulimit -c 0; exec "${A[@]}"

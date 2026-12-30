@@ -509,6 +509,8 @@ def create_kv_cache_views(
     num_layers = len(kv_cache_tensor.layers)
     layer_stride = kv_cache_tensor.layer_stride
     block_stride = kv_cache_tensor.block_stride
+    if kv_cache_tensor.head_stride is not None:
+        layout = KVCacheLayout.LHBNC
     shape_bytes = compute_layer_kv_cache_shape_bytes(
         spec, num_blocks, kernel_block_size
     )
@@ -541,7 +543,13 @@ def create_kv_cache_views(
         num_layers,
         layout,
         kernel_block_size,
-        fixed_strides=(layer_stride, block_stride, None, None, None),
+        fixed_strides=(
+            layer_stride,
+            block_stride,
+            kv_cache_tensor.head_stride,
+            None,
+            None,
+        ),
     )
     dtype = getattr(spec, "dtype", None)
 
@@ -765,6 +773,7 @@ class KVCacheTensor:
     block_stride: int
     offset: int = 0  # byte offset of layers[0]'s block 0
     host_resident: bool = False
+    head_stride: int | None = None
 
 
 class KVCacheGroupRole(StrEnum):
@@ -818,6 +827,7 @@ class KVCacheGroup:
     # source group after a connector load.
     enable_kv_transfer: bool = True
     role: KVCacheGroupRole = KVCacheGroupRole.DEFAULT
+    split_heads: bool = False
 
     @classmethod
     def from_layers(
@@ -1223,8 +1233,14 @@ def _page_byte_spans(
         spec,
         num_blocks,
         len(tensor.layers),
-        layout,
-        fixed_strides=(tensor.layer_stride, tensor.block_stride, None, None, None),
+        layout if tensor.head_stride is None else KVCacheLayout.LHBNC,
+        fixed_strides=(
+            tensor.layer_stride,
+            tensor.block_stride,
+            tensor.head_stride,
+            None,
+            None,
+        ),
     )
     page_shape = compute_layer_kv_cache_shape_bytes(spec, num_blocks)[1:]
     span_length, outer_offsets = 1, []

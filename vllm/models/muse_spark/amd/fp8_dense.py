@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""FP8 W8A8 dense linears for Muse Spark's target decoder on ROCm gfx950.
+"""FP8 W8A8 dense linears for Muse Spark's target decoder on ROCm.
 
 The online `fp8_per_channel` quantization (`--quantization-config`) of the target
 model's fused qkv+o-gate (`qkv_proj`), MoE `pooler` and `unpooler` runs on vLLM's
@@ -11,12 +11,18 @@ of a separate kernel:
 * pre-qkv norm: FP8 and scales only;
 * pre-FFN norm: BF16 (the router needs it), FP8 and scales;
 * unpooler: its input is the experts' BF16 output, which the kernel quantizes.
+
+On gfx1250 the target is `mxfp8` instead (one scale for 32 values, on both sides).
 """
+
+from typing import NamedTuple
 
 import torch
 
 from vllm import envs
+from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import get_current_vllm_config
+from vllm.distributed import get_tp_group
 from vllm.model_executor.kernels.linear import (
     AiterPerTokenFp8LinearKernel,
     RowWiseTorchFp8LinearKernel,
@@ -33,6 +39,12 @@ from vllm.model_executor.layers.quantization.online.base import (
 from vllm.model_executor.layers.quantization.online.fp8 import (
     Fp8PtpcOnlineLinearMethod,
 )
+from vllm.model_executor.layers.quantization.online.mxfp8 import (
+    Mxfp8OnlineLinearMethod,
+)
+from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+    mxfp8_e4m3_quantize,
+)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8DynamicTokenSym,
 )
@@ -45,6 +57,22 @@ _PLAIN_LAYOUT_KERNELS = (
     AiterPerTokenFp8LinearKernel,
     RowWiseTorchFp8LinearKernel,
 )
+
+
+def on_gfx950() -> bool:
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms import rocm
+
+    return rocm.on_gfx950()
+
+
+def on_gfx1250() -> bool:
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms import rocm
+
+    return rocm.on_gfx1250()
 
 
 def online_quant_config(
@@ -66,15 +94,16 @@ def online_target(layer: LinearBase, quant_config: QuantizationConfig | None) ->
 
 
 def use_online_fp8(layer: LinearBase, quant_config: QuantizationConfig | None) -> bool:
-    """Check an online `fp8_per_channel` layer for the Muse FP8 paths.
+    """Check an online FP8 layer for the Muse FP8 paths: `fp8_per_channel`, on
+    gfx1250 `mxfp8`.
 
     Returns:
         Whether the layer is FP8; False if no online target applies to it.
 
     Raises:
         NotImplementedError: For another online target (including a Hadamard
-            wrapper or weight-only FP8), a requantized checkpoint layer, or off
-            gfx950 / without AITER.
+            wrapper or weight-only FP8), a requantized checkpoint layer, or on
+            another GPU / without AITER.
         ValueError: With LoRA (its wrappers do not take the fused norms' FP8
             input) or a coarse quick all-reduce (INT4 / INT3), whose quantization
             error on top of FP8 GEMMs costs too much accuracy.
@@ -83,26 +112,26 @@ def use_online_fp8(layer: LinearBase, quant_config: QuantizationConfig | None) -
     if not online_target(layer, quant_config):
         return False
     method = layer.quant_method
-    if (
-        type(method) is not Fp8PtpcOnlineLinearMethod
-        or method.requantization_source is not None
-        or method.activation_quant_key != kFp8DynamicTokenSym
-    ):
+    if on_gfx1250():
+        supported = type(method) is Mxfp8OnlineLinearMethod
+        wanted = "'mxfp8'"
+    else:
+        supported = (
+            type(method) is Fp8PtpcOnlineLinearMethod
+            and method.activation_quant_key == kFp8DynamicTokenSym
+        )
+        wanted = "'fp8_per_channel' (per-token FP8 activations)"
+    if not supported or method.requantization_source is not None:
         raise NotImplementedError(
-            f"Muse Spark supports only the 'fp8_per_channel' online quantization "
-            f"of BF16 weights with per-token FP8 activations on {layer.prefix}; got "
-            f"{type(method).__name__}."
+            f"Muse Spark supports only the {wanted} online quantization of BF16 "
+            f"weights on {layer.prefix}; got {type(method).__name__}."
         )
     from vllm._aiter_ops import is_aiter_found_and_supported
 
-    supported = current_platform.is_rocm()
-    if supported:
-        from vllm.platforms.rocm import on_gfx950
-
-        supported = on_gfx950() and is_aiter_found_and_supported()
-    if not supported:
+    supported = on_gfx1250() or on_gfx950()
+    if not supported or not is_aiter_found_and_supported():
         raise NotImplementedError(
-            "Muse Spark FP8 dense linears need ROCm gfx950 with AITER."
+            "Muse Spark FP8 dense linears need ROCm gfx950 or gfx1250 with AITER."
         )
     vllm_config = get_current_vllm_config()
     if vllm_config.lora_config is not None:
@@ -194,3 +223,101 @@ def full_weight_parts(layer: torch.nn.Module, group, world: int):
     sparts = [torch.empty_like(ws) for _ in range(world)]
     torch.distributed.all_gather(sparts, ws, group=group)
     return [p.view(wq.dtype) for p in wparts], sparts
+
+
+class Mxfp8Matrix(NamedTuple):
+    """`y = x @ w.T`."""
+
+    codes: torch.Tensor
+    scales: torch.Tensor
+
+    @classmethod
+    def pack(cls, codes: torch.Tensor, scales: torch.Tensor) -> "Mxfp8Matrix":
+        from aiter.ops.shuffle import shuffle_mxfp8_bpreshuffle_scale
+
+        scales = scales.contiguous().view(torch.float8_e8m0fnu)
+        return cls(codes, shuffle_mxfp8_bpreshuffle_scale(scales))
+
+    @classmethod
+    def quantize(cls, weight: torch.Tensor) -> "Mxfp8Matrix":
+        codes, scales = mxfp8_e4m3_quantize(weight.contiguous())
+        return cls.pack(rocm_aiter_ops.shuffle_weight(codes.contiguous()), scales)
+
+    @property
+    def nbytes(self) -> int:
+        return self.codes.nbytes + self.scales.nbytes
+
+
+class Matrices(NamedTuple):
+    """A layer's dense matrices, whole on every rank."""
+
+    qkvg: Mxfp8Matrix
+    output: Mxfp8Matrix
+    pooler: Mxfp8Matrix
+    unpooler: Mxfp8Matrix
+
+
+def is_mxfp8(layer: torch.nn.Module) -> bool:
+    return isinstance(layer.quant_method, Mxfp8OnlineLinearMethod)
+
+
+def _gathered(part: torch.Tensor, dim: int) -> torch.Tensor:
+    tp, part = get_tp_group(), part.contiguous()
+    parts = [torch.empty_like(part) for _ in range(tp.world_size)]
+    torch.distributed.all_gather(parts, part, group=tp.device_group)
+    return torch.cat(parts, dim)
+
+
+def _whole(layer: torch.nn.Module, dim: int | None) -> Mxfp8Matrix:
+    weight = layer.weight.data
+    if not is_mxfp8(layer):
+        return Mxfp8Matrix.quantize(weight if dim is None else _gathered(weight, dim))
+    codes, scales = (
+        weight.view(torch.uint8),
+        layer.packed_weight_scale.view(torch.uint8),
+    )
+    if dim is not None:
+        columns, inputs = weight.shape
+        world = get_tp_group().world_size
+        codes = _gathered(codes.view(columns // 16, inputs // 32, 512), dim)
+        scales = _gathered(scales.view(columns // 32, inputs // 128, 128), dim)
+        columns, inputs = (
+            (columns * world, inputs) if dim == 0 else (columns, inputs * world)
+        )
+        codes, scales = codes.view(columns, inputs), scales.view(columns, inputs // 32)
+    return Mxfp8Matrix(
+        codes.view(weight.dtype), scales.view(layer.packed_weight_scale.dtype)
+    )
+
+
+def whole_matrices(model: torch.nn.Module) -> list[Matrices]:
+    """The dense matrices of all layers as MXFP8, whole on every rank; collective, made once."""
+    if (held := getattr(model, "_whole_matrices", None)) is not None:
+        return held
+    rank, held = get_tp_group().rank_in_group, []
+    for layer in model.layers:
+        attention, moe = layer.self_attn, layer.feed_forward
+        qkv_proj, o_proj = attention.qkv_proj, attention.o_proj
+        matrices = Matrices(
+            _whole(qkv_proj, 0),
+            _whole(o_proj, 1),
+            _whole(moe.pooler, None),
+            _whole(moe.unpooler, None),
+        )
+        if is_mxfp8(qkv_proj):
+            columns = qkv_proj.weight.shape[0]
+            own = slice(rank * columns, (rank + 1) * columns)
+            if not torch.equal(
+                matrices.qkvg.codes[own].view(torch.uint8),
+                qkv_proj.weight.data.view(torch.uint8),
+            ):
+                raise RuntimeError(f"{qkv_proj.prefix}: gathered in another rank order")
+            qkv_proj.weight.data = matrices.qkvg.codes[own]
+            qkv_proj.packed_weight_scale = matrices.qkvg.scales[own]
+        if is_mxfp8(o_proj):
+            o_proj.weight.data = matrices.output.codes
+            o_proj.packed_weight_scale = matrices.output.scales
+        held.append(matrices)
+    torch.cuda.empty_cache()
+    model._whole_matrices = held
+    return held

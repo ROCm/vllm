@@ -237,6 +237,17 @@ class ExtensibleKVCache:
                 kv_caches.update((name, raw_view) for name in tensor.layers)
                 continue
             kernel_block_size = layer_kernel_block_size(group_id, kernel_block_sizes)
+            if tensor.head_stride is not None:
+                views = create_kv_cache_views(
+                    self.buffer.full_view(),
+                    spec,
+                    kv_cache_config.num_blocks,
+                    layout,
+                    tensor,
+                    kernel_block_size=kernel_block_size,
+                )
+                kv_caches.update(zip(tensor.layers, views))
+                continue
             for layer_idx, layer_name in enumerate(tensor.layers):
                 segment, offset = self._locate(
                     tensor.offset + layer_idx * tensor.layer_stride
@@ -342,7 +353,7 @@ class ExtensibleKVCache:
             return tensors
         committed: list[KVCacheTensor] = []
         for tensor in tensors:
-            if tensor.host_resident:
+            if tensor.host_resident or tensor.head_stride is not None:
                 committed.append(tensor)
                 continue
             first_layer = tensor.layers[0]
@@ -477,12 +488,17 @@ def pad_kv_cache_segments(
         return kv_cache_config
     num_blocks = kv_cache_config.num_blocks
     tensors = kv_cache_config.kv_cache_tensors
-    assert all(t.layer_stride == num_blocks * t.block_stride for t in tensors)
+    region = [t.head_stride or t.layer_stride for t in tensors]
+    assert all(r == num_blocks * t.block_stride for r, t in zip(region, tensors))
     # Cache groups alias each other's layer regions.
     regions = {
-        tensor.offset + layer_idx * tensor.layer_stride: tensor.layer_stride
-        for tensor in tensors
-        for layer_idx in range(len(tensor.layers))
+        offset: stride
+        for tensor, stride in zip(tensors, region)
+        for offset in range(
+            tensor.offset,
+            tensor.offset + len(tensor.layers) * tensor.layer_stride,
+            stride,
+        )
     }
     padded_offsets: dict[int, int] = {}
     end = padded_end = 0
@@ -497,9 +513,10 @@ def pad_kv_cache_segments(
             tensor,
             size=padded_end,
             offset=padded_offsets[tensor.offset],
-            layer_stride=round_up(tensor.layer_stride, granule),
+            layer_stride=tensor.layer_stride // stride * round_up(stride, granule),
+            head_stride=tensor.head_stride and round_up(stride, granule),
         )
-        for tensor in tensors
+        for tensor, stride in zip(tensors, region)
     ]
     return padded
 

@@ -7,6 +7,9 @@ encodes to. Decoding keeps them as their piece text unless special tokens are
 skipped, so the output parser can find them.
 """
 
+import threading
+from array import array
+from collections import OrderedDict
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, overload
@@ -37,6 +40,35 @@ CONTROL_PIECES = (
 )
 
 
+class _TextCache:
+
+    MIN_CHARS = 512
+    MAX_CHARS = 256_000_000
+
+    def __init__(self) -> None:
+        self._ids: OrderedDict[str, array] = OrderedDict()
+        self._chars = 0
+        self._lock = threading.Lock()
+
+    def get(self, text: str) -> list[int] | None:
+        with self._lock:
+            ids = self._ids.get(text)
+            if ids is None:
+                return None
+            self._ids.move_to_end(text)
+        return ids.tolist()
+
+    def put(self, text: str, ids: list[int]) -> None:
+        with self._lock:
+            if text in self._ids:
+                return
+            self._ids[text] = array("i", ids)
+            self._chars += len(text)
+            while self._chars > self.MAX_CHARS:
+                old, _ = self._ids.popitem(last=False)
+                self._chars -= len(old)
+
+
 class ErgoTokenizer(TokenizerLike):
     @classmethod
     def from_pretrained(
@@ -65,6 +97,7 @@ class ErgoTokenizer(TokenizerLike):
     def __init__(self, model_file: str, truncation_side: str = "left") -> None:
         self.sp = spm.SentencePieceProcessor(model_file=model_file)
         self._truncation_side = truncation_side
+        self._cache = _TextCache()
         num_pieces = self.sp.get_piece_size()
         self._pieces = [self.sp.id_to_piece(i) for i in range(num_pieces)]
         self._vocab = {piece: i for i, piece in enumerate(self._pieces)}
@@ -153,7 +186,11 @@ class ErgoTokenizer(TokenizerLike):
         add_special_tokens: bool = True,
     ) -> list[int]:
         # Ergo prompts never start with BOS.
-        ids = self.sp.encode(text, out_type=int)
+        ids = self._cache.get(text) if len(text) >= _TextCache.MIN_CHARS else None
+        if ids is None:
+            ids = self.sp.encode(text, out_type=int)
+            if len(text) >= _TextCache.MIN_CHARS:
+                self._cache.put(text, ids)
         return self._truncate(ids, max_length) if truncation else ids
 
     def __call__(

@@ -241,6 +241,9 @@ class DFlash2Speculator(DFlashSpeculator):
             num_tokens_across_dp,
             cudagraph_runtime_mode,
         )
+        choose = getattr(self.model, "choose_drafts", None)
+        if choose is not None and choose(self, num_reqs, model_output):
+            return
         candidate_ids, scores = self._prepare_candidates(model_output, num_reqs)
         self.candidate_sampler.sample(
             candidate_ids,

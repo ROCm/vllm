@@ -40,7 +40,16 @@ _CONFIGS_CDNA3 = (
 )
 
 
-_CONFIGS = {3: _CONFIGS_CDNA3, 4: _CONFIGS_CDNA4}
+_CONFIGS_GFX1250 = (
+    *_CONFIGS_CDNA4[:2],
+    (256, 64, 64, 256, 16, 4),
+    (512, 64, 128, 128, 16, 4),
+    (1024, 128, 128, 128, 16, 8),
+    (4096, 128, 128, 128, 8, 8),
+    _CONFIGS_CDNA4[-1],
+)
+
+_CONFIGS = {3: _CONFIGS_CDNA3, 4: _CONFIGS_CDNA4, 5: _CONFIGS_GFX1250}
 
 
 @functools.cache

@@ -97,11 +97,25 @@ from .ops.router_bf16x3 import (
     split_fp32_to_bf16x3,
     supports_router_bf16x3,
 )
+from .stages import (
+    ATTENTION,
+    FEED_FORWARD,
+    MAX_ROWS,
+    Mxfp8Linear,
+    Partial,
+    Routes,
+    Rows,
+    Stages,
+    decode_batch,
+    decoding_rows,
+    model_state_cls,
+    model_state_wrappers,
+)
 
 logger = init_logger(__name__)
 
 # Below this the fp32 Triton router GEMM is at least as fast in serving.
-_ROUTER_BF16X3_MIN_TOKENS = 16
+_ROUTER_BF16X3_MIN_TOKENS = 1
 
 
 def _supports_router_bf16x3_device() -> bool:
@@ -111,8 +125,7 @@ def _supports_router_bf16x3_device() -> bool:
     # Importing a foreign platform can reload torch extension libraries.
     from vllm.platforms.rocm import get_cdna_version
 
-    # Tile tables exist for CDNA3 (gfx942) and CDNA4 (gfx950).
-    return get_cdna_version() in (3, 4)
+    return get_cdna_version() in (3, 4, 5)
 
 
 def _pooling_uses_default_gemm() -> bool:
@@ -120,7 +133,7 @@ def _pooling_uses_default_gemm() -> bool:
     from vllm.platforms.rocm import get_cdna_version
 
     # FYI: AITER's gfx950 split-K rows are less exact than F.linear, within tolerance.
-    return get_cdna_version() in (3, 4)
+    return get_cdna_version() in (3, 4, 5)
 
 
 def _pooling_projection(
@@ -611,6 +624,42 @@ class MuseSparkMoE(nn.Module):
 
         return experts_out
 
+    def forward_stages(self, f: Rows, stages: Stages) -> torch.Tensor | Partial:
+        rows = f.x.shape[0]
+        experts = None
+        if self.experts.routed_experts.use_ep:
+            experts = stages.get("experts", self, rows)
+        if experts is None:
+            return self(f.x)
+        assert self.pooler is not None and self.unpooler is not None
+        boundary = stages.get("boundary", FEED_FORWARD, rows)
+        product = None
+        if boundary is not None:
+            product = stages.get("product", self.unpooler, rows)
+        experts.begin(self, f)
+        dense = stages.get("dense", self.pooler, rows)
+        if dense is not None:
+            pooled = dense(self.pooler, f, experts)
+        else:
+            pooled = Rows(self.pool_projection(f.x))
+        routes = None
+        if not experts.takes_router(self, rows):
+            if (router := stages.get("router", self, rows)) is not None:
+                routes = router(self, f, experts)
+            else:
+                logits = self._router_logits(f.x)
+                coef, picks = self.moe_router._compute_routing(f.x, logits, torch.int32)
+                routes = Routes(picks, coef)
+        mixed = experts(self, f, pooled, routes, product)
+        stages.keep(f, pooled, routes, mixed)
+        if boundary is None:
+            return self.unpooler(tensor_model_parallel_all_reduce(mixed.x))[0]
+        if product is None:
+            part = self.unpooler(mixed.x)[0]
+            return Partial(rows, self.layer_idx, FEED_FORWARD, part)
+        product(self.unpooler, mixed, self.layer_idx, FEED_FORWARD)
+        return Partial(rows, self.layer_idx, FEED_FORWARD, None)
+
 
 class MuseSparkAttention(nn.Module):
     def __init__(
@@ -1070,6 +1119,16 @@ class MuseSparkAttention(nn.Module):
         shard: TokenShard | None = None,
     ) -> torch.Tensor:
         """O-norm, O-gate and the output projection."""
+        output, _ = self.o_proj(self.gated_heads(attn_output, og))
+        if shard is not None:
+            return shard.reduce_scatter(output)
+        if self.defer_reduce:
+            output = tensor_model_parallel_all_reduce(output)
+        return output
+
+    def gated_heads(
+        self, attn_output: torch.Tensor, og: torch.Tensor | None
+    ) -> torch.Tensor:
         if self.fuse_o_norm_gate:
             assert og is not None
             attn_output = attn_output.reshape(-1, self.num_heads, self.head_dim)
@@ -1094,13 +1153,48 @@ class MuseSparkAttention(nn.Module):
                     attn_output = attn_output.view(-1, self.num_heads, self.head_dim)
                 attn_output = og.sigmoid() * attn_output
 
-        attn_output = attn_output.view(-1, self.num_heads * self.head_dim)
-        output, _ = self.o_proj(attn_output)
-        if shard is not None:
-            return shard.reduce_scatter(output)
-        if self.defer_reduce:
-            output = tensor_model_parallel_all_reduce(output)
-        return output
+        return attn_output.view(-1, self.num_heads * self.head_dim)
+
+    def forward_stages(
+        self, positions: torch.Tensor, a: Rows, stages: Stages, product=None, owned=False
+    ) -> torch.Tensor | Partial:
+        rows = a.x.shape[0]
+        batch = decode_batch(self.attn, rows)
+        kernel = None
+        if batch is not None:
+            kernel = stages.get("attention", self, rows, batch)
+        boundary = stages.get("boundary", ATTENTION, rows)
+        if kernel is None:
+            product = None
+        if boundary is not None and product is None and not owned:
+            product = stages.get("product", self.o_proj, rows)
+        dense = stages.get("dense", self.qkv_proj, rows)
+        if dense is not None:
+            qkvg = dense(self.qkv_proj, a, kernel)
+        else:
+            assert not a.x.is_meta, "the rows exist in MXFP8 only"
+            qkvg = Rows(self.qkv_proj(a.x)[0])
+        if kernel is not None:
+            reader = product
+            if boundary is not None and product is None:
+                reader = Mxfp8Linear.of(self.o_proj)
+            h = kernel(self, qkvg, positions, batch, reader)
+        else:
+            q, k, v, og = self._qk_norm_rope_kv_insert(qkvg.x, positions)
+            if self.fused_qk_norm_rope_kv_insert:
+                k = v = None
+            h = Rows(self.gated_heads(self.attn(q, k, v), og))
+        stages.keep(a, qkvg, h, batch)
+        if boundary is None:
+            output, _ = self.o_proj(h.x)
+            if self.defer_reduce:
+                output = tensor_model_parallel_all_reduce(output)
+            return output
+        if product is None:
+            part = self.o_proj.quant_method.apply(self.o_proj, Mxfp8Linear.input(h))
+            return Partial(rows, self.layer_idx, ATTENTION, part)
+        product(self.o_proj, h, self.layer_idx, ATTENTION)
+        return Partial(rows, self.layer_idx, ATTENTION, None)
 
 
 class MuseSparkDecoderLayer(nn.Module):
@@ -1266,6 +1360,37 @@ class MuseSparkDecoderLayer(nn.Module):
             positions=positions, hidden_states=attn_input, shard=shard
         )
         return self.after_attention(stream, attn_out, shard)
+
+    def cross(
+        self,
+        crossing: int,
+        branch: torch.Tensor | Partial,
+        stream: torch.Tensor,
+        following: MuseSparkRMSNorm,
+        stages: Stages,
+    ) -> tuple[Rows, torch.Tensor]:
+        if isinstance(branch, Partial):
+            boundary = stages.kernels["boundary"]
+            weights = stages.weights[self.layer_idx, crossing]
+            normed, new_stream = boundary(branch, stream, weights)
+        else:
+            behind_attention = crossing == ATTENTION
+            out, new_stream = norm_residual_then_norm(
+                MuseSparkResidualStream(
+                    stream=stream,
+                    branch=branch,
+                    post_norm=(
+                        self.post_attn_norm if behind_attention else self.post_ffn_norm
+                    ),
+                    connection=self.add_attn if behind_attention else self.add_ffn,
+                ),
+                following,
+                out_dtype=self.default_dtype,
+            )
+            normed = Rows(out)
+        stages.keep(branch, stream, normed, new_stream)
+        stages.crossed(self.layer_idx, crossing)
+        return normed, new_stream
 
     def _pre_attention_fp8(
         self, x: MuseSparkResidualStream | torch.Tensor
@@ -1444,6 +1569,7 @@ class MuseSparkModel(LlamaModel):
         self.make_empty_intermediate_tensors = self._make_empty_intermediate_tensors
         # Set after weight loading under --monokernel.
         self.mono: MuseSparkMono | None = None
+        self.stages: Stages | None = None
         self.ulysses_prefill = usp.ulysses_prefill_enabled(
             vllm_config, self.token_shard_min_tokens
         )
@@ -1479,11 +1605,17 @@ class MuseSparkModel(LlamaModel):
         positions: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None,
         inputs_embeds: torch.Tensor | None = None,
+        read_rows: object | None = None,
     ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
+        started = None
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
-            else:
+            elif self.stages is not None and self.mono is None:
+                started = self.stages.start(self, input_ids, positions)
+            if started is not None:
+                hidden_states = started[0]
+            elif inputs_embeds is None:
                 hidden_states = self.embed_input_ids(input_ids)
         else:
             assert intermediate_tensors is not None
@@ -1496,6 +1628,12 @@ class MuseSparkModel(LlamaModel):
         aux_hidden_states: list[torch.Tensor] = []
         if get_pp_group().is_first_rank:
             self._maybe_add_hidden_state(aux_hidden_states, self.start_layer, x, None)
+        if self.stages is not None and self.mono is None:
+            output = self._forward_stages(
+                positions, x, aux_hidden_states, read_rows, started
+            )
+            if output is not None:
+                return (output, aux_hidden_states) if aux_hidden_states else output
         mono_out = None
         if self.mono is not None:
             mono_out = self.mono.try_forward(self, positions, x, aux_hidden_states)
@@ -1524,6 +1662,9 @@ class MuseSparkModel(LlamaModel):
                 )
                 if shard is not None:
                     state = shard.gather(state)
+                prompts = None if self.stages is None else self.stages.kernels.get("prompts")
+                if prompts is not None and not torch.cuda.is_current_stream_capturing():
+                    state = prompts.keep_state(self, state, idx + 1)
                 aux_hidden_states.append(state)
         if mono_out is not None:
             x = mono_out
@@ -1549,6 +1690,62 @@ class MuseSparkModel(LlamaModel):
             return output, aux_hidden_states
         return output
 
+    def _forward_stages(
+        self,
+        positions: torch.Tensor,
+        stream: torch.Tensor,
+        taps: list[torch.Tensor],
+        read_rows: object | None,
+        started: tuple[torch.Tensor, Rows] | None = None,
+    ) -> torch.Tensor | None:
+        stages, rows = self.stages, stream.shape[0]
+        assert stages is not None
+        if not torch.cuda.is_current_stream_capturing():
+            prompts = stages.get("prompts", self, rows)
+            if prompts is not None:
+                stages.new_step()
+                decoding = decoding_rows(self.layers[0].self_attn.attn, rows)
+                output = prompts(self, positions, stream, taps, read_rows, decoding)
+                stages.end_step()
+                return output
+        if rows > MAX_ROWS:
+            return None
+        layers, tapped = self.layers, self.aux_hidden_state_layers
+        if started is None:
+            stages.new_step(decode_batch(layers[0].self_attn.attn, rows), rows)
+        owned = stages.get("owned_rows", self, rows)
+        if owned is not None:
+            owned.begin()
+        first = layers[0].self_attn.pre_qkv_proj_norm
+        if started is None:
+            x = Rows(first(stream, out_dtype=self.default_dtype))
+        else:
+            x = started[1]
+        for idx, layer in enumerate(layers, start=1):
+            if owned is not None and idx - 1 in owned.layers:
+                x, stream, state = owned(idx - 1, positions, x, stream, idx in tapped)
+            else:
+                branch = layer.self_attn.forward_stages(positions, x, stages)
+                x, stream = layer.cross(
+                    ATTENTION, branch, stream, layer.pre_ffn_norm, stages
+                )
+                branch = layer.feed_forward.forward_stages(x, stages)
+                last = idx == len(layers)
+                following = (
+                    self.norm if last else layers[idx].self_attn.pre_qkv_proj_norm
+                )
+                x, stream = layer.cross(FEED_FORWARD, branch, stream, following, stages)
+                state = stream
+            if idx in tapped:
+                assert state is not None
+                taps.append(state)
+                if idx == max(tapped):
+                    tail = stages.get("tail", self, rows)
+                    if tail is not None:
+                        tail(self, taps, positions, x)
+        stages.end_step()
+        return x.x
+
 
 class MuseSparkForCausalLM(LlamaForCausalLM, SupportsLoRA, MixtureOfExperts):
     model_cls = MuseSparkModel
@@ -1568,6 +1765,18 @@ class MuseSparkForCausalLM(LlamaForCausalLM, SupportsLoRA, MixtureOfExperts):
     }
 
     hf_to_vllm_mapper = WeightsMapper()
+
+    def prefill_warmup_sizes(self, max_tokens: int) -> list[tuple[int, int]]:
+        powers = [2**i for i in range(4, max_tokens.bit_length())]
+        ends = {*powers, max_tokens, 288}
+        sizes = {(n - less, 1) for n in ends for less in (0, 1, 2)}
+        sizes |= {(n + more, 1) for n in powers for more in (8, 9)}
+        sizes.add((9, 1))
+        sizes |= {(n, max(n // 16, 1)) for n in powers if n <= 1024}
+        sizes |= {(n, 64) for n in (2048, max_tokens) if n <= max_tokens}
+        read = [n - less for n in (4, 8, 16, 32, 64) for less in (1, 2)]
+        sizes |= {(1024, n) for n in read if max_tokens >= 1024}
+        return sorted(size for size in sizes if size[0] <= max_tokens)
 
     def __init__(
         self,
@@ -1599,6 +1808,8 @@ class MuseSparkForCausalLM(LlamaForCausalLM, SupportsLoRA, MixtureOfExperts):
         if isinstance(vllm_config.quant_config, OnlineQuantizationConfig):
             _reject_online_quantized_linears(self)
         self.vllm_config = vllm_config
+        if wrappers := model_state_wrappers():
+            self.get_model_state_cls = functools.partial(model_state_cls, wrappers)
 
         # qkv_proj fuses Q+K+V+OG, so LoRA must treat it as one module.
         self.packed_modules_mapping = {  # type: ignore[misc]
@@ -1633,6 +1844,18 @@ class MuseSparkForCausalLM(LlamaForCausalLM, SupportsLoRA, MixtureOfExperts):
     ):
         return self.model_cls(
             vllm_config=vllm_config, prefix=prefix, layer_type=layer_type
+        )
+
+    def forward(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        read_rows: object | None = None,
+    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
+        return self.model(
+            input_ids, positions, intermediate_tensors, inputs_embeds, read_rows
         )
 
     def set_moe_parameters(self):
@@ -1761,6 +1984,14 @@ class MuseSparkForCausalLM(LlamaForCausalLM, SupportsLoRA, MixtureOfExperts):
         # monokernel also needs the cached coefficients and the folded router
         # weights from above.
         maybe_attach_mono(self)
+        is_draft = isinstance(self.model.config, MuseSparkDSparkConfig)
+        if self.model.mono is None and not is_draft:
+            if self.model.stages is not None:
+                raise NotImplementedError(
+                    "Muse Spark's gfx1250 kernels keep weights they derive once after "
+                    "loading: restart the server instead of reloading weights."
+                )
+            self.model.stages = Stages.build(self.model, self.vllm_config)
         if self.model.ulysses_prefill:
             # Built here rather than on the first Ulysses step, so that the KV
             # cache sizing accounts for them whatever shape the profile run has.

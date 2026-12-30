@@ -1798,6 +1798,18 @@ def convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
         )
 
 
+def prepare_triton_mxfp4_weight(
+    layer: torch.nn.Module, name: str, weight: torch.Tensor, scale: torch.Tensor
+) -> tuple[torch.Tensor, "PrecisionConfig"]:
+    """`prepare_triton_mxfp4_weights` for the one weight `name`."""
+    weight, flex, scale = _swizzle_mxfp4(weight, scale)
+    store_params_in_triton(layer, **{name: weight, f"{name}_scale": scale})
+    precision = PrecisionConfig(
+        **_mx_scale_kwargs(scale), flex_ctx=FlexCtx(rhs_data=flex)
+    )
+    return weight, precision
+
+
 def prepare_triton_mxfp4_weights(
     layer: torch.nn.Module,
     w13_weight: torch.Tensor,

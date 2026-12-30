@@ -176,6 +176,35 @@ def test_reasoning_ends_only_at_a_tool_header_of_the_current_turn():
     assert [i for i, e in enumerate(ended) if e] == [tool_message - len(prompt)]
 
 
+@pytest.mark.parametrize(
+    "before",
+    [
+        "",
+        f" to=self{MESSAGE}Plan.{EOM}{H}",
+        f" to=self{MESSAGE}Plan.",
+        f" to=commentary{MESSAGE}Wait.{EOM}{H}",
+        f" to=developer{MESSAGE}internal{EOM}{H}",
+    ],
+    ids=["no-reasoning", "self", "missing-eom", "commentary", "developer"],
+)
+def test_structured_output_starts_at_the_answer_to_the_user(before):
+    prompt = _tokens(
+        f"{START}user{MESSAGE}hi{EOT}{H} to=user{MESSAGE}Hello.{EOT}"
+        f"{START}user{MESSAGE}JSON please{EOT}{H}"
+    )
+    output = _tokens(f"{before} to=user{MESSAGE}" + '{"a": 1}' + EOT)
+    reasoner_cls = ReasoningParserManager.get_reasoning_parser("muse")
+    reasoner = reasoner_cls(MockTokenizer(dict(VOCAB), prompt + output))
+    ids = [tid for tid, _ in prompt + output]
+    assert not reasoner.is_reasoning_end(ids[: len(prompt)])
+    ended = [
+        end
+        for end in range(len(prompt), len(ids))
+        if reasoner.is_reasoning_end_streaming(ids[: end + 1], ids[end : end + 1])
+    ]
+    assert ended == [len(ids) - ids[::-1].index(VOCAB[MESSAGE]) - 1]
+
+
 def test_reasoning_tokens_include_reasoning_after_tool_call():
     tokens = _tokens(
         f" to=self{MESSAGE}ab{EOM}{H}"

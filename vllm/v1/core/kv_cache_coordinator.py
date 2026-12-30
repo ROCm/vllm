@@ -436,7 +436,10 @@ class KVCacheCoordinator(ABC):
         for manager in self.single_type_managers:
             manager.cache_blocks_on_free(request)
             tables.append(manager.pop_blocks_for_free(request.request_id))
-        return self._order_blocks_for_free(tables)
+        blocks = self._order_blocks_for_free(tables)
+        for manager in self.single_type_managers:
+            blocks += manager.touch_retained_tails(request)
+        return blocks
 
     def _order_blocks_for_free(
         self, tables: list[list[KVCacheBlock]]

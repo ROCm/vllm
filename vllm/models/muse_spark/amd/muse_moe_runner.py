@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """ROCm MoE implementation for Muse Spark checkpoints."""
 
+import os
 import time
 from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager
@@ -28,6 +29,7 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEQuantConfig,
 )
 from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a4_moe import (
+    _aiter_raw,
     aiter_triton_kernel_w4a4_moe_forward,
     shuffle_w4a4_moe_weights,
 )
@@ -73,9 +75,19 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp4Dynamic,
     kMxfp4Static,
 )
+from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 from vllm.model_executor.models.utils import extract_layer_index
-from vllm.model_executor.utils import set_weight_attrs
+from vllm.model_executor.utils import replace_parameter, set_weight_attrs
+from vllm.models.muse_spark.amd.ops import near_weights_gfx1250 as near_weights
+from vllm.models.muse_spark.amd.ops.expert_layer_bf16_gfx1250 import keep_packed
+from vllm.models.muse_spark.amd.ops.experts_gfx1250 import (
+    Experts,
+    expert_routes,
+    norm_and_sum,
+    sort_routes,
+)
 from vllm.models.muse_spark.amd.ops.fused_norm_expand import take_expanded
+from vllm.models.muse_spark.amd.stages import Routes
 from vllm.models.muse_spark.common.layers import MuseSparkRMSNorm
 from vllm.models.muse_spark.common.moe import (
     MuseSparkConsolidatedRoutedExperts,
@@ -186,11 +198,13 @@ class MuseSparkTopKWeightAndReduce(mk.TopKWeightAndReduce):
         pre_norm_all_reduce: bool,
         take_route_output: Callable[[], torch.Tensor | None] | None = None,
         take_route_expert_map: Callable[[], torch.Tensor | None] | None = None,
+        take_row_of_route: Callable[[], torch.Tensor | None] | None = None,
     ) -> None:
         self.post_expert_norm_fn = post_expert_norm_fn
         self.pre_norm_all_reduce = pre_norm_all_reduce
         self.take_route_output = take_route_output
         self.take_route_expert_map = take_route_expert_map
+        self.take_row_of_route = take_row_of_route
         self.reduce_dtype = (
             torch.bfloat16
             if envs.VLLM_ROCM_MUSE_MOE_REDUCE_DTYPE == "bf16"
@@ -232,8 +246,15 @@ class MuseSparkTopKWeightAndReduce(mk.TopKWeightAndReduce):
             if self.take_route_expert_map is not None
             else None
         )
+        row_of_route = (
+            self.take_row_of_route() if self.take_row_of_route is not None else None
+        )
         num_tokens, top_k = topk_ids.shape
         hidden_dim = fused_expert_output.shape[-1]
+        if row_of_route is not None:
+            return self._finalize_sorted(
+                output, fused_expert_output, row_of_route, topk_weights
+            )
         routed = fused_expert_output.view(num_tokens, top_k, hidden_dim)
 
         if output is None:
@@ -319,6 +340,20 @@ class MuseSparkTopKWeightAndReduce(mk.TopKWeightAndReduce):
 
         return output
 
+    def _finalize_sorted(
+        self,
+        output: torch.Tensor | None,
+        rows: torch.Tensor,
+        row_of_route: torch.Tensor,
+        topk_weights: torch.Tensor,
+    ) -> torch.Tensor:
+        if self.pre_norm_all_reduce or self.fused_norm is None:
+            raise NotImplementedError(
+                "Muse Spark's whole experts need expert parallelism and the fused "
+                "post-expert norm."
+            )
+        return norm_and_sum(rows, row_of_route, topk_weights, self.fused_norm, output)
+
     def _token_sharded_finalize(
         self,
         rows: torch.Tensor,
@@ -378,12 +413,17 @@ class _RouteOutputHandoff:
 
     _route_output: torch.Tensor | None = None
     _route_expert_map: torch.Tensor | None = None
+    _row_of_route: torch.Tensor | None = None
 
     def _park_route_output(
-        self, route_output: torch.Tensor, expert_map: torch.Tensor | None = None
+        self,
+        route_output: torch.Tensor,
+        expert_map: torch.Tensor | None = None,
+        row_of_route: torch.Tensor | None = None,
     ) -> None:
         self._route_output = route_output
         self._route_expert_map = expert_map
+        self._row_of_route = row_of_route
 
     def _take_route_output(self) -> torch.Tensor | None:
         route_output, self._route_output = self._route_output, None
@@ -392,6 +432,10 @@ class _RouteOutputHandoff:
     def _take_route_expert_map(self) -> torch.Tensor | None:
         expert_map, self._route_expert_map = self._route_expert_map, None
         return expert_map
+
+    def _take_row_of_route(self) -> torch.Tensor | None:
+        row_of_route, self._row_of_route = self._row_of_route, None
+        return row_of_route
 
 
 class MuseSparkTritonExperts(_RouteOutputHandoff, TritonExperts):
@@ -465,11 +509,70 @@ class MuseSparkTritonExperts(_RouteOutputHandoff, TritonExperts):
             pre_norm_all_reduce=self.moe_config.moe_parallel_config.tp_size > 1,
             take_route_output=self._take_route_output,
             take_route_expert_map=self._take_route_expert_map,
+            take_row_of_route=self._take_row_of_route,
         )
 
 
+class MuseSparkWholeBf16Experts(MuseSparkTritonExperts):
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        for name in ("w13_weight", "w2_weight"):
+            old = getattr(layer, name).data
+            experts, rows, cols = old.shape
+            new = old.new_empty((experts, cols, rows))
+            for one, into in zip(old, new):
+                if name == "w13_weight":
+                    one = one.view(2, rows // 2, cols).transpose(0, 1).reshape(rows, cols)
+                into.copy_(one.t())
+            replace_parameter(layer, name, new)
+        keep_packed(layer)
+
+    def whole_experts(self, layer: RoutedExperts) -> Experts:
+        return Experts(layer.w13_weight, layer.w2_weight)
+
+    def apply(
+        self,
+        output: torch.Tensor,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        activation: MoEActivation,
+        global_num_experts: int,
+        expert_map: torch.Tensor | None,
+        a1q_scale: torch.Tensor | None,
+        a2_scale: torch.Tensor | None,
+        workspace13: torch.Tensor,
+        workspace2: torch.Tensor,
+        expert_tokens_meta: mk.ExpertTokensMetadata | None,
+        apply_router_weight_on_input: bool,
+    ) -> None:
+        assert expert_map is not None and activation == MoEActivation.SILU
+        assert not apply_router_weight_on_input
+        routes = Routes(topk_ids.to(torch.int32), topk_weights)
+        order = sort_routes(routes, expert_map, w1.shape[0])
+        rows = expert_routes(hidden_states, None, order, Experts(w1, w2))
+        self._park_route_output(rows, row_of_route=order.row_of_route)
+
+
+def _whole_bf16_experts(moe: FusedMoEConfig) -> bool:
+    from vllm.platforms.rocm import on_gfx1250
+
+    parallel = moe.moe_parallel_config
+    return (
+        on_gfx1250()
+        and rocm_aiter_ops.is_enabled()
+        and parallel.use_ep
+        and parallel.tp_size == 1
+        and not parallel.enable_eplb
+        and not moe.has_bias
+        and os.environ.get("VLLM_MUSE_BF16_EXPERTS") != "triton"
+    )
+
+
 class MuseSparkUnquantizedFusedMoE(UnquantizedFusedMoEMethod):
-    """BF16 MoE method pinned to the MuseSpark-aware Triton experts."""
+    """BF16 MoE method on route-preserving experts."""
 
     def __init__(self, moe: FusedMoEConfig) -> None:
         validate_bf16_deployment(moe)
@@ -477,6 +580,8 @@ class MuseSparkUnquantizedFusedMoE(UnquantizedFusedMoEMethod):
         FusedMoEMethodBase.__init__(self, moe)
         self.unquantized_backend = UnquantizedMoeBackend.TRITON
         self.experts_cls = MuseSparkTritonExperts
+        if _whole_bf16_experts(moe):
+            self.experts_cls = MuseSparkWholeBf16Experts
 
     def get_fused_moe_quant_config(self, layer: torch.nn.Module) -> FusedMoEQuantConfig:
         base_config = super().get_fused_moe_quant_config(layer)
@@ -667,6 +772,7 @@ class MuseSparkAiterRouteExperts(_RouteOutputHandoff, AiterExperts):
             pre_norm_all_reduce=self.moe_config.moe_parallel_config.tp_size > 1,
             take_route_output=self._take_route_output,
             take_route_expert_map=self._take_route_expert_map,
+            take_row_of_route=self._take_row_of_route,
         )
 
 
@@ -682,12 +788,21 @@ class MuseSparkAiterFp8Experts(MuseSparkAiterRouteExperts, AiterFp8ChannelExpert
     _MUSE_QUANT_CONFIG = MuseSparkQuarkFp8MoEQuantConfig
 
 
+NO_RELOAD = (
+    "{}: the expert weights are laid out by die and cannot be written again. "
+    "Reloading weights in a running server is not supported."
+)
+
+
 class MuseSparkAiterW4A4Experts(MuseSparkAiterMxfp4Experts):
     """gfx1250 AITER Triton/Gluon W4A4 experts, one unweighted output per route.
 
     Each route is its own row routed with top-1 one-hot logits, so the kernel's
-    gate weight is 1.0 and its scatter is a permutation, not a reduction.
+    gate weight is 1.0 and its scatter is a permutation, not a reduction. Under expert
+    parallelism the experts are whole and their rows stay sorted by expert.
     """
+
+    consumes_expert_mask = False
 
     def __init__(
         self,
@@ -702,11 +817,24 @@ class MuseSparkAiterW4A4Experts(MuseSparkAiterMxfp4Experts):
         self._kernel_quant_config = quant_config
         # Set by process_weights_after_loading once the weights are shuffled.
         self.preshuffle_weights = False
+        self.near = False
+        self.copies = 0
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if getattr(layer, "near_weights", False):
+            raise NotImplementedError(NO_RELOAD.format(layer.layer_name))
         # Same WMMA 16x16 preshuffle as AiterW4A4ExpertsMonolithic
         self.preshuffle_weights = True
         shuffle_w4a4_moe_weights(layer)
+        if near_weights.wanted() and layer.use_ep:
+            from . import expert_copies
+
+            if copies := expert_copies.wanted():
+                self.near = expert_copies.place_with_room(layer, copies)
+                layer.copied_places = copies
+            else:
+                self.near = near_weights.place_(layer.w13_weight.data, layer.w2_weight.data)
+            layer.near_weights = self.near
 
     @staticmethod
     def _supports_current_device() -> bool:
@@ -745,12 +873,6 @@ class MuseSparkAiterW4A4Experts(MuseSparkAiterMxfp4Experts):
             raise NotImplementedError(
                 "MuseSpark1x requires router weights after the post-expert norm."
             )
-        if expert_map is not None:
-            raise NotImplementedError(
-                "MuseSpark1x MXFP4 on gfx1250 does not support expert "
-                "parallelism yet; drop --enable-expert-parallel."
-            )
-
         num_tokens, top_k = topk_ids.shape
         hidden_dim = hidden_states.shape[-1]
         expected_output_shape = (num_tokens, top_k, hidden_dim)
@@ -760,6 +882,11 @@ class MuseSparkAiterW4A4Experts(MuseSparkAiterMxfp4Experts):
                 f"{tuple(output.shape)}, expected {expected_output_shape}."
             )
 
+        if expert_map is not None:
+            self._apply_whole_experts(
+                hidden_states, w1, w2, topk_weights, topk_ids, expert_map
+            )
+            return
         expanded_hidden_states = take_expanded(hidden_states, top_k)
         if expanded_hidden_states is None:
             expanded_hidden_states = (
@@ -797,6 +924,37 @@ class MuseSparkAiterW4A4Experts(MuseSparkAiterMxfp4Experts):
             unpadded_K_w2=moe_config.intermediate_size_per_partition_unpadded,
         )
         self._park_route_output(route_output.view_as(output))
+
+    def _apply_whole_experts(
+        self,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        expert_map: torch.Tensor,
+    ) -> None:
+        from aiter.ops.triton.moe.moe_op_gemm_a4w4 import mxfp4_quant
+
+        from .ulysses_sp import take_prequant
+
+        ready = take_prequant(hidden_states)
+        if ready is not None:
+            codes, scales = (t.view(torch.uint8) for t in ready)
+        else:
+            codes, scales = mxfp4_quant(hidden_states.to(torch.bfloat16).contiguous())
+        routes = Routes(topk_ids.to(torch.int32), topk_weights)
+        order = sort_routes(routes, expert_map, w1.shape[0])
+        rows = expert_routes(codes, scales, order, self._experts(w1, w2))
+        self._park_route_output(rows, row_of_route=order.row_of_route)
+
+    def _experts(self, w1: torch.Tensor, w2: torch.Tensor) -> Experts:
+        scales = self.quant_config.w1_scale, self.quant_config.w2_scale
+        return Experts(*map(_aiter_raw, (w1, w2, *scales)), near=self.near, copies=self.copies)
+
+    def whole_experts(self, layer: RoutedExperts) -> Experts:
+        experts = self._experts(layer.w13_weight, layer.w2_weight)
+        return experts._replace(name=layer.layer_name)
 
 
 class MuseSparkQuarkW8A8Fp8FusedMoE(QuarkW8A8Fp8MoEMethod):
@@ -1006,8 +1164,30 @@ def _quark_expert_weight_slot(name: str) -> tuple[str, str, int] | None:
     return param_name, shard_id, int(parts[0])
 
 
-class MuseSparkRoutedExperts(MuseSparkConsolidatedRoutedExperts):
+class MuseSparkRoutedExperts(MuseSparkConsolidatedRoutedExperts, WeightReloadValidator):
     """MuseSpark routed experts using ROCm BF16, FP8, or MXFP4 methods."""
+
+    near_weights = False
+    experts_move = False
+    packed_copies = 0
+
+    def validate_weight_reload(self) -> None:
+        if self.near_weights:
+            raise NotImplementedError(NO_RELOAD.format(self.layer_name))
+        if self.experts_move:
+            raise NotImplementedError(
+                f"{self.layer_name}: experts have moved between the GPUs, so weights cannot be "
+                "written again. Reloading weights in a running server is not supported."
+            )
+        if self.packed_copies:
+            raise NotImplementedError(
+                f"{self.layer_name}: the expert copies cannot be written again. "
+                "Reloading weights in a running server is not supported."
+            )
+
+    def get_expert_weights(self) -> Iterable[torch.Tensor]:
+        self.validate_weight_reload()
+        return super().get_expert_weights()
 
     def _get_quant_method(
         self,

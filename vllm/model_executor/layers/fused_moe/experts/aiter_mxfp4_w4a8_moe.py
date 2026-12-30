@@ -1,10 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
+from collections.abc import Callable
+
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm._aiter_ops import rocm_aiter_ops
+from vllm.logger import init_logger
+from vllm.model_executor.layers.fused_moe import rocm_moe_decode_glue as decode_glue
+from vllm.model_executor.layers.fused_moe import rocm_moe_down_gfx1250 as row_skip
+from vllm.model_executor.layers.fused_moe import rocm_near_memory_gfx1250 as near_memory
+from vllm.model_executor.layers.fused_moe import rocm_moe_up_gfx1250 as up_kernel
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
@@ -12,19 +20,45 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEQuantConfig,
     RoutingMethodType,
 )
-from vllm.model_executor.layers.fused_moe.moe_output import permuted_moe_output
+from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kFp8StaticTensorSym,
     kMxfp4Static,
     kMxfp8Dynamic,
 )
+from vllm.model_executor.utils import replace_parameter
+from vllm.triton_utils.launch_memo import relaunch
+
+logger = init_logger(__name__)
 
 __all__ = [
     "AiterTritonMxfp4Mxfp8Experts",
     "AiterW4A8ExpertsMonolithic",
     "aiter_triton_kernel_w4a8_moe_forward",
 ]
+
+
+def _kernel_weights(w, precision) -> tuple[torch.Tensor, torch.Tensor, dict]:
+    from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
+        weight_mx_scale,
+    )
+
+    if isinstance(w, row_skip.DownRows):
+        logger.info_once("AITER's expert down kernel reads the weights by input row.")
+        layout = {"w_by_input": True, **({"near": True} if w.near else {})}
+        return w.values, w.scales, layout
+    layout = {"near": True} if getattr(w, "near", False) else {}
+    return w.storage.data, weight_mx_scale(precision).storage.data, layout
+
+
+def _live(rows, hist: torch.Tensor, split: bool = False) -> tuple[torch.Tensor, ...]:
+    n = int(hist.sum())
+    rows = rows if isinstance(rows, tuple) else (rows,)
+    if split and len(rows) == 2:
+        scales = rows[1].view(2, -1, 64)
+        return rows[0][:n], scales[:, :n]
+    return tuple(x[:n] for x in rows)
 
 
 def aiter_triton_kernel_w4a8_moe_forward(
@@ -330,6 +364,11 @@ class AiterTritonMxfp4Mxfp8Experts(mk.FusedMoEExpertsModular):
     otherwise GEMM2 applies the router weights and reduces over top-k.
     """
 
+    pre_dispatch_hook: Callable[[], None] | None = None
+    beside_gemm2_hook: Callable[[], None] | None = None
+    quantized_input: tuple[torch.Tensor, tuple] | None = None
+    lead_gemm2_hook: Callable[[], Callable] | None = None
+
     @staticmethod
     def prepare_mxfp4_weights(
         layer: torch.nn.Module,
@@ -342,9 +381,33 @@ class AiterTritonMxfp4Mxfp8Experts(mk.FusedMoEExpertsModular):
         activation_key: QuantKey | None,
     ) -> mk.Mxfp4MoEWeights:
         from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+            PrecisionConfig,
+            prepare_triton_mxfp4_weight,
             prepare_triton_mxfp4_weights,
         )
 
+        by_input = os.environ.get("VLLM_ERGO_ROW_SKIP") != "0"
+        if by_input and row_skip.fits(w2_weight.shape[1], w2_weight.shape[2] * 2):
+            assert w13_bias is None and w2_bias is None
+            from vllm.platforms.rocm import on_gfx1250
+
+            weights = (w13_weight, w2_weight, w13_weight_scale, w2_weight_scale)
+            sample = near_memory.take_sample(*weights) if on_gfx1250() else None
+            w13, w13_precision = prepare_triton_mxfp4_weight(
+                layer, "w13_weight", w13_weight, w13_weight_scale
+            )
+            w2 = row_skip.relayout_(w2_weight, w2_weight_scale)
+            replace_parameter(layer, "w2_weight", w2.values)
+            replace_parameter(layer, "w2_weight_scale", w2.scales)
+            logger.info_once("Expert down weights lie by input row, for all readers.")
+            if on_gfx1250() and w13.storage.data.numel() == w2.values.numel():
+                w2.near = near_memory.place_(
+                    w13.storage.data, w2.values, sample.expert
+                )
+                w13.near = w2.near
+                w2.sample = sample if w2.near else None
+                near_memory.note(w2.near)
+            return w13, w2, w13_precision, PrecisionConfig(), None, None
         return prepare_triton_mxfp4_weights(
             layer,
             w13_weight,
@@ -440,7 +503,6 @@ class AiterTritonMxfp4Mxfp8Experts(mk.FusedMoEExpertsModular):
         )
         from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
             get_aiter_mx_scale_swizzle,
-            weight_mx_scale,
         )
 
         assert not apply_router_weight_on_input
@@ -450,6 +512,113 @@ class AiterTritonMxfp4Mxfp8Experts(mk.FusedMoEExpertsModular):
         num_local_experts = w1.storage.data.shape[0]
         if expert_map is None:
             expert_map = torch.arange(num_local_experts, device=topk_ids.device)
+        if self.post_gemm2_hook is not None and decode_glue.serves(
+            num_tokens, top_k, hidden_states.shape[1], expert_map.numel()
+        ):
+            if (hook := self.pre_dispatch_hook) is not None:
+                self.pre_dispatch_hook = None
+                hook()
+            d = decode_glue.decode_dispatch(
+                hidden_states.to(torch.bfloat16),
+                topk_ids.to(torch.int32).contiguous(),
+                expert_map.to(torch.int32),
+                num_local_experts,
+                self._take_quantized(hidden_states),
+            )
+
+            def sorted_gemm(x, x_scale, w, w_precision, gather_indx=None, **kwargs):
+                values, scales, layout = _kernel_weights(w, w_precision)
+                if "near" in layout:
+                    layout["split_scales"] = True
+                if gather_indx is not None and relaunch.serves(num_tokens):
+                    from aiter.ops.triton.moe.moe_routing.routing import (
+                        ExptData,
+                        RoutingData,
+                    )
+
+                    r = d.routing_data
+                    block_m, n, K = r.block_m, num_local_experts, top_k
+
+                    def launch(x, x_scale, values, scales, gather, *tables):
+                        expt = ExptData(*tables)
+                        return moe_gemm_a8w4(
+                            x,
+                            values,
+                            x_scale,
+                            scales,
+                            routing_data=decode_glue.tiles_by_half(
+                                RoutingData(block_m, None, tables[0], n, K, expt)
+                            ),
+                            swizzle_mx_scale=get_aiter_mx_scale_swizzle(),
+                            gather_indx=gather,
+                            **layout,
+                            **kwargs,
+                        )
+
+                    e = r.expt_data
+                    return relaunch(
+                        ("decode_up", num_tokens, get_aiter_mx_scale_swizzle(), *layout),
+                        launch,
+                        *(x, x_scale, values, scales, gather_indx),
+                        *(e.hist, e.token_offs_raw, e.token_offs_pad, e.block_pid_map),
+                        written=lambda out: _live(out, e.hist, "near" in layout),
+                    )
+                if gather_indx is not None:
+                    kwargs["gather_indx"] = gather_indx
+                return moe_gemm_a8w4(
+                    x,
+                    values,
+                    x_scale,
+                    scales,
+                    routing_data=d.routing_data,
+                    swizzle_mx_scale=get_aiter_mx_scale_swizzle(),
+                    **layout,
+                    **kwargs,
+                )
+
+            act, act_scale = sorted_gemm(
+                d.rows,
+                d.scales,
+                w1,
+                self.quant_config.w1_precision,
+                gather_indx=d.gather_idx,
+                apply_relu2=True,
+                out_mx_quant=True,
+            )
+            square_sums = None
+            if isinstance(w2, row_skip.DownRows) and row_skip.serves(num_tokens):
+                rows, square_sums = row_skip.down(act, act_scale, w2, d.packed_tiles)
+            else:
+                rows = sorted_gemm(act, act_scale, w2, self.quant_config.w2_precision)
+            if (hook := self.beside_gemm2_hook) is not None:
+                self.beside_gemm2_hook = None
+                hook()
+            self._run_post_gemm2_hook(
+                UnfinalizedMoEOutput(
+                    gemm2_permuted=rows,
+                    expert_weights=topk_weights,
+                    expanded_idx_to_permuted_idx=d.row_of_route,
+                    topk_ids=topk_ids,
+                    slot_of_route=d.slot_of_route,
+                    square_sums=square_sums,
+                ),
+                output,
+            )
+            return
+        if self.post_gemm2_hook is not None and relaunch.serves(num_tokens):
+            rows, row_of_route = self._relaunched_rows(
+                hidden_states, w1, w2, topk_weights, topk_ids, expert_map
+            )
+            self._run_post_gemm2_hook(
+                UnfinalizedMoEOutput(
+                    gemm2_permuted=rows,
+                    expert_weights=topk_weights,
+                    expanded_idx_to_permuted_idx=row_of_route,
+                    topk_ids=topk_ids,
+                ),
+                output,
+            )
+            return
         routing_data, gather_idx, row_of_route, gate_valid = _aiter_ep_sort(
             topk_weights.to(torch.float32),
             topk_ids.to(torch.int32),
@@ -460,27 +629,29 @@ class AiterTritonMxfp4Mxfp8Experts(mk.FusedMoEExpertsModular):
         )
 
         def gemm(x, x_scale, w, w_precision, **kwargs):
+            values, scales, layout = _kernel_weights(w, w_precision)
             return moe_gemm_a8w4(
                 x,
-                w.storage.data,
+                values,
                 x_scale,
-                weight_mx_scale(w_precision).storage.data,
+                scales,
                 routing_data=routing_data,
                 swizzle_mx_scale=get_aiter_mx_scale_swizzle(),
+                **layout,
                 **kwargs,
             )
 
         x, x_scale = dynamic_mxfp8_quant(
             hidden_states.to(torch.bfloat16), quant_dtype=torch.float8_e4m3fn
         )
-        # ep_sort_routing leaves gather slots past the live gates unwritten;
-        # MXFP8 quantizes per row, so gather after quant.
-        token_of_row = (gather_idx.to(torch.long) // top_k).clamp_(0, num_tokens - 1)
-        act = gemm(
-            x[token_of_row], x_scale[token_of_row], w1, self.quant_config.w1_precision
-        )
-        act, act_scale = dynamic_mxfp8_quant(
-            act.relu_().square_(), quant_dtype=torch.float8_e4m3fn
+        act, act_scale = gemm(
+            x,
+            x_scale,
+            w1,
+            self.quant_config.w1_precision,
+            gather_indx=gather_idx,
+            apply_relu2=True,
+            out_mx_quant=True,
         )
         w2_precision = self.quant_config.w2_precision
         if self.post_gemm2_hook is None:
@@ -500,8 +671,128 @@ class AiterTritonMxfp4Mxfp8Experts(mk.FusedMoEExpertsModular):
         # Without scatter indices the kernel returns the rows unreduced.
         rows = gemm(act, act_scale, w2, w2_precision)
         self._run_post_gemm2_hook(
-            permuted_moe_output(
-                rows, topk_weights, topk_ids, expert_map, row_of_route.to(torch.int32)
+            UnfinalizedMoEOutput(
+                gemm2_permuted=rows,
+                expert_weights=topk_weights,
+                expanded_idx_to_permuted_idx=row_of_route.to(torch.int32).view(
+                    num_tokens, top_k
+                ),
+                topk_ids=topk_ids,
             ),
             output,
         )
+
+    def _take_quantized(self, x: torch.Tensor) -> tuple | None:
+        given, self.quantized_input = self.quantized_input, None
+        if given is None:
+            return None
+        same = (given[0].data_ptr(), given[0].shape) == (x.data_ptr(), x.shape)
+        return given[1] if same else None
+
+    def _relaunched_rows(
+        self,
+        x: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        expert_map: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        from aiter.ops.triton.moe.moe_op_gemm_a8w4 import moe_gemm_a8w4
+        from aiter.ops.triton.moe.moe_routing.routing import (
+            ExptData,
+            RoutingData,
+            _ep_sort_scratch,
+        )
+        from aiter.ops.triton.quant import dynamic_mxfp8_quant
+
+        from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a4_moe import (
+            _aiter_ep_sort,
+        )
+        from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
+            get_aiter_mx_scale_swizzle,
+        )
+        from vllm.triton_utils import triton
+
+        T, K = topk_ids.shape
+        E = w1.storage.data.shape[0]
+        block_m = 0
+
+        def sort(tw, ids, emap, *scratch):
+            nonlocal block_m
+            rd, gather, rows, valid = _aiter_ep_sort(
+                tw, ids, emap, E, emap.numel(), None
+            )
+            block_m, e = rd.block_m, rd.expt_data
+            tables = (e.hist, e.token_offs_raw, e.token_offs_pad, e.block_pid_map)
+            return (gather, rows.to(torch.int32).view(T, K), *tables)
+
+        def gemm(**kwargs):
+            def run(x, x_scale, w, w_scale, hist, raw, pad, pid, *gather):
+                expt = ExptData(hist, raw, pad, pid)
+                return moe_gemm_a8w4(
+                    x,
+                    w,
+                    x_scale,
+                    w_scale,
+                    routing_data=RoutingData(block_m, None, hist, E, K, expt),
+                    swizzle_mx_scale=get_aiter_mx_scale_swizzle(),
+                    gather_indx=gather[0] if gather else None,
+                    **kwargs,
+                )
+
+            return run
+
+        scratch = _ep_sort_scratch(topk_ids.device, triton.next_power_of_2(E + 1))
+        emap = expert_map.to(torch.int32)
+        size = (T, K, E, emap.numel())
+        gather, row_of_route, *tables = relaunch(
+            ("expert_sort", *size),
+            sort,
+            topk_weights.to(torch.float32),
+            topk_ids.to(torch.int32),
+            emap,
+            *scratch,
+            temps=True,
+        )
+        if not block_m:
+            block_m = max(
+                16, min(triton.next_power_of_2(max(1, T * K // emap.numel())), 128)
+            )
+        q, q_scale = self._take_quantized(x) or relaunch(
+            "expert_quant",
+            lambda x: dynamic_mxfp8_quant(x, quant_dtype=torch.float8_e4m3fn),
+            x.to(torch.bfloat16),
+        )
+        up, up_scale, up_layout = _kernel_weights(w1, self.quant_config.w1_precision)
+        down, down_scale, down_layout = _kernel_weights(
+            w2, self.quant_config.w2_precision
+        )
+        near = up_layout == {"near": True}
+        known = get_aiter_mx_scale_swizzle() and (near or not up_layout)
+        if known and up_kernel.serves(T, K, up):
+            act = up_kernel.up(
+                *(q, q_scale, up, up_scale, *tables[:2], gather), near=near
+            )
+        else:
+            act = relaunch(
+                ("expert_up", *size, get_aiter_mx_scale_swizzle(), *up_layout),
+                gemm(apply_relu2=True, out_mx_quant=True, **up_layout),
+                *(q, q_scale, up, up_scale),
+                *tables,
+                gather,
+                written=lambda out: _live(out, tables[0]),
+            )
+        beside = None
+        if (hook := self.lead_gemm2_hook) is not None:
+            self.lead_gemm2_hook = None
+            beside = hook()
+        rows = relaunch(
+            ("expert_down", *size, get_aiter_mx_scale_swizzle(), *down_layout),
+            gemm(**down_layout),
+            *(*act, down, down_scale),
+            *tables,
+            written=lambda out: _live(out, tables[0]),
+            beside=beside,
+        )
+        return rows, row_of_route

@@ -27,6 +27,7 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
     CircularBufferManager,
+    DFlashSlidingWindowManager,
     FullAttentionManager,
     MambaManager,
     SlidingWindowManager,
@@ -430,6 +431,44 @@ def _get_kv_cache_groups_uniform_page_size(
     ]
 
 
+def _split_draft_kv_heads(
+    vllm_config: VllmConfig, groups: list[KVCacheGroup]
+) -> list[KVCacheGroup]:
+    layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+    if not (layout.is_layer_compact and layout.is_block_compact):
+        raise ValueError(f"--draft-kv-split-heads does not support {layout.name}.")
+    block_size = math.lcm(*(group.block_size for group in groups))
+    num_regions = max(len(group.layer_names) for group in groups)
+    split: list[KVCacheGroup] = []
+    for group in groups:
+        if issubclass(group.manager_cls, DFlashSlidingWindowManager):
+            (spec,) = set(group.kv_cache_specs.values())
+            assert isinstance(spec, AttentionSpec)
+            heads = spec.num_kv_heads
+            if (
+                heads == 1
+                or heads * len(group.layer_names) > num_regions
+                or block_size % (heads * spec.block_size)
+                or spec.page_size_padded is not None
+            ):
+                raise ValueError(
+                    f"--draft-kv-split-heads: {len(group.layer_names)} drafter layers "
+                    f"of {heads} KV heads and {spec.block_size}-token blocks do not "
+                    f"fit {num_regions} regions of {block_size}-token blocks."
+                )
+            spec = replace(spec, block_size=heads * spec.block_size)
+            group = replace(
+                group,
+                kv_cache_specs=dict.fromkeys(group.kv_cache_specs, spec),
+                block_size=spec.block_size,
+                split_heads=True,
+            )
+        split.append(group)
+    if not any(group.split_heads for group in split):
+        raise ValueError("--draft-kv-split-heads needs a DFlash or DSpark drafter.")
+    return split
+
+
 def _get_layer_block_stride(spec: KVCacheSpec) -> int:
     """A layer-outer block stride: the page padded to its alignment."""
     return round_up(spec.page_size_bytes, spec.get_block_stride_alignment())
@@ -482,6 +521,7 @@ def validate_kv_cache_layout(
     page_sizes = {
         spec.page_size_bytes
         for group in kv_cache_groups
+        if not group.split_heads
         for spec in group.kv_cache_specs.values()
     }
     if len(page_sizes) == 1:
@@ -548,6 +588,21 @@ def get_kv_cache_config_from_groups(
     for group in kv_cache_groups:
         byte_offset = 0
         for spec, layer_names in _group_layers_by_spec(group).items():
+            if group.split_heads:
+                block_stride = spec.page_size_bytes // spec.num_kv_heads
+                head_stride = num_blocks * block_stride
+                kv_cache_tensors.append(
+                    KVCacheTensor(
+                        size=size,
+                        layers=layer_names,
+                        layer_stride=spec.num_kv_heads * head_stride,
+                        block_stride=block_stride,
+                        offset=byte_offset,
+                        head_stride=head_stride,
+                    )
+                )
+                byte_offset += len(layer_names) * spec.num_kv_heads * head_stride
+                continue
             block_stride = interleaved_block_stride
             padded_page = _get_layer_block_stride(spec)
             if block_stride is None and padded_page != spec.page_size_bytes:
@@ -1024,6 +1079,8 @@ def get_kv_cache_groups_from_builder(
     model's `SupportsKVCacheGrouping` or a platform builder.
     """
     groups = builder.get_kv_cache_groups(vllm_config, layer_configs)
+    if vllm_config.cache_config.draft_kv_split_heads:
+        groups = _split_draft_kv_heads(vllm_config, groups)
     _check_exact_partition(groups, layer_configs)
     return groups
 

@@ -2439,6 +2439,66 @@ def test_dflash_drafter_sliding_window_layers_back_only_their_tail(
     assert params.num_lookahead_tokens == num_lookahead_tokens
 
 
+def _split_heads_plan(num_kv_heads=2, num_target_layers=4, layout="LBNHC"):
+    config = VllmConfig(model_config=ModelConfig(max_model_len=1024))
+    config.cache_config.kv_cache_layout = layout
+    config.cache_config.draft_kv_split_heads = True
+    spec = new_kv_cache_spec(num_kv_heads=num_kv_heads)
+    draft = replace(
+        DFlashSlidingWindowManager.layer_config(
+            spec, sliding_window=64, num_speculative_tokens=3
+        ),
+        is_draft=True,
+    )
+    full = FullAttentionManager.layer_config(
+        new_kv_cache_spec(block_size=32, num_kv_heads=num_kv_heads, head_size=32)
+    )
+    layers = {f"layers.{i}": full for i in range(num_target_layers)}
+    layers |= {"draft.0": draft, "draft.1": draft}
+    (plan,) = get_kv_cache_configs(config, [layers], [2**22])
+    return plan, config.cache_config.get_resolved_kv_cache_layout()
+
+
+@pytest.mark.parametrize("granule", [None, 1 << 16])
+def test_draft_kv_split_heads_doubles_the_tokens_of_a_draft_block(granule):
+    from vllm.v1.worker.extensible_kv_cache import pad_kv_cache_segments
+    from vllm.v1.worker.utils import allocate_kv_cache
+
+    plan, layout = _split_heads_plan()
+    target, draft = plan.kv_cache_groups
+    assert (target.block_size, draft.block_size) == (32, 32)
+    assert draft.page_size_bytes == target.page_size_bytes
+    if granule is not None:
+        plan = pad_kv_cache_segments(plan, layout, granule)
+    views = allocate_kv_cache(plan, torch.device("cpu"), layout)
+
+    drafts = [views[name].flatten(2) for name in draft.layer_names]
+    count = torch.arange(drafts[0].numel(), dtype=drafts[0].dtype)
+    for i, view in enumerate(drafts):
+        assert view.shape[:2] == (plan.num_blocks, 2)
+        view.copy_((count + i * count.numel()).view(view.shape))
+    for i, view in enumerate(drafts):
+        assert torch.equal(view.reshape(-1), count + i * count.numel())
+
+    for view in drafts:
+        view.zero_()
+    drafts[1][3].fill_(1.0)
+    for name in target.layer_names:
+        touched = views[name].flatten(1).any(dim=1).nonzero().flatten().tolist()
+        assert touched in ([], [3])
+    assert any(views[name][3].any() for name in target.layer_names)
+
+
+@pytest.mark.parametrize(
+    "plan",
+    [dict(num_kv_heads=1), dict(num_target_layers=3), dict(layout="BLHNC")],
+    ids=["one_head", "too_few_regions", "block_outermost"],
+)
+def test_draft_kv_split_heads_refuses_what_does_not_fit(plan):
+    with pytest.raises(ValueError, match="--draft-kv-split-heads"):
+        _split_heads_plan(**plan)
+
+
 _GQA_SPEC = AttentionSpec(
     block_size=16, num_kv_heads=8, head_size=64, dtype=torch.float32
 )

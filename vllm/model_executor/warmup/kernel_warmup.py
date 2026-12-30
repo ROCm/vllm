@@ -307,6 +307,24 @@ def rocm_aiter_gemm_warmup(
     )
 
 
+def prefill_step_warmup(worker: "Worker") -> None:
+    sizes_of = getattr(worker.get_model(), "prefill_warmup_sizes", None)
+    if sizes_of is None:
+        return
+    start = time.perf_counter()
+    sizes = sizes_of(worker.scheduler_config.max_num_batched_tokens)
+    for size in sizes:
+        num_tokens, num_reqs = size if isinstance(size, tuple) else (size, None)
+        worker.model_runner._dummy_run(
+            num_tokens, num_reqs=num_reqs, skip_eplb=True, is_profile=True
+        )
+    logger.info(
+        "Warmed up prefill steps of %s tokens in %.1fs.",
+        sizes,
+        time.perf_counter() - start,
+    )
+
+
 def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
     from vllm.model_executor.warmup.step5_dsa_warmup import step5_dsa_warmup
 
@@ -378,6 +396,8 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
 
         rocm_segmented_attn_autotune_warmup(worker)
         rocm_aiter_gemm_warmup(worker.model_runner)
+        if enable_jit_warmup:
+            prefill_step_warmup(worker)
         if worker.vllm_config.model_config.hf_text_config.model_type == (
             "muse_spark_text"
         ):
