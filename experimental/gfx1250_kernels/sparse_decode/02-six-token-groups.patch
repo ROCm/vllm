@@ -1,0 +1,210 @@
+diff --git a/vllm/models/kimi_k3/amd/dsa_persist_gfx1250/front_idx.py b/vllm/models/kimi_k3/amd/dsa_persist_gfx1250/front_idx.py
+index 53a3ce9..b7ca7cb 100644
+--- a/vllm/models/kimi_k3/amd/dsa_persist_gfx1250/front_idx.py
++++ b/vllm/models/kimi_k3/amd/dsa_persist_gfx1250/front_idx.py
+@@ -414,10 +414,16 @@ def stage_norms_and_packs(
+                 bo.buffer_store(fx.Int32(0), ctrl_rs, fx.Int32(CTRL_PLAN_START) + lane, cache_modifier=CPOL_DEV)
+                 bo.buffer_store(fx.Int32(0), ctrl_rs, fx.Int32(CTRL_PLAN_CNT) + lane, cache_modifier=CPOL_DEV)
+         else:
+-            rem_pool = fx.Int32(GRID_BLOCKS) - n_act
++            # The DCP six-row sweep removes CTAs [0, m_rows) from
++            # scoring. Reserve them before proportional allocation.
++            reserve = fx.Int32(0)
++            if const_expr(HAS_VALS and EARLY_Q):
++                reserve = (next_n == fx.Int32(6)).select(m_rows, fx.Int32(0))
++            budget = fx.Int32(GRID_BLOCKS) - reserve
++            rem_pool = budget - n_act
+             gb = (np > fx.Int32(0)).select(fx.Int32(1) + (np * rem_pool) // tot_np, fx.Int32(0))
+             assigned = wave_sum_i32(gb)
+-            diff = fx.Int32(GRID_BLOCKS) - assigned
++            diff = budget - assigned
+             # Butterfly argmax(np) -> assign rounding remainder to the longest request (exact sum == GRID_BLOCKS!)
+             bn = (lane < batch_size).select(np, fx.Int32(-1))
+             bi = lane
+@@ -428,6 +434,12 @@ def stage_norms_and_packs(
+                 bn = take.select(on, bn)
+                 bi = take.select(oi, bi)
+             gb = gb + (lane == bi).select(diff, fx.Int32(0))
++            if const_expr(HAS_VALS and EARLY_Q):
++                # Reattach the prefix to the first active interval so the
++                # existing first_w rule and the refine plan still apply.
++                active = fx.Uint32(rocdl.ballot(T.i32, fx.Boolean(np > fx.Int32(0)).ir_value()))
++                first_active = fx.Int32(fmath.cttz(active))
++                gb = gb + (lane == first_active).select(reserve, fx.Int32(0))
+             # Exclusive wave prefix sum of gb -> CTRL_PLAN_START[lane]
+             gb_inc = gb
+             for sh_p in (1, 2, 4, 8, 16):
+@@ -2433,7 +2445,7 @@ def stage_sample_thresh(
+ 
+         if const_expr(pub_tag is not None):
+             # Rows with ctx <= 4096 publish threshold 0, the value stored for them above.
+-            if (L > fx.Int32(TOPK)) & (tid == fx.Int32(0)):
++            if (L > fx.Int32(0 if HAS_VALS else TOPK)) & (tid == fx.Int32(0)):
+                 publish_row_threshold(pub_ctrl_ptr, r, T_pub, pub_tag)
+ 
+ 
+@@ -2965,6 +2977,7 @@ def stage_early_sweep(
+     *,
+     M_PAD: int,
+     GROUP_MIN_CTX: int,
++    dcp_values=None,
+ ):
+     """Sampler (CTAs 0..M-1), W_UK (CTAs 64..255) and the BM1 page sweep, overlapped.
+ 
+@@ -2987,7 +3000,7 @@ def stage_early_sweep(
+     my_sc = lds_base + fx.Int32(SC_OFF) + wave * fx.Int32(SC_CHUNKS * 1024)
+     thr_lds = lds_base + fx.Int32(156672)
+ 
+-    # Epoch, request plan and row lengths in one round trip (M <= 16 rows fit one wave).
++    # Preload the plan and row lengths. For M > 32 use two registers per lane.
+     ctrl_rs = rsrc(ctrl_ptr)
+     in_b = lane < batch_size
+     lane_b = in_b.select(lane, fx.Int32(0))
+@@ -2997,6 +3010,10 @@ def stage_early_sweep(
+     gen_v = fx.Int32(bo.buffer_load(ctrl_rs, fx.Int32(CTRL_EPOCH), vec_width=1, dtype=T.i32, cache_modifier=CPOL_DEV))
+     any_v = fx.Int32(bo.buffer_load(ctrl_rs, fx.Int32(CTRL_ANY_LONG), vec_width=1, dtype=T.i32, cache_modifier=CPOL_DEV))
+     sl_v = fx.Int32(bo.buffer_load(rsrc(seq_lens_ptr), lane_r, vec_width=1, dtype=T.i32))
++    if const_expr(M_PAD == 48):
++        upper = lane + fx.Int32(24)
++        lane_hi = (upper < m_rows).select(upper, fx.Int32(0))
++        sl_hi = fx.Int32(bo.buffer_load(rsrc(seq_lens_ptr), lane_hi, vec_width=1, dtype=T.i32))
+     gen = uni(gen_v)
+     any_long = uni(any_v)
+     tag = gen + fx.Int32(1)
+@@ -3008,6 +3025,14 @@ def stage_early_sweep(
+     cta0 = fx.Int32(rocdl.readlane(T.i32, st_v.ir_value(), req_b.ir_value()))
+     end_b = cta0 + fx.Int32(rocdl.readlane(T.i32, cnt_v.ir_value(), req_b.ir_value()))
+     row0 = req_b * next_n
++    if const_expr(M_PAD == 48):
++        # DCP bm3 uses six rows per request. Wave lanes 0..23 contain
++        # requests 0..3 or 4..7. Output and tag addresses stay absolute.
++        hi_bank = row0 >= fx.Int32(24)
++        sl_v = hi_bank.select(sl_hi, sl_v)
++        lane0 = hi_bank.select(row0 - fx.Int32(24), row0)
++    else:
++        lane0 = row0
+ 
+     # Rows 0..M-1 are sampled by CTAs 0..M-1. Give their pages to the request's other CTAs, unless the
+     # whole range is samplers (a very short request next to a long one).
+@@ -3017,7 +3042,7 @@ def stage_early_sweep(
+     n_pages = fx.Int32(0)
+     n_chunks = fx.Int32(0)
+     if has_req & (bid >= first_w):
+-        in_req = (lane >= row0) & (lane < row0 + next_n)
++        in_req = (lane >= lane0) & (lane < lane0 + next_n)
+         max_ctx = wave_max_u32(fx.Uint32(in_req.select(sl_v, fx.Int32(0)))).bitcast(fx.Int32)
+         n_pages = uni((max_ctx + fx.Int32(IDX_PAGE - 1)) >> fx.Int32(6))
+         if split_s < n_pages:
+@@ -3032,6 +3057,7 @@ def stage_early_sweep(
+             stride_idx_blk, stride_bt, max_blocks, num_blocks,
+             m_rows, next_n, bid, tid, wave, lane,
+             GROUP_MIN_CTX=GROUP_MIN_CTX, pub_tag=tag, pub_ctrl_ptr=ctrl_ptr,
++            HAS_VALS=dcp_values is not None, topk_vals_ptr=dcp_values,
+         )
+         # Another wave may still be reading the sample pages.
+         raw_barrier()
+@@ -3045,8 +3071,8 @@ def stage_early_sweep(
+     my_live = my_j_raw < next_n
+     my_j = my_live.select(my_j_raw, fx.Int32(0))
+     my_r = row0 + my_j
+-    my_ctx = fx.Int32(rocdl.readlane(T.i32, sl_v.ir_value(), my_r.ir_value()))
+-    my_active = my_live & (my_ctx > fx.Int32(TOPK))
++    my_ctx = fx.Int32(rocdl.readlane(T.i32, sl_v.ir_value(), (lane0 + my_j).ir_value()))
++    my_active = my_live & (my_ctx > fx.Int32(0 if dcp_values is not None else TOPK))
+ 
+     # Waves 4..7 each load one page of every chunk: at most four loads in flight per wave, and none of
+     # them is a W_UK load wave (0 and 1), whose waits would otherwise include the pages.
+@@ -3087,7 +3113,7 @@ def stage_early_sweep(
+     stage_w_uk(
+         lds_base + fx.Int32(SC_OFF), q_nope_ptr, w_uk_t_ptr, q_out_ptr,
+         m_rows, bid, wave, lane, M_PAD=M_PAD,
+-        WRITE_Q_FP8=True, WRITE_Q_PACKED_BF16=False,
++        WRITE_Q_FP8=dcp_values is None, WRITE_Q_PACKED_BF16=dcp_values is not None,
+         q_pe_ptr=q_pe_ptr, q_fp8_ptr=q_out_ptr,
+     )
+     probe(2)
+@@ -3184,8 +3210,8 @@ def stage_early_sweep(
+ 
+         # Phase 2: the request's thresholds, published by its sampler CTAs in this launch.
+         if wave == fx.Int32(0):
+-            row_need = fx.Uint32(rocdl.ballot(T.i32, fx.Boolean((lane < m_rows) & (sl_v > fx.Int32(TOPK))).ir_value()))
+-            need_m = (row_need >> fx.Uint32(row0)) & ((fx.Uint32(1) << fx.Uint32(next_n)) - fx.Uint32(1))
++            row_need = fx.Uint32(rocdl.ballot(T.i32, fx.Boolean((lane < m_rows) & (sl_v > fx.Int32(0 if dcp_values is not None else TOPK))).ir_value()))
++            need_m = (row_need >> fx.Uint32(lane0)) & ((fx.Uint32(1) << fx.Uint32(next_n)) - fx.Uint32(1))
+             wait_row_thresholds(ctrl_ptr, need_m, row0, next_n, tag, lane, thr_lds)
+         raw_barrier()
+         probe(9)
+diff --git a/vllm/models/kimi_k3/amd/dsa_persist_gfx1250/monokernel_v37.py b/vllm/models/kimi_k3/amd/dsa_persist_gfx1250/monokernel_v37.py
+index 0594fe5..fda1f04 100644
+--- a/vllm/models/kimi_k3/amd/dsa_persist_gfx1250/monokernel_v37.py
++++ b/vllm/models/kimi_k3/amd/dsa_persist_gfx1250/monokernel_v37.py
+@@ -183,7 +183,7 @@ class _PersistDsaWorkspace:
+         }
+         self.ctrls_l1_dcp: dict[int, torch.Tensor] = {}
+         self.ctrls_l1a_dcp: dict[int, torch.Tensor] = {}
+-        self.ctrls_l1b_dcp: dict[int, torch.Tensor] = {}
++        self.ctrls_l1b_dcp: dict[tuple[int, bool], torch.Tensor] = {}
+         self.ctrls_dcp_l2a: dict[tuple, torch.Tensor] = {}
+         self.ctrls_dcp_l2b: dict[tuple, torch.Tensor] = {}
+         self._dcp_ready = False
+@@ -225,9 +225,11 @@ class _PersistDsaWorkspace:
+             self.ctrls_l1a_dcp[g] = torch.zeros(
+                 (CTRL_WORDS,), dtype=torch.int32, device=d
+             )
+-            self.ctrls_l1b_dcp[g] = torch.zeros(
+-                (CTRL_WORDS,), dtype=torch.int32, device=d
+-            )
++            # Only the stock path participates in barrier 3. It must have its own epoch.
++            for tagged in (False, True):
++                self.ctrls_l1b_dcp[g, tagged] = torch.zeros(
++                    (CTRL_WORDS,), dtype=torch.int32, device=d
++                )
+         self._dcp_ready = True
+ 
+     def get_ctrl(self, grid_blocks: int, has_o_proj: bool) -> torch.Tensor:
+@@ -253,9 +255,9 @@ class _PersistDsaWorkspace:
+         self.ensure_dcp()
+         return self.ctrls_l1a_dcp[grid_blocks]
+ 
+-    def get_ctrl_l1b_dcp(self, grid_blocks: int) -> torch.Tensor:
++    def get_ctrl_l1b_dcp(self, grid_blocks: int, tagged: bool) -> torch.Tensor:
+         self.ensure_dcp()
+-        return self.ctrls_l1b_dcp[grid_blocks]
++        return self.ctrls_l1b_dcp[grid_blocks, tagged]
+ 
+     def get_ctrl_dcp_l2a(self, key: tuple) -> torch.Tensor:
+         self.ensure_dcp()
+@@ -638,8 +640,9 @@ def build_persist_dsa_l1b(
+     assert grid_blocks in (256, 512)
+     assert idx_mode in ("bm1", "bm2", "bm3", "bm4", "auto")
+     req_occ = grid_blocks // 256
+-    sampler_only = m_pad == 16 and not has_vals
+-    early = sampler_only and idx_mode == "bm1" and bool(_fi.EARLY_SWEEP)
++    dcp_sweep = has_vals and idx_mode == "bm3" and m_pad <= 48
++    sampler_only = (m_pad == 16 and not has_vals) or dcp_sweep
++    early = dcp_sweep or (sampler_only and idx_mode == "bm1" and bool(_fi.EARLY_SWEEP))
+     fast_sel = early and bool(_fi.FAST_SELECT)
+     kname = f"k3_dsa_l1b_mp{m_pad}_g{grid_blocks}_{idx_mode}_hv{int(has_vals)}_gfx1250"
+ 
+@@ -719,7 +722,8 @@ def build_persist_dsa_l1b(
+                 wave,
+                 lane,
+                 M_PAD=m_pad,
+-                GROUP_MIN_CTX=262144,
++                GROUP_MIN_CTX=(0x7FFFFFFF if dcp_sweep else 262144),
++                dcp_values=topk_vals_ptr if dcp_sweep else None,
+             )
+         else:
+             stage_sample_thresh(
+@@ -2623,7 +2627,10 @@ def run_persist_dsa_dcp_front(
+     c_l1a, _ = build_persist_dsa_l1a(m_pad, mla_block_size, grid_l1a, grid_l1b, True)
+     c_l1b, _ = build_persist_dsa_l1b(m_pad, grid_l1b, idx_mode, True)
+     ctrl_l1a = ws.get_ctrl_l1a_dcp(grid_l1a)
+-    ctrl_l1b = ws.get_ctrl_l1b_dcp(grid_l1b)
++    tagged = idx_mode == "bm3" and m_pad <= 48
++    if tagged:
++        assert next_n == 6 and m_rows in (6, 12, 18, 24, 30, 36, 42, 48)
++    ctrl_l1b = ws.get_ctrl_l1b_dcp(grid_l1b, tagged)
+ 
+     stride_idx_blk = int(idx_cache.stride(0) * idx_cache.element_size())
+     stride_mla_blk = int(mla_cache.stride(0) * mla_cache.element_size())

@@ -1,0 +1,54 @@
+diff --git a/aiter/ops/triton/fusions/sp4_attn_res.py b/aiter/ops/triton/fusions/sp4_attn_res.py
+index 61d6e20..228885d 100644
+--- a/aiter/ops/triton/fusions/sp4_attn_res.py
++++ b/aiter/ops/triton/fusions/sp4_attn_res.py
+@@ -171,7 +171,9 @@ def _plan(device, tokens, rank, depth, write, receive, has_delta, storage_specs)
+     send_meta = (rank, n // 2, tokens * (_H // 8), scfg["block"])
+     send = launch = None
+ 
+-    def run(ex, partial, prefix, delta, blocks, norm, proj, out_norm, eps, out_eps):
++    def run(
++        ex, partial, prefix, delta, blocks, norm, proj, out_norm, eps, out_eps, lean
++    ):
+         nonlocal send, launch
+         shards = ex.buf.view(torch.bfloat16)
+         if receive:
+@@ -211,9 +213,11 @@ def _plan(device, tokens, rank, depth, write, receive, has_delta, storage_specs)
+                     num_warps=scfg["num_warps"],
+                 )
+                 send = sender[send_grid]
+-            barrier(channel=0)
++            if not lean:  # the closing barrier of the last call has freed the slots
++                barrier(channel=0)
+             send(partial, ex.ptrs, *send_meta)
+-            barrier(channel=0)
++            if not lean:
++                barrier(channel=0)
+         barrier(channel=0)
+         launch(*args, *meta)
+         barrier(channel=0)
+@@ -237,6 +241,7 @@ def sp4_attn_res(
+     partial: torch.Tensor | None = None,
+     delta: torch.Tensor | None = None,
+     block_write_idx: int = -1,
++    lean: bool = False,
+ ) -> torch.Tensor:
+     """Reduce an optional full partial, update the local prefix and publish AttnRes.
+ 
+@@ -244,7 +249,9 @@ def sp4_attn_res(
+     [T,7168], blocks [T,8,7168] and three 7168-element weight vectors. Pass a
+     full [M,7168] partial for regular depths 2..8, or a reduced [T,7168]
+     delta (or neither) for local updates and block writes. The result is a
+-    borrowed [M,7168] view valid until the next exchange.
++    borrowed [M,7168] view valid until the next exchange. lean: leave out the
++    barrier before the send and the second one after it; an earlier call of this
++    function must have ended the last use of the receive slots.
+ 
+     The caller owns a four-rank symmetric exchange with rank, contiguous
+     int32 buf (seven T-row BF16 slots), four aligned matching base addresses
+@@ -299,4 +306,5 @@ def sp4_attn_res(
+         *weights,
+         float(eps),
+         float(output_norm_eps),
++        lean,
+     )

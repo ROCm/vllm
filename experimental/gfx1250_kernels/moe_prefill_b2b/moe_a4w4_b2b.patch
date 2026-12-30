@@ -1,0 +1,54 @@
+diff --git a/aiter/ops/flydsl/kernels/moe_a4w4_gemm1_gfx1250.py b/aiter/ops/flydsl/kernels/moe_a4w4_gemm1_gfx1250.py
+index 9f2bf27..925921d 100644
+--- a/aiter/ops/flydsl/kernels/moe_a4w4_gemm1_gfx1250.py
++++ b/aiter/ops/flydsl/kernels/moe_a4w4_gemm1_gfx1250.py
+@@ -293,6 +293,13 @@ def body(lds, exact, dyn_tail=0):
+     p1, p4 = llvm.PointerType.get(address_space=1), llvm.PointerType.get(
+         address_space=4
+     )
++    llvm.inline_asm(
++        None,
++        [],
++        "s_setreg_imm32_b32 hwreg(HW_REG_WAVE_SCHED_MODE, 2, 1), 1",
++        "~{memory}",
++        has_side_effects=True,
++    )
+     llvm.inline_asm(None, [lds], "", "s", has_side_effects=True)
+     tid = fx.as_ir_value(fx.Int32(fx.thread_idx.x))
+     bid = fx.as_ir_value(fx.Int32(fx.block_idx.x))
+@@ -1052,7 +1059,7 @@ def body(lds, exact, dyn_tail=0):
+ # dyn_tail=D > 0: the jobs of the last D rounds come from a counter in dbg word 0; the router (count13) writes the job count at the
+ # last list entry; 256 workgroups and a list size that is a multiple of 256
+ def build(exact=True, dyn_tail=0):
+-    @flyc.kernel(name="k_w13_fly" if exact else "k_w13_fly_tanh")
++    @flyc.kernel(name="k_w13_fly_b2b" if exact else "k_w13_fly_tanh_b2b")
+     def k_w13(
+         x: fx.Pointer,
+         xs: fx.Pointer,
+diff --git a/aiter/ops/flydsl/kernels/moe_a4w4_gemm2_gfx1250.py b/aiter/ops/flydsl/kernels/moe_a4w4_gemm2_gfx1250.py
+index 4a8e465..342fb46 100644
+--- a/aiter/ops/flydsl/kernels/moe_a4w4_gemm2_gfx1250.py
++++ b/aiter/ops/flydsl/kernels/moe_a4w4_gemm2_gfx1250.py
+@@ -119,6 +119,13 @@ def body(lds):
+     v4i, v2f, v16f = V(4, i32), V(2, f32), V(16, f32)
+     v2bf = V(2, ir.BF16Type.get())
+     p4 = llvm.PointerType.get(address_space=4)
++    llvm.inline_asm(
++        None,
++        [],
++        "s_setreg_imm32_b32 hwreg(HW_REG_WAVE_SCHED_MODE, 2, 1), 1",
++        "~{memory}",
++        has_side_effects=True,
++    )
+     llvm.inline_asm(None, [lds], "", "s", has_side_effects=True)
+     tid = fx.as_ir_value(fx.Int32(fx.thread_idx.x))
+     bid = fx.as_ir_value(fx.Int32(fx.block_idx.x))
+@@ -869,7 +876,7 @@ def body(lds):
+ 
+ 
+ def build():
+-    @flyc.kernel(name="k_w2_fly_no3")
++    @flyc.kernel(name="k_w2_fly_no3_b2b")
+     def k_w2(
+         x: fx.Pointer,
+         xs: fx.Pointer,

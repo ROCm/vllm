@@ -1,0 +1,33 @@
+diff --git a/vllm/models/kimi_k3/amd/dsa_persist_gfx1250/front_idx.py b/vllm/models/kimi_k3/amd/dsa_persist_gfx1250/front_idx.py
+index 936265e..53a3ce9 100644
+--- a/vllm/models/kimi_k3/amd/dsa_persist_gfx1250/front_idx.py
++++ b/vllm/models/kimi_k3/amd/dsa_persist_gfx1250/front_idx.py
+@@ -2475,10 +2475,12 @@ def _idx_pass1_bm_body(
+     SLOT_STRIDE = 5440
+     PAGES_PER_BANK = 4
+     BANK_BYTES = PAGES_PER_BANK * SLOT_STRIDE
+-    CAND_CAP = 96 if BM_ROWS == 4 else (128 if BM_ROWS == 3 else 256)
+-    TIE_CAP = 48 if BM_ROWS == 4 else (64 if BM_ROWS == 3 else 128)
++    # maybe_flush runs after all four 16-key subtiles. Allow a full page
++    # in each list while keeping the existing thresholds for HBM writes.
++    CAND_CAP = 128 if BM_ROWS == 4 else (160 if BM_ROWS == 3 else 288)
++    TIE_CAP = 80 if BM_ROWS == 4 else (96 if BM_ROWS == 3 else 160)
+     CAND_LDS_BASE = lds_base + fx.Int32(65536)
+-    TIE_LDS_BASE = lds_base + fx.Int32(90112 if BM_ROWS == 4 else 98304)
++    TIE_LDS_BASE = lds_base + fx.Int32(102400)
+ 
+     wave_p = wave >> fx.Int32(1)   # 0..3 -> page in 4-page bank
+     sub_g = wave & fx.Int32(1)     # 0..1 -> row group
+@@ -2573,10 +2575,10 @@ def _idx_pass1_bm_body(
+         return cg, ce
+ 
+     def maybe_flush(meta, cg, ce, ef):
+-        if cg > fx.Int32(CAND_CAP - 32):
++        if cg > fx.Int32(CAND_CAP - 64):
+             ef = flush_row(meta, cg, fx.Int32(0), ef)
+             cg = fx.Int32(0)
+-        if ce > fx.Int32(TIE_CAP - 32):
++        if ce > fx.Int32(TIE_CAP - 64):
+             ef = flush_row(meta, fx.Int32(0), ce, ef)
+             ce = fx.Int32(0)
+         return cg, ce, ef
