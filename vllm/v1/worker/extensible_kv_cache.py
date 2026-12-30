@@ -97,7 +97,9 @@ class ExtensibleKVCache:
     allocation splits into segments holding num_blocks blocks each: one per
     layer for block-compact layer-outermost layouts (sized by that layer's
     block stride, possibly padded apart by `pad_kv_cache_segments`), one
-    overall for block-outermost. Host-resident tensors live outside it.
+    overall for block-outermost. Host-resident tensors and private pools with
+    their own allocation (`KVCacheConfig.separate_pool_backings`, fixed in
+    size) live outside it.
     """
 
     def __init__(
@@ -110,9 +112,12 @@ class ExtensibleKVCache:
         tensors = [
             tensor
             for tensor in kv_cache_config.kv_cache_tensors
-            if not tensor.host_resident
+            if not tensor.host_resident and not kv_cache_config.backing_of(tensor)
         ]
         assert tensors, "Extensible KV cache requires at least one KV cache tensor."
+        assert kv_cache_config.separate_pool_backings or not any(
+            tensor.pool_id for tensor in tensors
+        ), "Private KV pools must have their own allocation to extend the cache."
         sizes = {tensor.size for tensor in tensors}
         assert len(sizes) == 1, "KV cache tensors must share one backing allocation."
         self.size = sizes.pop()
@@ -216,15 +221,16 @@ class ExtensibleKVCache:
 
         `kv_cache_config.num_blocks` must equal the committed count. Connectors
         derive extents from `untyped_storage().nbytes()`, so they must not see the
-        reservation. Host-resident layers are omitted. None for layouts whose
-        layers span several segments.
+        reservation. Host-resident layers and private pools with their own
+        allocation, whose views never change, are omitted. None for layouts
+        whose layers span several segments.
         """
         if not layout.is_block_compact:
             return None
         assert kv_cache_config.num_blocks == self.num_committed_blocks
         kv_caches: dict[str, torch.Tensor] = {}
         for tensor in kv_cache_config.kv_cache_tensors:
-            if tensor.host_resident:
+            if tensor.host_resident or kv_cache_config.backing_of(tensor):
                 continue
             first_layer = tensor.layers[0]
             group_id = kv_cache_config.group_id_by_layer[first_layer]
@@ -237,6 +243,17 @@ class ExtensibleKVCache:
                 kv_caches.update((name, raw_view) for name in tensor.layers)
                 continue
             kernel_block_size = layer_kernel_block_size(group_id, kernel_block_sizes)
+            if tensor.head_stride is not None:
+                views = create_kv_cache_views(
+                    self.buffer.full_view(),
+                    spec,
+                    kv_cache_config.num_blocks,
+                    layout,
+                    tensor,
+                    kernel_block_size=kernel_block_size,
+                )
+                kv_caches.update(zip(tensor.layers, views))
+                continue
             for layer_idx, layer_name in enumerate(tensor.layers):
                 segment, offset = self._locate(
                     tensor.offset + layer_idx * tensor.layer_stride
@@ -334,15 +351,19 @@ class ExtensibleKVCache:
         one-layer tensor placed at the start of that storage.
         """
         size = num_blocks * self.bytes_per_block
+
+        def outside(tensor: KVCacheTensor) -> bool:
+            return tensor.host_resident or bool(kv_cache_config.backing_of(tensor))
+
         tensors = [
-            tensor if tensor.host_resident else replace(tensor, size=size)
+            tensor if outside(tensor) else replace(tensor, size=size)
             for tensor in kv_cache_config.kv_cache_tensors
         ]
         if layout.is_block_outermost:
             return tensors
         committed: list[KVCacheTensor] = []
         for tensor in tensors:
-            if tensor.host_resident:
+            if outside(tensor) or tensor.head_stride is not None:
                 committed.append(tensor)
                 continue
             first_layer = tensor.layers[0]
@@ -476,13 +497,23 @@ def pad_kv_cache_segments(
         assert not registers_memory, f"{layout.name} has no per-layer segments."
         return kv_cache_config
     num_blocks = kv_cache_config.num_blocks
-    tensors = kv_cache_config.kv_cache_tensors
-    assert all(t.layer_stride == num_blocks * t.block_stride for t in tensors)
+    tensors = [
+        t for t in kv_cache_config.kv_cache_tensors if not kv_cache_config.backing_of(t)
+    ]
+    others = [
+        t for t in kv_cache_config.kv_cache_tensors if kv_cache_config.backing_of(t)
+    ]
+    region = [t.head_stride or t.layer_stride for t in tensors]
+    assert all(r == num_blocks * t.block_stride for r, t in zip(region, tensors))
     # Cache groups alias each other's layer regions.
     regions = {
-        tensor.offset + layer_idx * tensor.layer_stride: tensor.layer_stride
-        for tensor in tensors
-        for layer_idx in range(len(tensor.layers))
+        offset: stride
+        for tensor, stride in zip(tensors, region)
+        for offset in range(
+            tensor.offset,
+            tensor.offset + len(tensor.layers) * tensor.layer_stride,
+            stride,
+        )
     }
     padded_offsets: dict[int, int] = {}
     end = padded_end = 0
@@ -497,10 +528,11 @@ def pad_kv_cache_segments(
             tensor,
             size=padded_end,
             offset=padded_offsets[tensor.offset],
-            layer_stride=round_up(tensor.layer_stride, granule),
+            layer_stride=tensor.layer_stride // stride * round_up(stride, granule),
+            head_stride=tensor.head_stride and round_up(stride, granule),
         )
-        for tensor in tensors
-    ]
+        for tensor, stride in zip(tensors, region)
+    ] + others
     return padded
 
 
@@ -606,6 +638,8 @@ def extend_kv_cache(
         ]
     kernel_block_sizes = runner.kv_caches_by_layer.kernel_block_sizes
     runner.kv_caches_by_layer = KVCacheViews(views, memory, kernel_block_sizes)
+    if committed is not None and hasattr(runner, "set_kv_caches_by_pool"):
+        runner.set_kv_caches_by_pool(runner.kv_caches_by_layer)
     runner.kv_connector = get_kv_connector(
         runner.vllm_config,
         runner.kv_cache_config,

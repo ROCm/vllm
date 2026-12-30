@@ -3,6 +3,9 @@
 """Ergo feed-forward layers: the dense ReLU² MLP and the MoE with a per-expert
 output RMSNorm before the top-k sum, plus a shared expert."""
 
+import functools
+import os
+from contextlib import nullcontext
 from collections.abc import Iterable
 from dataclasses import replace
 
@@ -17,6 +20,7 @@ from vllm.distributed.communication_op import (
     tensor_model_parallel_all_reduce,
 )
 from vllm.distributed.eplb.eplb_state import EplbState
+from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import ReLUSquaredActivation
 from vllm.model_executor.layers.fused_moe import (
@@ -24,6 +28,7 @@ from vllm.model_executor.layers.fused_moe import (
     MoERunner,
     RoutedScaleMode,
 )
+from vllm.model_executor.layers.fused_moe import rocm_moe_down_gfx1250 as row_skip
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a8_moe import (
     AiterTritonMxfp4Mxfp8Experts,
@@ -45,10 +50,17 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
 from vllm.model_executor.layers.fused_moe.post_expert_norm import (
     fused_post_expert_finalize,
 )
+from vllm.model_executor.layers.fused_moe.rocm_moe_decode_glue import finalize_routes
 from vllm.model_executor.layers.fused_moe.router.base_router import (
     get_moe_padding_mask,
 )
 from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
+from vllm.model_executor.layers.fused_moe.router import (
+    rocm_sigmoid_bias_flat_topk as flat_topk,
+)
+from vllm.model_executor.layers.fused_moe.router.rocm_sigmoid_bias_flat_topk import (
+    graph_padding,
+)
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     RowParallelLinear,
@@ -62,10 +74,14 @@ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import sequence_parallel_chunk
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.models.common.ops.sequence_parallel import sp_all_gather
+from vllm.triton_utils.launch_memo import relaunch
 from vllm.utils.torch_utils import aux_stream
 
 from ..configs import ErgoConfig
 from .norm import ErgoNormScale
+from .ops.boundary_gfx1250 import MAX_ROWS as ONE_HOP_MAX_ROWS
+from .ops.expert_up_gfx1250 import ExpertUp
+from .ops.shared_fp8_gfx1250 import SharedMxfp8, WeightBlock, quantize
 from .ops.moe import (
     ROUTES,
     AkrExperts,
@@ -79,6 +95,8 @@ from .ops.moe import (
 from .ops.sequence_parallel import sp_reduce_scatter_fp32
 
 logger = init_logger(__name__)
+
+JOINT_MAX_ROWS = 448
 
 
 def fused_ep_prefill_enabled(vllm_config: VllmConfig) -> bool:
@@ -143,6 +161,7 @@ class ErgoMLP(nn.Module):
             prefix=f"{prefix}.down",
         )
         self.act_fn = ReLUSquaredActivation()
+        self.prefill = None
         # amd_kernels route `dense_ffn`, set at load
         self.akr: AkrRelu2Mlp | None = None
         self.akr_weights = ffn_packed_weights() and ROUTES.on("dense_ffn")
@@ -160,6 +179,12 @@ class ErgoMLP(nn.Module):
             # amd_kernels route `dense_ffn` (decoder relu2_mlp). The partial is
             # left unreduced when the `ergo_boundary_ffn` route reduces it.
             out = self.akr(x)
+            if self.down.reduce_results:
+                out = tensor_model_parallel_all_reduce(out)
+            return out
+        if self.prefill is not None and self.prefill.serves(x):
+            out = self.act_fn(self.prefill(x, self.up.weight))
+            out = self.prefill(out, self.down.weight)
             if self.down.reduce_results:
                 out = tensor_model_parallel_all_reduce(out)
             return out
@@ -289,6 +314,26 @@ class ErgoAiterMxfp4Experts(AiterMxfp4Experts):
         )
 
 
+@functools.cache
+def prompt_sort(device: torch.device, places: int, rank: int, copies: int = 0, tally=None):
+    from vllm.model_executor.layers.fused_moe import rocm_moe_sort_gfx1250 as sort
+
+    if os.environ.get("VLLM_ERGO_PROMPT_SORT") == "0":
+        logger.info_once("Ergo prompts: AITER's sort of the routes (VLLM_ERGO_PROMPT_SORT=0).")
+        return None
+    logger.info_once(
+        "Ergo prompts: routes sorted in one launch at %d to %d rows; other sizes and "
+        "VLLM_ERGO_PROMPT_SORT=0: AITER's sort.",
+        *(sort.MIN_TOKENS, sort.MAX_TOKENS),
+    )
+    if copies:
+        logger.info_once(
+            "Ergo expert copies: %d dealt out in the prompts' sort from %d rows on.",
+            *(copies, sort.RouteSort.DEAL_TOKENS),
+        )
+    return sort.RouteSort(device.index, places, rank, copies, tally)
+
+
 class ErgoMoE(nn.Module, WeightReloadValidator):
     """Sigmoid-routed ReLU² experts plus a tensor-parallel shared expert.
     Each expert's output is RMS-normalized with its own scale before the
@@ -395,6 +440,18 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
                 )
             routed_experts.moe_config.skip_final_all_reduce = True
         self._tp_shared: torch.Tensor | None = None
+        self._routed_out: torch.Tensor | None = None
+        self.joint_partials = False
+        self.decode_gemms: dict | None = None
+        self.shared_up = None
+        self.expert_up: ExpertUp | None = None
+        self.expert_front = None
+        self.shared_fp8: SharedMxfp8 | None = None
+        self.shared_block: WeightBlock | None = None
+        self.defer_routes = False
+        self._routes: tuple | None = None
+        self._keep_routes = False
+        self.moves = None
         self.n_local_physical_experts = routed_experts.local_num_experts
         # Logical expert of each local slot in the initial EPLB arrangement.
         physical_to_logical = EplbState.build_initial_global_physical_to_logical_map(
@@ -475,6 +532,18 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         return loaded
 
     def validate_weight_reload(self) -> None:
+        if self.expert_up is not None and self.expert_up.copies:
+            raise RuntimeError(
+                "Weight reload is unsupported with expert copies (`expert_copies`): start "
+                "with VLLM_ERGO_EXPERT_COPIES=0"
+            )
+        kernel = getattr(self.experts.routed_experts.quant_method, "moe_kernel", None)
+        fused = getattr(kernel, "fused_experts", None)
+        if getattr(fused, "guest_loader", None) is not None:
+            raise RuntimeError(
+                "Weight reload is unsupported with guest experts, which read other GPUs' weights "
+                "where they lay at the start: start with VLLM_ERGO_GUEST_EXPERT=0"
+            )
         # The routes' weight copies are made once, and captured graphs hold them.
         if (
             self.akr_experts is not None
@@ -512,7 +581,372 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
                     "Ergo's AITER MXFP4 experts only run on BF16 activations."
                 )
         experts.post_gemm2_hook = self._finalize_routes
+        self.prepare_shared_fp8()
+        self.joint_partials = self._can_join_partials(experts)
+        if self.joint_partials:
+            self.experts.router.skip_padding = True
+            why = ExpertUp.blocker(self, experts)
+            self.expert_up = ExpertUp(self, experts) if why is None else None
+            if why is not None:
+                logger.info_once("Ergo experts keep AITER's up projection: %s", why)
+            self._prepare_tables(experts)
+        self._check_near_weights(experts)
         self._prepare_amd_kernels(experts)
+
+    def _prepare_tables(self, experts) -> None:
+        from vllm.model_executor.layers.fused_moe import rocm_moe_tables_gfx1250
+
+        from . import moves
+
+        slots, tp = self._expert_slot_map, get_tp_group()
+        if os.environ.get("VLLM_ERGO_EXPERT_TABLES") == "0" or tp.world_size != 4:
+            return
+        if moves.enabled():
+            return
+        if slots is None or slots.numel() != 256:
+            return
+        ids = torch.arange(256) - tp.rank_in_group * 64
+        own = torch.where((ids >= 0) & (ids < 64), ids, -1)
+        if torch.equal(slots.cpu().long(), own):
+            places = self.experts.routed_experts.w13_weight_triton.storage.data.shape[0]
+            rocm_moe_tables_gfx1250.prepare(slots.device, places, tp.rank_in_group)
+            experts.tables_rank = tp.rank_in_group
+            logger.info_once("Ergo experts: tables in a launch of their own from 33 rows.")
+            experts.route_sort = prompt_sort(slots.device, places, tp.rank_in_group)
+            from vllm.model_executor.layers.fused_moe import rocm_moe_picks_gfx1250 as picks
+
+            near = getattr(self.experts.routed_experts.w2_weight_triton, "near", False)
+            near = near and places == picks.LOCAL
+            if near and picks.wanted() and self.expert_front is None:
+                self.expert_front = picks.Front(slots.device, places, tp.rank_in_group)
+                logger.info_once("Ergo experts: top-8 and tables in one launch from 33 rows, up beside it.")
+
+    @torch.no_grad()
+    def _check_near_weights(self, experts) -> None:
+        routed = self.experts.routed_experts
+        w1 = getattr(routed, "w13_weight_triton", None)
+        w2 = getattr(routed, "w2_weight_triton", None)
+        sample = getattr(w2, "sample", None)
+        if sample is None:
+            return
+        from vllm.model_executor.layers.fused_moe.rocm_near_memory_gfx1250 import (
+            check_sample,
+        )
+        from vllm.model_executor.layers.rocm_placement_gfx1250 import first_chiplet
+
+        first_chiplet()
+        w2.sample = None
+        slots, K, rows = self._expert_slot_map, self.top_k, []
+        number = slots.numel()
+        expert = int((slots == sample.expert).nonzero())
+
+        def keep(made, ids, row_of_route) -> None:
+            routes = row_of_route.view(-1)[ids.view(-1) == expert].long()
+            rows.append(made[routes])
+
+        def tokens(n: int) -> tuple[torch.Tensor, torch.Tensor]:
+            ids = torch.arange(n * K, dtype=torch.int32, device=slots.device) % number
+            return sample.x.expand(n, -1).contiguous(), ids.view(n, K)
+
+        fp32 = {"dtype": torch.float32, "device": slots.device}
+        hook = experts.post_gemm2_hook
+        experts.post_gemm2_hook = lambda made, _: keep(
+            made.gemm2_permuted, made.topk_ids, made.expanded_idx_to_permuted_idx
+        )
+        try:
+            for n in (64, 256, 600, 2048):
+                x, ids = tokens(n)
+                if experts.tables_rank is not None:
+                    experts.quantized_input = x, quantize(x)
+                experts.apply(
+                    *(torch.empty_like(x), x, w1, w2),
+                    *(torch.full(ids.shape, 1 / K, **fp32), ids),
+                    *(MoEActivation.RELU2_NO_MUL, number, slots),
+                    *(None, None, None, None, None, False),
+                )
+                check_sample(sample, f"{n} tokens", rows.pop())
+            for n in (64, 256, 64) if self.expert_front is not None else ():
+                x, ids = tokens(n)
+                scores = torch.full((n, number), -20.0, **fp32).scatter_(1, ids.long(), 20.0)
+                weights, picks = torch.empty(ids.shape, **fp32), torch.empty_like(ids)
+                with self.expert_front.arm(n) as experts.front:
+                    flat_topk.sigmoid_bias_flat_topk(
+                        scores, torch.zeros(number, **fp32), weights, picks, False
+                    )
+                    experts.quantized_input = x, quantize(x)
+                    experts.apply(
+                        *(torch.empty_like(x), x, w1, w2, weights, picks),
+                        *(MoEActivation.RELU2_NO_MUL, number, slots),
+                        *(None, None, None, None, None, False),
+                    )
+                check_sample(sample, f"{n} tokens, picks and tables in one launch", rows.pop())
+        finally:
+            experts.post_gemm2_hook, experts.front = hook, None
+        if self.expert_up is not None:
+            x, ids = tokens(32)
+            logits = torch.full((32, number), -20.0, **fp32)
+            logits.scatter_(1, ids.long(), 20.0)
+            made = self.expert_up(x, logits)
+            down = (made.act, made.act_scale, self.expert_up.down, made.packed_tiles)
+            keep(row_skip.down(*down)[0], made.ids, made.row_of_route)
+            check_sample(sample, "32 tokens in one launch", rows.pop())
+
+    def prepare_shared_fp8(self) -> None:
+        from vllm.platforms.rocm import on_gfx1250
+
+        up, down = self.shared_up_proj, self.shared_down_proj
+        if not on_gfx1250() or torch.bfloat16 in (up.weight.dtype, down.weight.dtype):
+            return
+        if self.shared_fp8 is not None:
+            return self.shared_fp8.refill(up, down)
+        if why := SharedMxfp8.blocker(up, down):
+            raise NotImplementedError(f"Ergo's shared expert in MXFP8: {why}")
+        self.shared_fp8 = SharedMxfp8(up, down, self.shared_block)
+        logger.info_once("Ergo shared expert: MXFP8 weights, quantized at load.")
+
+    def _can_join_partials(self, experts) -> bool:
+        from vllm.platforms.rocm import on_gfx1250
+
+        down = self.shared_down_proj
+        return (
+            on_gfx1250()
+            and isinstance(experts, AiterTritonMxfp4Mxfp8Experts)
+            and self.experts.routed_experts.moe_config.skip_final_all_reduce
+            and not down.reduce_results
+            and down.tp_size > 1
+            and not self.tp_experts
+            and not self.is_sequence_parallel
+            and down.weight.dim() == 2
+            and (down.weight.dtype == torch.bfloat16 or self.shared_fp8 is not None)
+        )
+
+    def reads_codes(self) -> bool:
+        return self.shared_fp8 is not None
+
+    def forward_partials(
+        self, x: torch.Tensor, exchange, coded: bool = False
+    ) -> tuple[torch.Tensor, tuple]:
+        if coded:
+            return self._forward_coded(x, exchange)
+        w = self.gate.weight
+        experts = self.experts.routed_experts.quant_method.moe_kernel.fused_experts
+        router_logits = relaunch("router", lambda x, w: self.gate(x)[0], x, w)
+        shared = None
+        fp8 = self.shared_fp8
+
+        def make_shared(deal=None, sort=None) -> None:
+            nonlocal shared
+            if fp8 is None:
+                shared = self._shared_expert(x)
+                return
+            codes = quantize(x)
+            if deal is not None:
+                deal()
+            shared = fp8(x, codes, front=sort)
+            experts.quantized_input = x, codes
+
+        deals, sorts = experts.deal_places, self._sorts_beside(experts, x.shape[0])
+        if sorts:
+            experts.beside_sort_hook = lambda sort: make_shared(sort=sort)
+        elif fp8 is None or deals is None or x.shape[0] < deals.MIN_TOKENS:
+            make_shared()
+        else:
+            experts.beside_deal_hook = make_shared
+        if exchange.sends_shared(x.shape[0]):
+            experts.lead_gemm2_hook = lambda: exchange.send_shared(shared)
+        self._keep_routes = True
+        try:
+            self.experts(hidden_states=x, router_logits=router_logits)
+        finally:
+            self._keep_routes = False
+            if fp8 is not None:
+                experts.quantized_input = None
+            experts.lead_gemm2_hook = None
+        if (experts.beside_deal_hook or experts.beside_sort_hook) is not None:
+            experts.beside_deal_hook = experts.beside_sort_hook = None
+            make_shared()
+            experts.quantized_input = None
+        routes = self.take_routes()
+        assert routes is not None and shared is not None
+        if self.moves is not None and self.moves.keep_picks:
+            self.moves.picks = routes[3]
+        return shared, routes
+
+    def _sorts_beside(self, experts, tokens: int) -> bool:
+        sort = experts.route_sort
+        return self.shared_fp8 is not None and sort is not None and sort.serves(tokens, self.top_k)
+
+    def _forward_coded(self, x: torch.Tensor, exchange) -> tuple[torch.Tensor, tuple]:
+        tokens, router = x.shape[0], self.experts.router
+        assert router.selected is None
+        experts = self.experts.routed_experts.quant_method.moe_kernel.fused_experts
+        own = x[exchange.own_rows(tokens)]
+        logits = relaunch("router", lambda x, w: self.gate(x)[0], own, self.gate.weight)
+        weights, ids = router.select_experts(own, logits, topk_indices_dtype=torch.int32)
+        codes = exchange.codes(tokens)
+        send = functools.partial(exchange.send_choices, weights, ids, tokens)
+        selected, sort = exchange.choices(tokens), None
+        if self._sorts_beside(experts, tokens):
+
+            def sort() -> None:
+                experts.sorted_routes = experts.route_sort(selected[1])
+
+        shared = self.shared_fp8(x, codes, beside=send, front=sort)
+        experts.quantized_input, experts.only_quantized = (x, codes), True
+        if exchange.sends_shared(tokens):
+            experts.lead_gemm2_hook = functools.partial(exchange.send_shared, shared)
+        self._keep_routes = True
+        router.selected = selected
+        deals = experts.deal_places
+        if sort is None and deals is not None and tokens >= deals.MIN_TOKENS:
+            experts.beside_deal_hook = lambda deal: deal()
+        try:
+            self.experts(hidden_states=x, router_logits=logits)
+            left = router.selected, experts.quantized_input, experts.sorted_routes
+            if any(x is not None for x in left):
+                raise RuntimeError("the experts ran without the owners' choices or codes")
+        finally:
+            self._keep_routes = experts.only_quantized = False
+            router.selected = experts.quantized_input = experts.lead_gemm2_hook = None
+            experts.beside_deal_hook = experts.sorted_routes = None
+        routes = self.take_routes()
+        assert routes is not None
+        if self.moves is not None and self.moves.keep_picks:
+            self.moves.picks = routes[3].clone()
+        return shared, routes
+
+    def take_routes(self) -> tuple | None:
+        routes, self._routes = self._routes, None
+        return routes
+
+    def _forward_joint(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        from aiter.ops.triton.gemm.basic.gemm_a16w16 import gemm_a16w16
+
+        num_tokens = x.shape[0]
+        rows = x.new_empty(2 * num_tokens, x.shape[1])
+        fast, parts = self.decode_gemms, None
+        if fast is not None and fast["up"].serves(x):
+            if num_tokens > 16:
+                router_logits = fast["router"](x, fp32=True)
+                up = fast["up"](x, relu2=True)
+            else:
+                hold = fast["up"].comm.arriving(x)
+                up = fast["up"](x, relu2=True, hold=hold)
+                router_logits = fast["router"](x, fp32=True, hold=hold)
+        elif fast is not None and self.shared_up is not None and self.shared_up.serves(x):
+            parts = self.shared_up.parts(x)
+            router_logits = fast["router"](x, fp32=True, beside=True)
+            up = self.shared_up.empty(parts, num_tokens)
+        elif (fp8 := self.shared_fp8) is not None:
+            codes, up = quantize(x), None
+            fp8(x, codes, y=rows[num_tokens:])
+            if fast is not None and fast["router"].serves(x):
+                router_logits = fast["router"](x, fp32=True, gate=None)
+            else:
+                router_logits, _ = self.gate(x)
+        elif relaunch.serves(num_tokens):
+
+            def product(x, w):
+                return gemm_a16w16(x, w, activation="relu2")
+
+            up = relaunch("shared_up", product, x, self.shared_up_proj.weight)
+            w = self.gate.weight
+            router_logits = relaunch("router", lambda x, w: self.gate(x)[0], x, w)
+        else:
+            up = gemm_a16w16(x, self.shared_up_proj.weight, activation="relu2")
+            if fast is not None and fast["router"].serves(x):
+                router_logits = fast["router"](x, fp32=True, beside=True, gate=None)
+            else:
+                router_logits, _ = self.gate(x)
+        front = self.expert_up
+        if (
+            front is not None
+            and fast is not None
+            and up is not None
+            and fast["down"].serves(up)
+            and front.serves(x, router_logits)
+        ):
+            padding = graph_padding(num_tokens)
+            if front.takes_shared(up):
+                shared = (up, rows[num_tokens:])
+                routes = front(x, router_logits, shared, padding=padding)
+            else:
+                routes = front(x, router_logits, padding=padding)
+                fast["down"](up, y=rows[num_tokens:], beside=True)
+            inputs = (routes.act, routes.act_scale, front.down, routes.packed_tiles)
+            comm = fast["down"].comm
+            out = comm.routed_rows(num_tokens, inputs) if self.defer_routes else None
+            routed, square_sums = row_skip.down(*inputs, out=out)
+            self._routed_out = rows[:num_tokens]
+            try:
+                self._finalize_routes(
+                    UnfinalizedMoEOutput(
+                        gemm2_permuted=routed,
+                        expert_weights=routes.weights,
+                        expanded_idx_to_permuted_idx=routes.row_of_route,
+                        topk_ids=routes.ids,
+                        slot_of_route=routes.slot_of_route,
+                        square_sums=square_sums,
+                    ),
+                    rows[:num_tokens],
+                )
+            finally:
+                self._routed_out = None
+            return rows[:num_tokens], rows[num_tokens:]
+        experts = self.experts.routed_experts.quant_method.moe_kernel.fused_experts
+        exchange = None
+        if up is None:
+            experts.quantized_input = x, codes
+        elif fast is not None and fast["down"].serves(up):
+
+            def sum_tags() -> dict:
+                front = self.expert_front
+                tags = None if front is None or parts is None else front.sum_tags(num_tokens)
+                return {} if tags is None else {"tags": tags}
+
+            def signs() -> dict:
+                front = self.expert_front
+                done = None if front is None or parts is None else front.shared_done()
+                return {} if done is None else {"done": done}
+
+            if parts is not None:
+                if self.shared_fp8 is not None:
+                    experts.quantized_input = self.shared_up.take_codes()
+                experts.pre_dispatch_hook = lambda: self.shared_up.add(parts, up, **sum_tags())
+            experts.beside_gemm2_hook = lambda: fast["down"](
+                up, y=rows[num_tokens:], beside=True, **sum_tags(), **signs()
+            )
+            if parts is not None and self.defer_routes:
+                exchange = fast["down"].comm
+        elif relaunch.serves(num_tokens):
+
+            def down(x, w, y):
+                return gemm_a16w16(x, w, y=y)
+
+            args = (up, self.shared_down_proj.weight, rows[num_tokens:])
+            relaunch("shared_down_into", down, *args)
+        else:
+            gemm_a16w16(up, self.shared_down_proj.weight, y=rows[num_tokens:])
+        self._routed_out = rows[:num_tokens]
+        front = self.expert_front if experts.quantized_input is not None else None
+        try:
+            with front.arm(num_tokens, exchange) if front is not None else nullcontext() as experts.front:
+                self.experts(hidden_states=x, router_logits=router_logits)
+                if front is not None:
+                    front.hold(x, router_logits, up, parts, rows)
+        finally:
+            self._routed_out = experts.front = None
+            if self.shared_fp8 is not None:
+                experts.quantized_input = None
+        if (hook := experts.beside_gemm2_hook) is not None:
+            experts.beside_gemm2_hook = None
+            if experts.pre_dispatch_hook is not None:
+                experts.pre_dispatch_hook = None
+                self.shared_up.add(parts, up)
+                fast["down"](up, y=rows[num_tokens:])
+            else:
+                hook()
+        return rows[:num_tokens], rows[num_tokens:]
 
     def _prepare_amd_kernels(self, experts) -> None:
         if self.tp_experts or self.is_sequence_parallel:
@@ -566,6 +1000,39 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
     def _finalize_routes(
         self, unfinalized: UnfinalizedMoEOutput, output: torch.Tensor
     ) -> None:
+        slots = self._expert_slot_map
+        experts = self.experts.routed_experts.quant_method.moe_kernel.fused_experts
+        if (dealt := getattr(experts, "dealt_map", None)) is not None:
+            slots, experts.dealt_map = dealt, None
+        if self._keep_routes:
+            ids = unfinalized.topk_ids
+            assert slots is not None and ids is not None
+            self._routes = (
+                unfinalized.gemm2_permuted,
+                self.experts.routed_experts.expert_output_norm_scale,
+                unfinalized.expert_weights.to(torch.float32).contiguous(),
+                ids.to(torch.int32).contiguous(),
+                unfinalized.expanded_idx_to_permuted_idx.contiguous(),
+                slots.to(torch.int32).contiguous(),
+            )
+            return
+        if self._routed_out is not None:
+            if (
+                self.defer_routes
+                and unfinalized.slot_of_route is not None
+                and output.shape[0] <= ONE_HOP_MAX_ROWS
+            ):
+                self._routes = (
+                    unfinalized.gemm2_permuted.contiguous(),
+                    self.experts.routed_experts.expert_output_norm_scale,
+                    unfinalized.expert_weights,
+                    unfinalized.expanded_idx_to_permuted_idx,
+                    unfinalized.slot_of_route,
+                    self.eps,
+                    unfinalized.square_sums,
+                )
+                return
+            output = self._routed_out
         routed_experts = self.experts.routed_experts
         routed = unfinalized.gemm2_permuted
         permuted_idx: torch.Tensor | None = unfinalized.expanded_idx_to_permuted_idx
@@ -576,29 +1043,73 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             )
             self._tp_shared = rows[-1]
             routed, permuted_idx = rows[:-1].transpose(0, 1), None
-        fused_post_expert_finalize(
-            routed,
-            routed_experts.expert_output_norm_scale,
-            unfinalized.expert_weights,
-            self.eps,
-            0.0,
-            False,
-            output,
-            topk_ids=unfinalized.topk_ids,
-            expert_map=self._expert_slot_map,
-            permuted_idx=permuted_idx,
-            round_routes=True,
-        )
+        elif unfinalized.slot_of_route is not None:
+            finalize_routes(
+                routed,
+                routed_experts.expert_output_norm_scale,
+                unfinalized.expert_weights,
+                unfinalized.expanded_idx_to_permuted_idx,
+                unfinalized.slot_of_route,
+                self.eps,
+                output,
+                unfinalized.square_sums,
+            )
+            return
+
+        def finalize(routed, scale, weights, output, ids, slots, rows):
+            return fused_post_expert_finalize(
+                routed,
+                scale,
+                weights,
+                self.eps,
+                0.0,
+                False,
+                output,
+                topk_ids=ids,
+                expert_map=slots,
+                permuted_idx=rows,
+                round_routes=True,
+            )
+
+        args = (routed, routed_experts.expert_output_norm_scale)
+        args += (unfinalized.expert_weights, output, unfinalized.topk_ids)
+        args += (slots, permuted_idx)
+        if relaunch.serves(output.shape[0]) and all(x is not None for x in args):
+            relaunch(("finalize", self.eps), finalize, *args)
+        else:
+            finalize(*args)
 
     def _shared_expert(self, x: torch.Tensor) -> torch.Tensor:
         """The TP-sharded shared expert before its norm, on the rows of `x`."""
+        if self.shared_fp8 is not None:
+            shared = self.shared_fp8(x)
+            if self.shared_down_proj.reduce_results:
+                shared = tensor_model_parallel_all_reduce(shared)
+            return shared
         if self.akr_shared is not None and self.akr_shared.serves(x):
             shared = self._shared_partial(x)
             if self.shared_down_proj.reduce_results:
                 shared = tensor_model_parallel_all_reduce(shared)
             return shared
-        up, _ = self.shared_up_proj(x)
-        shared, _ = self.shared_down_proj(self.shared_act_fn(up))
+        if self.joint_partials:
+            from aiter.ops.triton.gemm.basic.gemm_a16w16 import gemm_a16w16
+
+            def relu2(x, w):
+                return gemm_a16w16(x, w, activation="relu2")
+
+            w1, w2 = self.shared_up_proj.weight, self.shared_down_proj.weight
+            if relaunch.serves(x.shape[0]) and not self.shared_down_proj.reduce_results:
+                up = relaunch("shared_up", relu2, x, w1)
+                return relaunch(
+                    "shared_down",
+                    lambda x, w: self.shared_down_proj(x)[0],
+                    up,
+                    w2,
+                )
+            up = relu2(x, w1)
+        else:
+            up = self.shared_act_fn(self.shared_up_proj(x)[0])
+        shared, _ = self.shared_down_proj(up)
         return shared
 
     def _shared_partial(self, x: torch.Tensor) -> torch.Tensor:
@@ -697,7 +1208,11 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         if sequence_parallel:
             if self.akr_fused_ep is not None and self.akr_fused_ep.serves(x.shape[0]):
                 return self._forward_fused_ep(x)
-            router_logits, _ = self.gate(x)
+            if self.joint_partials and relaunch.serves(x.shape[0]):
+                w = self.gate.weight
+                router_logits = relaunch("router", lambda x, w: self.gate(x)[0], x, w)
+            else:
+                router_logits, _ = self.gate(x)
             router_logits = sp_all_gather(router_logits)
             x_full = sp_all_gather(x)
             if self.replicated_shared is not None:
@@ -723,12 +1238,18 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             return sp_reduce_scatter_fp32(routed), sp_reduce_scatter_fp32(shared)
         if self.akr_experts is not None and self.akr_experts.serves(x):
             return self._forward_amd_kernels(x)
+        if self.joint_partials and 0 < x.shape[0] <= JOINT_MAX_ROWS:
+            return self._forward_joint(x)
         shared = self._shared_expert(x)
         # The hook swaps the partial shared row for the reduced one.
         self._tp_shared = shared if self.tp_experts else None
         num_tokens = x.shape[0]
         routed_input = sequence_parallel_chunk(x) if self.is_sequence_parallel else x
-        router_logits, _ = self.gate(routed_input)
+        if self.joint_partials and relaunch.serves(num_tokens):
+            w = self.gate.weight
+            router_logits = relaunch("router", lambda x, w: self.gate(x)[0], x, w)
+        else:
+            router_logits, _ = self.gate(routed_input)
         routed = self.experts(hidden_states=routed_input, router_logits=router_logits)
         if self.is_sequence_parallel:
             routed = tensor_model_parallel_all_gather(routed, 0)[:num_tokens]

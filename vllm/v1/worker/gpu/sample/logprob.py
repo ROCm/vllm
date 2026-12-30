@@ -11,11 +11,11 @@ from vllm.triton_utils import tl, triton
 from vllm.v1.outputs import LogprobsTensors
 from vllm.v1.worker.gpu.buffer_utils import StagedWriteTensor, UvaBackedTensor
 
-# Upper bound on the topk kernel's per-iteration gather width.
+_MIN_TOPK_BLOCK = 32
 _MAX_TOPK_BLOCK = 1024
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["topk", "topk_ids_stride"])
 def _topk_log_softmax_kernel(
     output_ptr,
     logits_ptr,
@@ -102,8 +102,9 @@ def compute_token_logprobs(
     num_logprobs = token_ids.shape[1]
     logprobs = logits.new_empty((batch_size, num_logprobs), dtype=torch.float32)
     # Cap the kernel's per-iteration width so very large num_logprobs requests
-    # stream the gather in bounded-size chunks, avoiding excessive mem use.
-    topk_block_size = min(triton.next_power_of_2(num_logprobs), _MAX_TOPK_BLOCK)
+    topk_block_size = min(
+        max(triton.next_power_of_2(num_logprobs), _MIN_TOPK_BLOCK), _MAX_TOPK_BLOCK
+    )
     _topk_log_softmax_kernel[(batch_size,)](
         logprobs,
         logits,

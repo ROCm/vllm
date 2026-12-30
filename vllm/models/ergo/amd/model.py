@@ -7,9 +7,11 @@ projection inputs. Module names follow the checkpoint.
 """
 
 import functools
+import os
 from collections.abc import Iterable
 
 import torch
+import torch.distributed as dist
 from torch import nn
 
 from vllm import envs
@@ -19,9 +21,17 @@ from vllm.distributed import (
     get_tp_group,
     tensor_model_parallel_all_gather,
 )
+from vllm.forward_context import override_forward_context
 from vllm.logger import init_logger
+from vllm.model_executor.layers.fused_moe.rocm_moe_decode_glue import (
+    MAX_ROWS as DISPATCH_MAX_ROWS,
+)
+from vllm.model_executor.layers.fused_moe.rocm_moe_up_gfx1250 import (
+    MIN_ROWS as EXPERT_UP_MIN_ROWS,
+)
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.rocm_replay_gfx1250 import refuse_replay
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -42,6 +52,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.v1.worker.ubatching import dbo_current_ubatch_token_offset, dbo_enabled
 
 from ..configs import ErgoConfig
+from . import expert_copies, guest_expert, moves, read_rows, tail
 from .akr_glue import (
     ROUTES,
     check_package,
@@ -54,8 +65,13 @@ from .attention import ErgoAttention
 from .moe import ErgoMLP, ErgoMoE, non_expert_linear_quant_config
 from .norm import ErgoResidual
 from .ops.norm import AllReduceBoundary, residual_norm
+from .ops.sequence_parallel import sp_select_rows
+from .ops.shared_fp8_gfx1250 import WeightBlock, sizes_of_all_tiles
+from .prefill_stamps import stamp
 
 logger = init_logger(__name__)
+
+refuse_replay()
 
 # From this many rows the FlyDSL aux store beats a strided `copy_`.
 AUX_STORE_KERNEL_MIN_ROWS = 1024
@@ -184,10 +200,23 @@ class ErgoDecoderLayer(nn.Module):
             out = self.mono(self, positions, residual, attention_input)
             if out is not None:
                 return out
+        branch = self.attention(positions, attention_input, sequence_parallel)
+        return self._behind_attention(
+            branch, residual, next_norm, next_input, sequence_parallel
+        )
+
+    def _behind_attention(
+        self,
+        branch: torch.Tensor,
+        residual: torch.Tensor,
+        next_norm: RMSNorm,
+        next_input: torch.Tensor | None = None,
+        sequence_parallel: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         attn_boundary = None if sequence_parallel else self.attn_boundary
         ffn_boundary = None if sequence_parallel else self.ffn_boundary
         residual, ffn_input = (attn_boundary or residual_norm)(
-            self.attention(positions, attention_input, sequence_parallel),
+            branch,
             residual,
             self.post_attention_norm.weight,
             self.post_attention_residual.branch_coefficient,
@@ -195,10 +224,11 @@ class ErgoDecoderLayer(nn.Module):
             self.ffn_norm.weight,
             self.post_attention_norm.variance_epsilon,
         )
-        shared = shared_scale = None
+        shared = shared_scale = routes = None
         if isinstance(self.feed_forward, ErgoMoE):
             ffn_output, shared = self.feed_forward(ffn_input, sequence_parallel)
             shared_scale = self.feed_forward.shared_expert_output_norm.scale
+            routes = self.feed_forward.take_routes()
         else:
             ffn_output = self.feed_forward(ffn_input, sequence_parallel)
         return (ffn_boundary or residual_norm)(
@@ -212,6 +242,67 @@ class ErgoDecoderLayer(nn.Module):
             shared=shared,
             shared_scale=shared_scale,
             next_input=next_input,
+            **({} if routes is None else {"routes": routes}),
+        )
+
+    def forward_read_rows(
+        self,
+        residual: torch.Tensor,
+        x: torch.Tensor,
+        next_norm: RMSNorm,
+        read: read_rows.ReadRows,
+    ) -> torch.Tensor | None:
+        self.attention.store_kv(x)
+        if read.rows is None:
+            return None
+        residual = sp_select_rows(residual, read.rows)
+        with override_forward_context(read.context(self.attention.attn.layer_name)):
+            branch = self.attention.attend_stored(x[read.rows])
+            return self._behind_attention(branch, residual, next_norm)[1]
+
+    def forward_exchange(
+        self,
+        positions: torch.Tensor,
+        residual: torch.Tensor,
+        x: torch.Tensor,
+        next_norm: RMSNorm,
+        exchange,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        tokens, eps = positions.shape[0], self.post_attention_norm.variance_epsilon
+        where = 2 * self.layer_id
+        ffn = self.feed_forward
+        coded = isinstance(ffn, ErgoMoE) and ffn.reads_codes() and exchange.sends_codes(tokens)
+        owners = exchange if coded and exchange.takes_rows(tokens) else None
+        residual, x = exchange(
+            self.attention(positions, x, arriving=exchange.arriving(x), owners=owners),
+            residual,
+            self.post_attention_norm.weight,
+            self.post_attention_residual.branch_coefficient,
+            self.post_attention_residual.residual_coefficient,
+            self.ffn_norm.weight,
+            eps,
+            tokens,
+            where,
+            codes=coded,
+        )
+        more = {}
+        if isinstance(ffn, ErgoMoE):
+            partial = None
+            more["shared"], more["routes"] = ffn.forward_partials(x, exchange, coded)
+            more["shared_scale"] = ffn.shared_expert_output_norm.scale
+        else:
+            partial = ffn(x)
+        return exchange(
+            partial,
+            residual,
+            self.post_ffn_norm.weight,
+            self.post_ffn_residual.branch_coefficient,
+            self.post_ffn_residual.residual_coefficient,
+            next_norm.weight,
+            eps,
+            tokens,
+            where + 1,
+            **more,
         )
 
 
@@ -241,6 +332,10 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
         self.norm = RMSNorm(
             config.hidden_size, config.rms_norm_eps, dtype=torch.float32
         )
+        moes = [m.feed_forward for m in self.layers if isinstance(m.feed_forward, ErgoMoE)]
+        shared_block = WeightBlock(len(moes))
+        for f in moes:
+            f.shared_block = shared_block
         # `--monokernel`: built after loading (`mono.runtime.ErgoMonoModelState`)
         self.mono = None
         parallel_config = vllm_config.parallel_config
@@ -248,6 +343,8 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
             parallel_config.num_ubatches if parallel_config.enable_dbo else 1
         )
         self.max_num_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+        self.parallel_config = parallel_config
+        self.wait_deadline = min(60.0, vllm_config.watchdog_config.timeout / 2)
         attn, ffn = (ROUTES.on(f"ergo_boundary_{r}") for r in ("attn", "ffn"))
         multi_rank = parallel_config.tensor_parallel_size > 1
         self.sequence_parallel = sequence_parallel_supported(vllm_config)
@@ -257,6 +354,7 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
                     attn or self.sequence_parallel, ffn or self.sequence_parallel
                 )
         self.sp_min_tokens = envs.VLLM_RESIDUAL_SP_MIN_TOKENS
+        self.exchange = None
         self.ulysses_prefill = ulysses_prefill_enabled(vllm_config)
         for layer in self.layers:
             layer.attention.ulysses = self.ulysses_prefill
@@ -268,13 +366,27 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
                 "kernel_config.amd_kernels.ergo_replicated_vocab_table)"
             )
             self.use_vocab_table = False
+        self.embed_table = None
+        self.use_embed_table = tail.embed_supported(vllm_config)
+        self.no_guest = guest_expert.unfit(vllm_config)
         self.use_aux_staging = ROUTES.on("ergo_aux_staging")
+        self.aux_buffer: torch.Tensor | None = None
+        self.gather_taps = False
         # Persistent outputs of `ergo_aux_staging`, allocated at the first
         # forward outside graph capture.
         self.aux_staging: torch.Tensor | None = None
         self.final_staging: torch.Tensor | None = None
 
     def process_weights_after_loading(self) -> None:
+        from vllm.model_executor.layers.fused_moe import rocm_near_memory_gfx1250
+
+        rocm_near_memory_gfx1250.report()
+        moes = [m.feed_forward for m in self.layers if isinstance(m.feed_forward, ErgoMoE)]
+        self.dealt = expert_copies.fill(moes)
+        if self.dealt is None:
+            self.dealt = guest_expert.fill(moes, self.no_guest)
+            self.dealt_by = guest_expert.SWITCH
+        self._link_fronts(moes)
         self._prepare_boundaries()
         if self.ulysses_prefill:
             nbytes = sum(
@@ -285,6 +397,314 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
             )
         if self.use_vocab_table:
             self._prepare_vocab_table()
+        elif self.use_embed_table:
+            self.embed_table = tail.vocabulary_shards(self.embed_tokens)
+
+    @staticmethod
+    def _link_fronts(moes: list[ErgoMoE]) -> None:
+        from vllm.model_executor.layers.fused_moe import rocm_moe_picks_gfx1250 as picks
+
+        fronts = [m.expert_front for m in moes]
+        linked = any(fronts) and all(fronts) and picks.link(fronts)
+        group, routes = get_tp_group(), bool(linked and fronts[0].routes is not None)
+        answers: list = [routes]
+        if group.world_size > 1 and moes:
+            answers = [None] * group.world_size
+            dist.all_gather_object(answers, routes, group=group.cpu_group)
+        if routes and not all(answers):
+            logger.warning(
+                "Ergo exchange behind the experts: with a barrier, only some GPUs have picks and "
+                "tables in one launch: %s",
+                answers,
+            )
+            picks.part_from_exchange(fronts)
+        if not any(fronts):
+            return
+        if not linked:
+            logger.warning(
+                "Ergo experts: picks and tables in launches of their own: %d of %d layers could "
+                "have one, and three has to divide their number",
+                *(sum(f is not None for f in fronts), len(fronts)),
+            )
+            for m in moes:
+                m.expert_front = None
+        elif fronts[0].marks is not None and fronts[0].beside_rows:
+            logger.info_once(
+                "Ergo experts: down starts beside up to %d rows.", fronts[0].beside_rows
+            )
+        else:
+            logger.info_once(
+                "Ergo experts: down starts behind up (expert copies or VLLM_ERGO_DOWN_BESIDE=0)."
+            )
+
+    one_hop = None
+    moves = None
+    dealt = None
+    dealt_by = "VLLM_ERGO_EXPERT_COPIES"
+    left_counts = ()
+
+    def _prepare_one_hop(self, layers: list[ErgoDecoderLayer]) -> bool:
+        from vllm.platforms import current_platform
+        from vllm.platforms.rocm import on_gfx1250
+
+        from vllm.model_executor.layers.rocm_placement_gfx1250 import first_chiplet
+
+        from .ops import (
+            attention_half_gfx1250,
+            attention_wide_gfx1250,
+            chiplets_gfx1250,
+            exchange_gfx1250,
+            global_attention_gfx1250,
+            prefill_attention_gfx1250,
+            prefill_attention_long_gfx1250,
+            prefill_gemm_gfx1250,
+            prefill_store_gfx1250,
+            prefill_window_gfx1250,
+            row_tiles_gfx1250,
+            shared_fp8_gfx1250,
+            window_attention_gfx1250,
+        )
+        from .ops.boundary_gfx1250 import (
+            MAX_ROWS,
+            WORLD,
+            OneHopBoundary,
+        )
+        from .ops.attention_products_gfx1250 import AttentionProducts
+        from .ops.gemm_gfx1250 import (
+            MAX_ROWS_BESIDE,
+            LayerTags,
+            MarkedProjection,
+            decode_gemm,
+        )
+
+        if on_gfx1250():
+            first_chiplet()
+        tp = get_tp_group()
+        if (
+            not on_gfx1250()
+            or tp.world_size != WORLD
+            or self.num_ubatches != 1
+            or self.config.hidden_size != 8192
+            or len(layers) < 2
+        ):
+            return False
+        boundaries = [
+            b for m in layers for b in (m.attn_boundary, m.ffn_boundary) if b is not None
+        ]
+        if boundaries and boundaries[0].one_hop is None:
+            device = torch.device("cuda", torch.accelerator.current_device_index())
+            comm = OneHopBoundary(tp.rank_in_group, tp.cpu_group, device)
+            self.one_hop = comm
+            tail.set_exchange(comm)
+            tail.set_target(self)
+            for b in boundaries:
+                b.one_hop = comm
+            for m in layers:
+                if isinstance(m.feed_forward, ErgoMoE) and m.ffn_boundary is not None:
+                    m.feed_forward.defer_routes = True
+            columns = layers[0].attention.wqkv.weight.shape[0]
+            tags = LayerTags(columns, device)
+            windows = [m.attention for m in layers if m.attention.rotary_emb is not None]
+            why = MarkedProjection.blocker(layers[0].attention.wqkv.weight)
+            if not windows or windows[0] is not layers[0].attention or len(windows) % 2:
+                why = f"{len(windows)} window layers"
+            if why is None:
+                marked = MarkedProjection(columns, device)
+                windows[0].first = True
+                for a in windows:
+                    a.marked = marked
+            else:
+                logger.warning_once("Ergo attention waits for AITER's QKV: %s", why)
+            whole = [m.attention for m in layers if m.attention.rotary_emb is None]
+            range_blocker = None
+            for a in whole:
+                norms = a.q_norm.weight, a.k_norm.weight
+                range_blocker = range_blocker or global_attention_gfx1250.fp16_blocker(
+                    *norms, a.attn.impl.scale
+                )
+            a = layers[0].attention
+            products = None
+            if range_blocker:
+                logger.warning_once(
+                    "Ergo attention: no chain, whole-context layers by the stock kernels: %s",
+                    range_blocker,
+                )
+            elif os.environ.get("VLLM_ERGO_ATTENTION_CHAIN") == "0":
+                logger.info_once("Ergo attention: chain with marks is switched off")
+            elif len(windows) % 2 or len(layers) % 2 or a.rotary_emb is None:
+                logger.warning_once("Ergo attention: no chain, odd number of layers")
+            elif not AttentionProducts.takes(a.wqkv.weight, a.wo.weight):
+                shapes = tuple(a.wqkv.weight.shape), tuple(a.wo.weight.shape)
+                logger.warning_once("Ergo attention: no chain for weights %s %s", *shapes)
+            else:
+                products = AttentionProducts(columns, a.q_size, device)
+            matrix = prefill_gemm_gfx1250.PromptMatrix.of
+            prefill_qkv = prefill_wo = None
+            if os.environ.get("VLLM_ERGO_PREFILL_QKV") == "0":
+                logger.info_once("Ergo prompt matrices: AITER's Triton kernel, as asked")
+            else:
+                prefill_qkv, no_qkv = matrix(a.wqkv.weight)
+                prefill_wo, no_wo = matrix(a.wo.weight)
+                say = logger.warning_once if no_qkv or no_wo else logger.info_once
+                say(
+                    "Ergo prompt matrices on AITER's FlyDSL kernel: QKV %s, output %s",
+                    *(no_qkv or "on", no_wo or "on"),
+                )
+            sends = os.environ.get("VLLM_ERGO_OUTPUT_SENDS") != "0"
+            half = wide = None
+            if os.environ.get("VLLM_ERGO_ONE_LAUNCH") == "0":
+                logger.info_once("Ergo window attention in one launch: switched off")
+            elif sends and products is not None:
+                refusal = attention_half_gfx1250.device_refusal(
+                    current_platform.num_compute_units(device.index)
+                )
+                if refusal is not None:
+                    raise RuntimeError(f"Ergo one-launch attention {refusal}")
+                attention_half_gfx1250.prepare(device)
+                half = attention_half_gfx1250.HandOver(
+                    device, deadline=self.wait_deadline
+                )
+                self.left_counts = [half.left]
+                if os.environ.get("VLLM_ERGO_WIDE_LAUNCH") == "0":
+                    logger.info_once("Ergo window attention in one launch: to 16 rows only")
+                else:
+                    attention_wide_gfx1250.prepare(device)
+                    wide = attention_wide_gfx1250.Notes(device)
+                    self.left_counts.append(wide.left)
+            for i, m in enumerate(layers):
+                a, f = m.attention, m.feed_forward
+                a.prefill_qkv = prefill_qkv
+                a.decode_qkv = decode_gemm(a.wqkv.weight, comm)
+                a.decode_wo = decode_gemm(a.wo.weight, comm)
+                if not a.wo.reduce_results:
+                    a.prefill_wo = prefill_wo
+                if isinstance(f, ErgoMLP) and prefill_qkv is not None:
+                    f.prefill, why = matrix(f.up.weight)
+                    if f.down.weight.shape != f.up.weight.shape:
+                        f.prefill, why = None, "two shapes"
+                    logger.info_once("Ergo prompt matrices, dense layer: %s", why or "on")
+                if a.decode_qkv and a.decode_wo:
+                    a.tags, a.first = tags, i == 0
+                    a.products = products
+                    if m.attn_boundary is not None and sends:
+                        a.sends = comm
+                        if a.rotary_emb is not None:
+                            a.half, a.wide = half, wide
+                if (
+                    self.config.local_attention_window == window_attention_gfx1250.WINDOW
+                    and self.config.head_dim == 128
+                    and a.wqkv.num_heads == 8 * a.wqkv.num_kv_heads
+                    and not (range_blocker and a.rotary_emb is None)
+                ):
+                    a.fuse_attention()
+                if isinstance(f, ErgoMoE):
+                    f.prepare_shared_fp8()
+                    router = decode_gemm(f.gate.weight, comm, MAX_ROWS_BESIDE)
+                    if f.shared_fp8 is not None:
+                        up = shared_fp8_gfx1250.SharedUp(f.shared_fp8, comm)
+                        down = shared_fp8_gfx1250.SharedDown(f.shared_fp8, comm)
+                        if router is None:
+                            continue
+                        f.decode_gemms = dict(up=up, router=router, down=down)
+                        f.shared_up = shared_fp8_gfx1250.SharedUpParts(f.shared_fp8, comm)
+                        logger.info_once(
+                            "Ergo shared expert in MXFP8 beside other launches: %d rows",
+                            f.shared_up.MAX_ROWS,
+                        )
+                        continue
+                    gemms = dict(
+                        up=decode_gemm(f.shared_up_proj.weight, comm),
+                        router=router,
+                        down=decode_gemm(f.shared_down_proj.weight, comm),
+                    )
+                    down = f.shared_down_proj.weight
+                    if os.environ.get("VLLM_ERGO_SHARED_DOWN_72") == "0":
+                        logger.info_once("Ergo shared down beside the experts' down: switched off")
+                    elif row_tiles_gfx1250.SharedDown.takes(down):
+                        gemms["down"] = row_tiles_gfx1250.SharedDown(down, comm)
+                        logger.info_once(
+                            "Ergo shared down beside the experts' down: %d rows",
+                            row_tiles_gfx1250.MAX_ROWS,
+                        )
+                    f.decode_gemms = gemms if all(gemms.values()) else None
+                    up = f.shared_up_proj.weight
+                    if os.environ.get("VLLM_ERGO_SHARED_UP_72") == "0":
+                        logger.info_once("Ergo shared up beside the exchange: 32 rows")
+                    elif (
+                        isinstance(gemms["down"], row_tiles_gfx1250.SharedDown)
+                        and row_tiles_gfx1250.SharedUp.takes(up)
+                    ):
+                        f.shared_up = row_tiles_gfx1250.SharedUp(up, comm)
+                        logger.info_once(
+                            "Ergo shared up beside the exchange: %d rows",
+                            f.shared_up.MAX_ROWS,
+                        )
+            if (
+                self.sequence_parallel
+                and not self.parallel_config.enable_eplb
+                and self.max_num_tokens <= exchange_gfx1250.MAX_TOKENS
+                and os.environ.get("VLLM_ERGO_PREFILL_EXCHANGE") != "0"
+            ):
+                self.exchange = exchange_gfx1250.PrefillExchange(
+                    tp.rank_in_group, tp.cpu_group, device, self.max_num_tokens
+                )
+                self._prepare_beside(self.exchange)
+                self._prepare_owned_matrix(self.exchange)
+                if (
+                    not self.ulysses_prefill
+                    and "VLLM_RESIDUAL_SP_MIN_TOKENS" not in os.environ
+                ):
+                    self.sp_min_tokens = exchange_gfx1250.MIN_TOKENS
+            chiplets_gfx1250.prepare(comm.device)
+            window_attention_gfx1250.prepare(comm.device)
+            global_attention_gfx1250.prepare(comm.device)
+            prefill_attention_gfx1250.prepare(comm.device)
+            prefill_attention_long_gfx1250.prepare(comm.device)
+            prefill_store_gfx1250.prepare(comm.device)
+            prefill_window_gfx1250.prepare(comm.device)
+            logger.info_once("Ergo boundaries: one-hop exchange up to %d rows.", MAX_ROWS)
+        return True
+
+    def _prepare_owned_matrix(self, exchange) -> None:
+        from .ops import exchange_gfx1250, owned_matrix_gfx1250
+
+        attentions = [layer.attention for layer in self.layers]
+        matrix = owned_matrix_gfx1250.OwnedMatrix()
+        whys = [matrix.blocker(a.wo.weight) for a in attentions]
+        why = "switched off" if not exchange.rows_sent else next(filter(None, whys), None)
+        why = why or matrix.prepare(attentions[0].wo.weight)
+        every: list = [None] * exchange_gfx1250.WORLD
+        dist.all_gather_object(every, why, group=exchange.cpu_group)
+        if any(every):
+            exchange.rows_sent = False
+            level = logger.info if every == ["switched off"] * len(every) else logger.warning
+            level("Ergo output matrix: the exchange carries its rows: %s", every)
+            return
+        for a in attentions:
+            a.owned_wo = matrix
+        logger.info_once(
+            "Ergo output matrix: stores the rows of prompt steps from %d rows on with their "
+            "owners; VLLM_ERGO_MATRIX_SENDS=0: the exchange carries them.",
+            exchange_gfx1250.ROWS_MIN_TOKENS,
+        )
+
+    def _prepare_beside(self, exchange) -> None:
+        if not exchange.few:
+            return
+        from .ops.beside_gemm_gfx1250 import BesideGemm
+
+        device = exchange.device
+        qkv = BesideGemm(2560, device)
+        reasons = [qkv.blocker(layer.attention.wqkv.weight) for layer in self.layers]
+        every: list = [None] * dist.get_world_size(exchange.cpu_group)
+        why = next((r for r in reasons if r is not None), None)
+        dist.all_gather_object(every, why, group=exchange.cpu_group)
+        if any(every):
+            logger.warning("Ergo prefill: nothing beside the exchange: %s", every)
+            exchange.few = False
+            return
+        for layer in self.layers:
+            layer.attention.beside_qkv = qkv
 
     def _prepare_boundaries(self) -> None:
         layers = [m for m in self.layers if m.attn_boundary or m.ffn_boundary]
@@ -308,6 +728,8 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
                 ffn.experts.routed_experts.moe_config.skip_final_all_reduce = False
                 ffn.shared_down_proj.reduce_results = True
                 layer.ffn_boundary = None
+        if self._prepare_one_hop(layers):
+            return
         layers = [
             m
             for m in layers
@@ -431,6 +853,11 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
     def validate_weight_reload(self) -> None:
         """Refuses a reload before any weight is written (`reload_weights`
         resets the layers before it calls `load_weights`)."""
+        if self.moves is not None:
+            raise NotImplementedError(
+                "Ergo expert moves (VLLM_ERGO_MOVES): a weight reload would put experts "
+                "into the places of the first load"
+            )
         if self.mono is not None:
             # built after the first load (`ErgoMonoModelState`)
             raise NotImplementedError(
@@ -446,7 +873,13 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
         input_ids: torch.Tensor | None,
         positions: torch.Tensor,
         inputs_embeds: torch.Tensor | None = None,
+        read: "read_rows.ReadRows | None" = None,
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
+        if self.one_hop is not None:
+            from .ops.chiplets_gfx1250 import let_all_chiplets_overlap
+
+            self.one_hop.new_step()
+            let_all_chiplets_overlap(positions.device)
         num_tokens = positions.shape[-1]
         if inputs_embeds is None and self.vocab_table is not None:
             from amd_kernels.embedding.vocab_embed_rmsnorm_f32_h8192 import (
@@ -458,21 +891,57 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
             residual, hidden_states = vocab_embed_rmsnorm(
                 input_ids, self.vocab_table, norm.weight, norm.variance_epsilon
             )
+        elif inputs_embeds is None and self.embed_table is not None:
+            from .ops.embed_gfx1250 import embed_norm
+
+            norm = self.layers[0].attention_norm
+            residual, hidden_states = embed_norm(
+                input_ids, self.embed_table, norm.weight, norm.variance_epsilon
+            )
         else:
             if inputs_embeds is None:
                 assert input_ids is not None
                 inputs_embeds = self.embed_input_ids(input_ids)
             residual = inputs_embeds.float()
             hidden_states = self.layers[0].attention_norm(residual).to(self.dtype)
+        for left in self.left_counts:
+            left.report()
         aux_rows, out_rows = self._staging(num_tokens)
+        if aux_rows is None and self.aux_buffer is not None:
+            if num_tokens <= self.aux_buffer.shape[0]:
+                aux_rows = self.aux_buffer[:num_tokens]
         sequence_parallel = is_sequence_parallel_active(
             self.sequence_parallel, num_tokens, self.sp_min_tokens
         )
+        exchange = self.exchange
+        if exchange is not None and torch.cuda.is_current_stream_capturing():
+            sequence_parallel = False
+        if (
+            not sequence_parallel
+            or exchange is None
+            or self.ulysses_prefill
+            or not exchange.serves(num_tokens)
+            or not all(
+                m.feed_forward.joint_partials
+                for m in self.layers
+                if isinstance(m.feed_forward, ErgoMoE)
+            )
+        ):
+            exchange = None
+        if exchange is not None:
+            exchange.begin(num_tokens)
         if sequence_parallel:
             residual = sp_shard(residual)
-            hidden_states = sp_shard(hidden_states)
+            if exchange is None:
+                hidden_states = sp_shard(hidden_states)
         aux_hidden_states: list[torch.Tensor] = []
         hidden = self.config.hidden_size
+        taps: list[torch.Tensor] | None = None
+        short = read is not None and exchange is not None
+        short = short and self.layers[-1].attention.serves_stored()
+        if self.gather_taps and aux_rows is not None and not sequence_parallel:
+            if aux_rows.data_ptr() == self.aux_buffer.data_ptr():
+                taps = []
         for layer_id, layer in enumerate(self.layers):
             # The aux state of layer i is the output of layer i - 1.
             if layer_id in self.aux_hidden_state_layers:
@@ -484,13 +953,33 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
                     aux_hidden_states.append(aux)
                 elif aux_rows is None:
                     aux_hidden_states.append(residual.to(self.dtype))
+                elif taps is not None:
+                    j = len(taps)
+                    taps.append(residual)
+                    aux_hidden_states.append(aux_rows[:, j * hidden : (j + 1) * hidden])
                 else:
                     # amd_kernels route `ergo_aux_staging`
                     j = len(aux_hidden_states)
                     aux = aux_rows[:, j * hidden : (j + 1) * hidden]
                     aux_hidden_states.append(store_aux_hidden_state(residual, aux))
+                if exchange is not None:
+                    exchange.settle()
             last = layer_id + 1 == len(self.layers)
             next_norm = self.norm if last else self.layers[layer_id + 1].attention_norm
+            if last and short:
+                logger.info_once("Ergo last layer: only the rows that are read")
+                rows = layer.forward_read_rows(residual, hidden_states, next_norm, read)
+                hidden_states = torch.empty_like(hidden_states)
+                if read.unread is not None:
+                    hidden_states.index_fill_(0, read.unread, 0)
+                if rows is not None:
+                    hidden_states.index_copy_(0, read.rows, rows)
+                break
+            if exchange is not None:
+                residual, hidden_states = layer.forward_exchange(
+                    positions, residual, hidden_states, next_norm, exchange
+                )
+                continue
             # Under DBO the micro-batches' outputs land in one buffer.
             residual, hidden_states = layer(
                 positions,
@@ -500,8 +989,15 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
                 out_rows if last and not sequence_parallel else None,
                 sequence_parallel,
             )
+        if taps:
+            from .ops.taps_gfx1250 import gather
+
+            gather(taps, aux_rows, beside=True)
         if sequence_parallel:
-            hidden_states = sp_all_gather(hidden_states)[:num_tokens]
+            if exchange is None:
+                hidden_states = sp_all_gather(hidden_states)[:num_tokens]
+            elif out_rows is None and not short:
+                hidden_states = hidden_states.clone()
             if out_rows is not None:
                 hidden_states = out_rows.copy_(hidden_states)
         if aux_hidden_states:
@@ -573,6 +1069,9 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
             # The draft loads after this target: build it with the drafter
             # routes.
             register_drafter()
+        self.shard_tail = not self.use_mono and tail.supported(vllm_config)
+        if self.shard_tail:
+            tail.register_drafter()
         self.logits_processor = LogitsProcessor(config.vocab_size)
 
         moe_ffns = [m for m in self.modules() if isinstance(m, ErgoMoE)]
@@ -604,17 +1103,56 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
         positions: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
+        read_rows: "read_rows.ReadRows | None" = None,
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
-        return self.model(input_ids, positions, inputs_embeds)
+        rows = positions.shape[-1]
+        with stamp(rows, rows >= self.model.sp_min_tokens):
+            return self.model(input_ids, positions, inputs_embeds, read_rows)
 
     def get_model_state_cls(self):
         # the DSpark drafter routes' warm-up and health check (see akr_spec)
         base = model_state_cls()
+        if moves.enabled() and not self.shard_tail:
+            logger.warning("Ergo expert moves: off, they need the tail on shards")
         if not self.use_mono:
-            return base
+            base = read_rows.model_state_cls(base)
+            return tail.model_state_cls(base) if self.shard_tail else base
         from .mono.runtime import ErgoMonoModelState
 
         return _mono_model_state_cls(ErgoMonoModelState, base)
+
+    def prefill_warmup_sizes(self, max_tokens: int) -> list[int]:
+        from .ops.exchange_gfx1250 import CODES_MIN_TOKENS
+
+        sizes = {2**i for i in range(max_tokens.bit_length())}
+        sizes |= {2**i - 1 for i in range(11, max_tokens.bit_length())}
+        sizes |= {self.model.sp_min_tokens - 1, max_tokens, EXPERT_UP_MIN_ROWS - 1}
+        sizes |= {(DISPATCH_MAX_ROWS >> i) - 1 for i in range(5)}
+        sizes |= {CODES_MIN_TOKENS - 16, CODES_MIN_TOKENS - 1}
+        sizes = {n for n in sizes if 0 < n <= max_tokens}
+        return sorted(sizes | self._other_gemm_ranges(sizes, max_tokens))
+
+    def _other_gemm_ranges(self, sizes: set[int], max_tokens: int) -> set[int]:
+        from aiter.ops.triton.utils.gemm_config_utils import get_gemm_config
+
+        layer = self.model.layers[self.model.start_layer]
+        shapes = {p.shape for p in layer.parameters() if p.dtype == torch.bfloat16}
+        missed = set()
+        for n, k in (shape for shape in shapes if len(shape) == 2):
+
+            def tile(m: int) -> str:
+                config, _ = get_gemm_config("GEMM-A16W16", m, n, k, backend="gluon")
+                return repr(config)
+
+            seen = {tile(m) for m in sizes}
+            for m in range(max_tokens, 0, -1):
+                if (t := tile(m)) not in seen:
+                    seen.add(t)
+                    missed.add(m)
+        layers = (m.feed_forward for m in self.model.layers)
+        if any(getattr(f, "shared_fp8", None) is not None for f in layers):
+            missed |= sizes_of_all_tiles(max_tokens)
+        return missed
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)

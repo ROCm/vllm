@@ -105,6 +105,33 @@ def test_sleep_preservation_allows_empty_draft_but_rejects_target_typo(
         worker._discardable_parameters(target)
 
 
+@pytest.mark.parametrize("in_draft", [False, True])
+def test_level_2_sleep_keeps_weights_that_cannot_be_reloaded(in_draft):
+    from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
+
+    class Fixed(torch.nn.Linear, WeightReloadValidator):
+        def validate_weight_reload(self):
+            raise RuntimeError("laid out once")
+
+    plain, fixed = torch.nn.Linear(2, 2, bias=False), Fixed(2, 2, bias=False)
+    target, draft = (plain, fixed) if in_draft else (torch.nn.Sequential(fixed), None)
+    worker = object.__new__(gpu_worker.Worker)
+    worker.get_draft_model = lambda: draft  # type: ignore[method-assign]
+    worker.model_config = SimpleNamespace(sleep_preserve_parameter_names=[])
+    aux = MagicMock()
+    aux.flush.side_effect = InterruptedError
+    worker.model_runner = SimpleNamespace(model=target, aux_output_connector=aux)
+
+    with pytest.raises(RuntimeError, match="laid out once"):
+        worker.sleep(2)
+    aux.flush.assert_not_called()
+    with pytest.raises(InterruptedError):
+        worker.sleep(1)
+    worker.model_config.sleep_preserve_parameter_names = ["*"]
+    with pytest.raises(InterruptedError):
+        worker.sleep(2)
+
+
 def test_checkpoint_restore_sets_kv_engine_id_before_the_connector(monkeypatch):
     """The KV connector restores under the engine id the engine sent."""
     worker = object.__new__(gpu_worker.Worker)

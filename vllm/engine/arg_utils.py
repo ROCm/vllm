@@ -875,6 +875,9 @@ class EngineArgs:
 
     kv_offloading_size: float | None = CacheConfig.kv_offloading_size
     kv_offloading_backend: KVOffloadingBackend = CacheConfig.kv_offloading_backend
+    draft_kv_split_heads: bool = CacheConfig.draft_kv_split_heads
+    draft_kv_pool: bool = CacheConfig.draft_kv_pool
+    draft_kv_pool_cache_fraction: float = CacheConfig.draft_kv_pool_cache_fraction
     tokens_only: bool = False
 
     shutdown_timeout: int = 0
@@ -1505,6 +1508,14 @@ class EngineArgs:
         )
         cache_group.add_argument(
             "--kv-offloading-backend", **cache_kwargs["kv_offloading_backend"]
+        )
+        cache_group.add_argument(
+            "--draft-kv-split-heads", **cache_kwargs["draft_kv_split_heads"]
+        )
+        cache_group.add_argument("--draft-kv-pool", **cache_kwargs["draft_kv_pool"])
+        cache_group.add_argument(
+            "--draft-kv-pool-cache-fraction",
+            **cache_kwargs["draft_kv_pool_cache_fraction"],
         )
 
         # Model weight offload related configs
@@ -2490,6 +2501,9 @@ class EngineArgs:
             use_replayssm=self.use_replayssm,
             kv_offloading_size=self.kv_offloading_size,
             kv_offloading_backend=self.kv_offloading_backend,
+            draft_kv_split_heads=self.draft_kv_split_heads,
+            draft_kv_pool=self.draft_kv_pool,
+            draft_kv_pool_cache_fraction=self.draft_kv_pool_cache_fraction,
         )
 
         # TurboQuant and UltraQuant both keep boundary attention layers at the

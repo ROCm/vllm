@@ -741,6 +741,9 @@ class SingleTypeKVCacheManager(ABC):
         """Cache blocks that are only retained once the request is freed."""
         return None
 
+    def touch_retained_tails(self, request: Request) -> list[KVCacheBlock]:
+        return []
+
     def reset_prefix_cache(self) -> None:
         """Reset any per-manager prefix-cache metadata."""
         return None
@@ -882,6 +885,28 @@ class SingleTypeKVCacheManager(ABC):
 class FullAttentionManager(SingleTypeKVCacheManager):
     supports_fine_grained_hash_lookup: ClassVar[bool] = True
 
+    @dataclass(frozen=True, slots=True)
+    class Params(SingleTypeKVCacheManager.Params):
+        same_step_hits: bool = True
+        """As in `SlidingWindowManager.Params`: False where one launch writes this
+        step's keys and reads the cache, so that a request waits a step for blocks
+        that another one fills in this step."""
+
+    def __init__(self, kv_cache_group: KVCacheGroup, **kwargs) -> None:
+        super().__init__(kv_cache_group, **kwargs)
+        params = self.manager_config.params
+        self.same_step_hits: bool = getattr(params, "same_step_hits", True)
+        self._filled_this_step: set[int] = set()
+
+    def defers_hit(self, new_computed_blocks: Sequence[KVCacheBlock]) -> bool:
+        return bool(self._filled_this_step) and any(
+            block.block_id in self._filled_this_step for block in new_computed_blocks
+        )
+
+    def new_step_starts(self) -> None:
+        super().new_step_starts()
+        self._filled_this_step.clear()
+
     @classmethod
     def find_longest_cache_hit(
         cls,
@@ -972,12 +997,18 @@ class FullAttentionManager(SingleTypeKVCacheManager):
         *,
         replay_boundaries: Sequence[int],
     ) -> None:
+        before = self.num_cached_block.get(request.request_id, 0)
         super().cache_blocks(
             request,
             num_tokens,
             retention_interval=retention_interval,
             replay_boundaries=replay_boundaries,
         )
+        if not self.same_step_hits:
+            after = self.num_cached_block.get(request.request_id, 0)
+            for block in self.req_to_blocks[request.request_id][before:after]:
+                if not block.is_null and block.block_hash is not None:
+                    self._filled_this_step.add(block.block_id)
         hash_block_size = self.block_pool.hash_block_size
         if self.block_size == hash_block_size:
             return
@@ -1230,6 +1261,24 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
     def new_step_starts(self) -> None:
         self.cached_block_ids_this_step.clear()
 
+    def touch_retained_tails(self, request: Request) -> list[KVCacheBlock]:
+        tails: list[KVCacheBlock] = []
+        if self.retention_interval:
+            pool = self.block_pool
+            block_hashes = resolve_block_hashes(
+                request.block_hashes, pool.hash_block_size, self.block_size
+            )
+            segment = self.retention_interval // self.block_size
+            tail = min(cdiv(self.num_retained_tokens, self.block_size), segment)
+            for end in range(len(block_hashes) // segment * segment, 0, -segment):
+                for i in range(end - 1, end - tail - 1, -1):
+                    if cached := pool.get_cached_block(
+                        block_hashes[i], [self.kv_cache_group_id]
+                    ):
+                        tails += cached
+            pool.touch(tails)
+        return tails
+
     @classmethod
     def find_longest_cache_hit(
         cls,
@@ -1470,13 +1519,17 @@ class _TailBackedSlidingWindowManager(SlidingWindowManager):
             max_model_len,
         )
         assert window_blocks is not None
-        tail_blocks = (
-            cdiv(params.tail_tokens + params.num_lookahead_tokens, block_size) + 1
-        )
+        tail_blocks = cls.tail_blocks(config, block_size)
         sparse_blocks = (params.max_in_flight_steps + 1) * tail_blocks + (
             cls._max_boundary_blocks(params, block_size)
         )
         return min(window_blocks, sparse_blocks)
+
+    @classmethod
+    def tail_blocks(cls, config: ManagerConfig, block_size: int) -> int:
+        params = config.params
+        assert isinstance(params, _TailBackedSlidingWindowManager.Params)
+        return cdiv(params.tail_tokens + params.num_lookahead_tokens, block_size) + 1
 
     def __init__(self, kv_cache_group: KVCacheGroup, **kwargs) -> None:
         super().__init__(kv_cache_group, **kwargs)

@@ -8,10 +8,12 @@ import torch
 from vllm.distributed.communication_op import tensor_model_parallel_all_reduce
 from vllm.model_executor.amd_kernels_routes import covered
 from vllm.triton_utils import tl, triton
+from vllm.triton_utils.launch_memo import relaunch
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 from ..akr_glue import step_rows
+from .boundary_gfx1250 import OneHopBoundary
 
 
 @triton.jit
@@ -75,6 +77,38 @@ def _residual_norm_impl(
     num_tokens, hidden_size = residual.shape
     if num_tokens == 0:
         return
+    args = (branch, shared, shared_scale, post_weight, branch_coef, residual_coef)
+    args += (residual, next_weight, residual_out, next_input)
+    if relaunch.serves(num_tokens):
+        given = [i for i, x in enumerate(args) if x is not None]
+
+        def launch(*xs):
+            full = [None] * len(args)
+            for i, x in zip(given, xs):
+                full[i] = x
+            _launch_residual_norm(*full, eps=eps)
+            return xs[-2], xs[-1]
+
+        key = ("residual_norm", tuple(given), eps)
+        relaunch(key, launch, *(args[i] for i in given))
+        return
+    _launch_residual_norm(*args, eps=eps)
+
+
+def _launch_residual_norm(
+    branch,
+    shared,
+    shared_scale,
+    post_weight,
+    branch_coef,
+    residual_coef,
+    residual,
+    next_weight,
+    residual_out,
+    next_input,
+    eps,
+) -> None:
+    num_tokens, hidden_size = residual.shape
     _residual_norm_kernel[(num_tokens,)](
         branch,
         shared,
@@ -151,6 +185,22 @@ def residual_norm(
     return residual_out, next_input
 
 
+def joint_rows(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor | None:
+    """`cat([a, b])` as a view when `b` follows `a` in the same storage."""
+    if (
+        a.shape != b.shape
+        or a.dtype != b.dtype
+        or not (a.is_contiguous() and b.is_contiguous())
+        or a.untyped_storage().data_ptr() != b.untyped_storage().data_ptr()
+        or b.storage_offset() != a.storage_offset() + a.numel()
+    ):
+        return None
+    return a.as_strided((2 * a.shape[0], *a.shape[1:]), a.stride())
+
+
+ROWS_SENT = object()
+
+
 class AllReduceBoundary:
     """A sublayer boundary whose branch (and shared expert output) arrive as
     TP partials: the `amd_kernels` fused all-reduce + boundary (route `route`,
@@ -160,10 +210,11 @@ class AllReduceBoundary:
     def __init__(self, route: str) -> None:
         self.route = route
         self.comms: list | None = None
+        self.one_hop: OneHopBoundary | None = None
 
     def __call__(
         self,
-        branch: torch.Tensor,
+        branch: torch.Tensor | object,
         residual: torch.Tensor,
         post_weight: torch.Tensor,
         branch_coef: torch.Tensor,
@@ -173,7 +224,12 @@ class AllReduceBoundary:
         shared: torch.Tensor | None = None,
         shared_scale: torch.Tensor | None = None,
         next_input: torch.Tensor | None = None,
+        routes: tuple | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if branch is ROWS_SENT:
+            assert self.one_hop is not None and shared is None and next_input is None
+            args = (residual, post_weight, branch_coef, residual_coef, next_weight, eps)
+            return self.one_hop.receive(*args, edge=0)
         args = (branch, residual, post_weight, branch_coef, residual_coef)
         args += (next_weight, eps, shared, shared_scale)
         if self.comms and step_rows(branch.shape[0], shared is not None):
@@ -184,9 +240,17 @@ class AllReduceBoundary:
             # amd_kernels route `ergo_boundary_attn` / `ergo_boundary_ffn`
             if covered(self.route, reason):
                 return comm.allreduce_residual_norm(*args, next_input=next_input)
-        branch = tensor_model_parallel_all_reduce(branch)
-        if shared is not None:
-            shared = tensor_model_parallel_all_reduce(shared)
+        if self.one_hop is not None and self.one_hop.serves(branch):
+            edge = int(self.route == "ergo_boundary_ffn")
+            return self.one_hop(*args, next_input=next_input, routes=routes, edge=edge)
+        assert routes is None
+        rows = None if shared is None else joint_rows(branch, shared)
+        if rows is not None:
+            branch, shared = tensor_model_parallel_all_reduce(rows).chunk(2)
+        else:
+            branch = tensor_model_parallel_all_reduce(branch)
+            if shared is not None:
+                shared = tensor_model_parallel_all_reduce(shared)
         return residual_norm(
             branch,
             *args[1:7],

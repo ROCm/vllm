@@ -59,10 +59,12 @@ from vllm.v1.core.kv_cache_utils import (
     init_none_hash,
     make_block_hash_with_group_id,
 )
+from vllm.v1.core.prompt_hash_memo import MIN_TOKENS, remember_prompts
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
     DFlashSlidingWindowManager,
+    FullAttentionManager,
     HiSparseDeviceManager,
     HiSparseHostManager,
     HiSparseHotManager,
@@ -1286,7 +1288,7 @@ def test_hisparse_inflight_host_import_reserves_remaining_gpu_pages():
         apply_admission_cap=True,
     )
 
-    assert required == 4
+    assert required == [4]
 
 
 def _make_hisparse_scheduler(
@@ -1363,9 +1365,9 @@ def test_hisparse_async_import_preserves_hot_transition_reservation(tmp_path):
     assert manager.block_pool.get_num_free_blocks() == 13
     second = _add_hisparse_request(scheduler, "second", 2, offset=1000)
     assert second.status == RequestStatus.WAITING
-    assert scheduler._request_remaining_blocks(first) == 14
+    assert scheduler._request_remaining_blocks(first) == [14]
     assert manager.block_pool.get_num_free_blocks() == 13
-    assert manager.allocate_slots(first, 2 * block, reserved_blocks=8) is None
+    assert manager.allocate_slots(first, 2 * block, reserved_blocks=[8]) is None
     assert manager.block_pool.get_num_free_blocks() == 13
     assert manager.allocate_slots(first, 2 * block) is not None
 
@@ -3237,6 +3239,41 @@ def test_sliding_window_same_step_hits(same_step_hits: bool):
         assert manager.allocate_slots(
             copy, len(prompt) - num_computed, num_computed, blocks
         )
+
+
+@pytest.mark.parametrize("beside_window", [False, True])
+@pytest.mark.parametrize("same_step_hits", [True, False])
+def test_full_attention_same_step_hits(same_step_hits: bool, beside_window: bool):
+    block_size = 16
+    spec = AttentionSpec(
+        block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+    )
+    layer = FullAttentionManager.layer_config(spec, same_step_hits=same_step_hits)
+    groups = [new_kv_cache_group(["attn"], layer)]
+    if beside_window:
+        groups.append(new_kv_cache_group(["window"], sliding_window_layer(spec, 4)))
+    manager = make_kv_cache_manager(
+        KVCacheConfig(num_blocks=60, kv_cache_tensors=[], kv_cache_groups=groups),
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=block_size,
+    )
+    prompt = list(range(3 * block_size + 9))
+    first = make_request("0", prompt, block_size, sha256)
+    copy = make_request("1", prompt, block_size, sha256)
+
+    def step(num_new_tokens: int) -> bool:
+        manager.new_step_starts()
+        assert manager.allocate_slots(first, num_new_tokens)
+        first.num_computed_tokens += num_new_tokens
+        return manager.defers_hit(manager.get_computed_blocks(copy)[0])
+
+    assert step(2 * block_size) != same_step_hits
+    assert step(len(prompt) - 2 * block_size) != same_step_hits
+    assert manager.get_computed_blocks(copy)[1] == 3 * block_size
+
+    first.append_output_token_ids(7)
+    assert not step(1)
 
 
 def test_sliding_window_same_step_duplicate_keeps_warm_hit():
@@ -5636,6 +5673,63 @@ def test_dflash_drafter_hit_needs_cached_drafter_kv_only_in_its_window(
     assert len(held) == num_held_blocks
 
 
+def test_draft_kv_pool_allocates_drafter_blocks_from_its_own_pool():
+    block_size = 4
+    kv_cache_config = KVCacheConfig(
+        num_blocks=64,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(
+                ["layer1"],
+                AttentionSpec(
+                    block_size=block_size,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+            ),
+            new_kv_cache_group(
+                ["draft"],
+                _dflash_layer(
+                    sliding_window=8,
+                    num_speculative_tokens=2,
+                    block_size=block_size,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+                pool_id=1,
+            ),
+        ],
+        private_pool_num_blocks={1: 4},
+    )
+    manager = make_kv_cache_manager(
+        kv_cache_config=kv_cache_config,
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=block_size,
+    )
+    shared_pool, draft_pool = manager.coordinator.block_pools
+
+    req0 = make_request("0", list(range(40)), block_size, sha256)
+    blocks = manager.allocate_slots(req0, 40)
+    assert blocks is not None
+    _, draft_ids = blocks.get_block_ids()
+    assert draft_ids == [0] * 7 + [1, 2, 3]
+    assert draft_pool.get_num_free_blocks() == 0
+    assert manager.usage == 1.0
+
+    req1 = make_request("1", list(range(100, 140)), block_size, sha256)
+    assert shared_pool.get_num_free_blocks() > 10
+    assert manager.allocate_slots(req1, 40) is None
+
+    manager.free(req0)
+    assert draft_pool.get_num_free_blocks() == 3
+    assert manager.allocate_slots(req1, 40, reserved_blocks=[0, 1]) is None
+    blocks = manager.allocate_slots(req1, 40, reserved_blocks=[0, 0])
+    assert blocks is not None
+
+
 def test_hybrid_cache_blocks_clamped_to_lcm():
     """HybridKVCacheCoordinator.cache_blocks() clamps to scheduler_block_size.
     Chunks past the last lcm-aligned boundary can never participate in a
@@ -6358,7 +6452,7 @@ def test_can_fit_full_sequence_swa_cap_admits_long_prompt(make_layer, num_blocks
     assert (blocks is not None) is fits
 
 
-@pytest.mark.parametrize(("reserved_blocks", "fits"), [(4, True), (10, False)])
+@pytest.mark.parametrize(("reserved_blocks", "fits"), [([4], True), ([10], False)])
 def test_full_sequence_admission_reserves_device_blocks_for_immediate_chunk(
     reserved_blocks, fits
 ):
@@ -7970,7 +8064,7 @@ def test_mamba_sync_external_hit_fits_its_prediction(
     assert num_computed_tokens == num_local_tokens
 
     # Predict exactly as `allocate_slots` does, then pin the pool to it.
-    predicted = manager.coordinator.get_num_blocks_to_allocate(
+    (predicted,) = manager.coordinator.get_num_blocks_to_allocate(
         request_id=req.request_id,
         num_tokens=num_local_tokens + num_external_tokens + num_new_tokens,
         new_computed_blocks=computed_blocks.blocks,
@@ -8166,7 +8260,7 @@ def test_kv_cache_manager_encapsulation_helpers():
     assert manager.enable_partial_hash_hits is True
 
     req = make_request("r0", list(range(64)), block_size, sha256)
-    assert manager.get_request_remaining_blocks(req) > 0
+    assert manager.get_request_remaining_blocks(req)[0] > 0
     allocated = manager.allocate_slots(req, 32)
     assert allocated is not None
     req.num_computed_tokens = 32
@@ -8188,3 +8282,105 @@ def test_kv_cache_manager_encapsulation_helpers():
     assert manager.get_num_free_blocks() == initial_free - 1
     manager.free_block_ids([fa_bid])
     assert manager.get_num_free_blocks() == initial_free
+
+
+@pytest.mark.parametrize("window_pool", [0, 1], ids=["shared", "own_pool"])
+@pytest.mark.parametrize(
+    "num_kept_full, num_kept_window, num_hit_blocks",
+    [
+        pytest.param(13, 7, 8, id="branch"),
+        pytest.param(6, 4, 4, id="end-evicted"),
+    ],
+)
+def test_retained_tails_are_evicted_with_their_prefix(
+    num_kept_full, num_kept_window, num_hit_blocks, window_pool
+):
+    block_size = 16
+    spec = dict(block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32)
+    manager = make_kv_cache_manager(
+        kv_cache_config=KVCacheConfig(
+            num_blocks=64,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                new_kv_cache_group(["full"], AttentionSpec(**spec)),
+                new_kv_cache_group(
+                    ["swa"], _swa_layer(2 * block_size, **spec), pool_id=window_pool
+                ),
+            ],
+            private_pool_num_blocks={1: 32} if window_pool else {},
+        ),
+        max_model_len=1024,
+        enable_caching=True,
+        hash_block_size=block_size,
+        retention_interval=4 * block_size,
+    )
+    pools = manager.coordinator.block_pools
+    num_free_blocks = manager.get_num_free_blocks_by_pool()
+
+    def run(request_id: str, token_ids: list[int]) -> int:
+        req = make_request(request_id, token_ids, block_size, sha256)
+        computed_blocks, num_hit, _ = manager.get_computed_blocks(req)
+        assert manager.allocate_slots(
+            req, len(token_ids) - num_hit, num_hit, computed_blocks
+        )
+        req.num_computed_tokens = len(token_ids)
+        manager.remove_skipped_blocks(request_id, len(token_ids))
+        manager.free(req)
+        assert manager.get_num_free_blocks_by_pool() == num_free_blocks
+        return num_hit // block_size
+
+    turn_1 = list(range(12 * block_size))
+    assert run("turn_1", turn_1) == 0
+    assert run("other", list(range(7000, 7000 + 12 * block_size))) == 0
+    turn_2 = turn_1 + list(range(5000, 5000 + block_size))
+    assert run("turn_2", turn_2) == 12
+
+    num_kept = [num_kept_full, num_kept_window]
+    if not window_pool:
+        num_kept = [sum(num_kept)]
+    for pool, num_free, kept in zip(pools, num_free_blocks, num_kept, strict=True):
+        pool.free_blocks(pool.get_new_blocks(num_free - kept))
+    branch = turn_1[: 9 * block_size] + list(range(9000, 9000 + 3 * block_size))
+    assert run("branch", branch) == num_hit_blocks
+
+
+def test_next_turn_with_remembered_hashes_hits_a_private_draft_pool():
+    block_size = 16
+    spec = dict(block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32)
+    draft_layer = _dflash_layer(
+        sliding_window=4 * block_size, num_speculative_tokens=2, **spec
+    )
+    num_blocks = MIN_TOKENS // block_size
+    manager = make_kv_cache_manager(
+        kv_cache_config=KVCacheConfig(
+            num_blocks=2 * num_blocks,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                new_kv_cache_group(["full"], AttentionSpec(**spec)),
+                new_kv_cache_group(["draft"], draft_layer, pool_id=1),
+            ],
+            private_pool_num_blocks={1: 32},
+        ),
+        max_model_len=2 * MIN_TOKENS,
+        enable_caching=True,
+        hash_block_size=block_size,
+    )
+    hasher = remember_prompts(
+        get_request_block_hasher(block_size, sha256), block_size, lookahead=0
+    )
+    hits = []
+    prompt = list(range(MIN_TOKENS))
+    for turn in range(2):
+        req = make_request(str(turn), prompt, block_size, sha256)
+        hashes, req.block_hashes = req.block_hashes, []
+        req.block_hashes = hasher(req)
+        assert req.block_hashes == hashes
+        computed_blocks, num_hit, _ = manager.get_computed_blocks(req)
+        hits.append(num_hit)
+        assert manager.allocate_slots(
+            req, len(prompt) - num_hit, num_hit, computed_blocks
+        )
+        req.num_computed_tokens = len(prompt)
+        manager.free(req)
+        prompt = prompt + list(range(9000, 9000 + block_size))
+    assert hits == [0, MIN_TOKENS]

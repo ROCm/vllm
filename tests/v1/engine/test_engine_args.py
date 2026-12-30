@@ -432,6 +432,7 @@ def test_extensible_kv_cache_off_with_elastic_ep(monkeypatch, requested):
             kv_cache_memory_bytes=None,
             kv_cache_host_pinned=False,
             num_gpu_blocks_override=None,
+            draft_kv_pool=False,
         ),
         attention_config=SimpleNamespace(hisparse_config=None),
         parallel_config=SimpleNamespace(enable_elastic_ep=True),
@@ -443,6 +444,53 @@ def test_extensible_kv_cache_off_with_elastic_ep(monkeypatch, requested):
     else:
         VllmConfig._resolve_extensible_kv_cache(config)
         assert config.cache_config.enable_extensible_kv_cache is False
+
+
+@pytest.mark.parametrize("requested", [None, True])
+def test_extensible_kv_cache_on_with_draft_kv_pool(monkeypatch, requested):
+    import vllm.platforms
+    from vllm.config.vllm import VllmConfig
+
+    monkeypatch.setattr(
+        vllm.platforms,
+        "current_platform",
+        SimpleNamespace(
+            is_cuda_alike=lambda: True, is_rocm=lambda: False, is_xpu=lambda: False
+        ),
+    )
+    config = SimpleNamespace(
+        cache_config=SimpleNamespace(
+            _extensible_kv_cache_resolved=False,
+            enable_extensible_kv_cache=requested,
+            kv_cache_memory_bytes=None,
+            num_gpu_blocks_override=None,
+            kv_cache_host_pinned=False,
+            draft_kv_pool=True,
+        ),
+        attention_config=SimpleNamespace(hisparse_config=None),
+        parallel_config=SimpleNamespace(enable_elastic_ep=False),
+        kv_transfer_config=None,
+    )
+    VllmConfig._resolve_extensible_kv_cache(config)
+    assert config.cache_config.enable_extensible_kv_cache is True
+
+
+@pytest.mark.parametrize("requested", [None, True])
+def test_extensible_kv_cache_off_with_draft_kv_pool_and_connector(
+    monkeypatch, requested
+):
+    from vllm.config.vllm import VllmConfig
+
+    config = _nixl_config_for_extensible_kv_cache(
+        monkeypatch, rocm=False, requested=requested, imex_channel=True
+    )
+    config.cache_config.draft_kv_pool = True
+    if requested:
+        with pytest.raises(ValueError, match="draft-kv-pool"):
+            VllmConfig._resolve_extensible_kv_cache(config)
+        return
+    VllmConfig._resolve_extensible_kv_cache(config)
+    assert config.cache_config.enable_extensible_kv_cache is False
 
 
 @pytest.mark.parametrize(
@@ -619,6 +667,7 @@ def _nixl_config_for_extensible_kv_cache(
             kv_cache_memory_bytes=None,
             kv_cache_host_pinned=False,
             num_gpu_blocks_override=None,
+            draft_kv_pool=False,
         ),
         attention_config=SimpleNamespace(hisparse_config=None),
         parallel_config=SimpleNamespace(enable_elastic_ep=False),
@@ -731,6 +780,7 @@ def test_extensible_kv_cache_off_with_lmcache_mp(monkeypatch, multi, requested):
             kv_cache_memory_bytes=None,
             kv_cache_host_pinned=False,
             num_gpu_blocks_override=None,
+            draft_kv_pool=False,
         ),
         attention_config=SimpleNamespace(hisparse_config=None),
         parallel_config=SimpleNamespace(enable_elastic_ep=False),
@@ -844,3 +894,26 @@ def test_extensible_kv_cache_connector_needs_block_compact_layout():
     assert layout.name == "LBNHC"
     with pytest.raises(ValueError, match="block-compact"):
         resolve_kv_cache_layout(make_config(), [["LHBNC"]])
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "error"),
+    [
+        (dict(draft_kv_pool_cache_fraction=3.4), "needs --draft-kv-pool"),
+        (dict(draft_kv_pool=True, draft_kv_split_heads=True), "split-heads"),
+        (dict(draft_kv_pool=True, draft_kv_pool_cache_fraction=float("inf")), "finite"),
+    ],
+    ids=["fraction_without_pool", "split_heads", "infinite_fraction"],
+)
+def test_draft_kv_pool_options_are_checked_at_once(kwargs, error):
+    from vllm.config import CacheConfig
+
+    with pytest.raises(ValueError, match=error):
+        CacheConfig(**kwargs)
+
+
+def test_draft_kv_pool_without_drafter_fails_before_the_engine_starts():
+    from vllm.config import CacheConfig, VllmConfig
+
+    with pytest.raises(ValueError, match="--draft-kv-pool needs a DFlash or DSpark"):
+        VllmConfig(cache_config=CacheConfig(draft_kv_pool=True))

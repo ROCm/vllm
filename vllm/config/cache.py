@@ -455,6 +455,26 @@ class CacheConfig:
     'native' (vLLM native CPU offloading), 'lmcache'.
     KV offloading is only activated when kv_offloading_size is set."""
 
+    draft_kv_split_heads: bool = False
+    """Give each KV head of a DFlash or DSpark drafter's sliding-window layers a
+    layer region of its own in the shared pool, so that a block holds as many
+    times more drafter tokens as a layer has KV heads. The drafter has fewer
+    layers than the target's KV cache groups, so its blocks are mostly padding
+    otherwise."""
+
+    draft_kv_pool: bool = False
+    """Give a DFlash or DSpark drafter's sliding-window KV its own block pool,
+    sized for the window each request keeps, instead of blocks of the shared
+    pool, which are as large as its widest group's. Needs the hybrid KV cache
+    manager. The pool holds a window tail for each of max_num_seqs requests,
+    the extra tails that prefill chunks in flight can back (bounded by
+    max_num_batched_tokens per step), and --max-num-inflight-kv-loads async
+    loads at their admission cap, so a KV consumer needs that cap."""
+
+    draft_kv_pool_cache_fraction: float = Field(default=4.0, ge=0, allow_inf_nan=False)
+    """Extra drafter pool blocks for prefix-cached drafter KV, as a fraction of
+    the window tails its running requests hold."""
+
     def compile_factors(self) -> CompileFactors:
         """WARNING: Whenever a new field is added to this config, add it to
         `ignored_factors` if it does not affect the computation graph.
@@ -471,6 +491,7 @@ class CacheConfig:
             "kv_cache_memory_bytes",
             "is_attention_free",
             "num_gpu_blocks_override",
+            "draft_kv_pool_cache_fraction",
             "enable_prefix_caching",
             "prefix_caching_hash_algo",
             "prefix_cache_retention_interval",
@@ -528,6 +549,18 @@ class CacheConfig:
             self.block_size = self.DEFAULT_BLOCK_SIZE
         else:
             self.user_specified_block_size = True
+        return self
+
+    @model_validator(mode="after")
+    def _validate_draft_kv_pool(self) -> "CacheConfig":
+        default = type(self).draft_kv_pool_cache_fraction
+        if not self.draft_kv_pool and self.draft_kv_pool_cache_fraction != default:
+            raise ValueError("--draft-kv-pool-cache-fraction needs --draft-kv-pool.")
+        if self.draft_kv_pool and self.draft_kv_split_heads:
+            raise ValueError(
+                "--draft-kv-split-heads lays drafter blocks out in the shared pool; "
+                "drop it with --draft-kv-pool."
+            )
         return self
 
     @model_validator(mode="after")

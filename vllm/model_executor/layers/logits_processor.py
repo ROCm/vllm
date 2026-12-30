@@ -53,6 +53,20 @@ def _topk(scores: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
     return impl(scores, k, sorted=True, deterministic=True)
 
 
+def _bf16_head_fp32(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    if current_platform.is_rocm() and x.dtype == weight.dtype == torch.bfloat16:
+        from vllm.model_executor.layers.utils import use_aiter_triton_gemm
+        from vllm.platforms.rocm import on_gfx1250
+
+        if on_gfx1250() and use_aiter_triton_gemm(
+            x.shape[0], weight.shape[0], weight.shape[1], x.dtype
+        ):
+            from aiter.ops.triton.gemm.basic.gemm_a16w16 import gemm_a16w16
+
+            return gemm_a16w16(x, weight, dtype=torch.float32)
+    return torch.mm(x, weight.t(), out_dtype=torch.float32)
+
+
 # --8<-- [start:logits_processor]
 @PluggableLayer.register("logits_processor")
 class LogitsProcessor(PluggableLayer):
@@ -171,7 +185,7 @@ class LogitsProcessor(PluggableLayer):
             # implemented for CUDA, ROCm (via the non-Lt GEMM path) and XPU;
             # other platforms fall back to the cast path below.
             flat = hidden_states.reshape(-1, hidden_states.shape[-1])
-            logits = torch.mm(flat, lm_head.weight.t(), out_dtype=self.head_dtype)
+            logits = _bf16_head_fp32(flat, lm_head.weight)
             if embedding_bias is not None:
                 logits = logits + embedding_bias.to(self.head_dtype)
             return logits.reshape(*hidden_states.shape[:-1], -1)

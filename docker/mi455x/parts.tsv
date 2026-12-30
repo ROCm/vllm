@@ -1,0 +1,18 @@
+# kind (want, fail, warn), times at least, pattern in the log, what it means
+want	1	Expert weights by die: 63 layers near, 0 not	expert weights laid out by die
+want	1	Ergo shared expert: MXFP8 weights, quantized at load	shared expert in MXFP8
+want	1	Ergo boundaries: one-hop exchange up to \d+ rows	exchange between GPUs, decode steps
+want	1	Ergo prefill exchange serves	exchange between GPUs, prefill steps
+want	1	Ergo experts: top-8, tables and up in one launch to \d+ rows	routing and experts
+want	1	Ergo experts: top-8 and tables in one launch from \d+ rows	routing and experts, larger decode steps
+want	1	Ergo prompts: routes sorted in one launch at \d+ to \d+ rows	routing, prefill steps
+want	1	Experts' down for prompts: workgroups stay on their unit	experts, prefill steps
+want	1	Ergo prefill exchange: codes, and owners choose the experts	exchange in MXFP8, prefill steps
+want	1	Ergo decode attention: window_attention_gfx1250	attention, window layers
+want	1	Ergo decode attention: global_attention_gfx1250	attention, whole-context layers
+want	1	Ergo tail, check on vocabulary shards: on	check of drafted tokens
+want	1	Ergo tail, draft blocks: on	draft layers
+want	1	Ergo tail, Markov rounds in one launch: on	draft tokens
+want	1	Ergo last layer on the rows that are read: on	last layer on the rows that are read
+fail	0	Ergo tail, check on vocabulary shards: (?!on)|check: stock path \(rejection method	check of drafted tokens by the stock code
+fail	0	Traceback \(most recent call last\)|HSA_STATUS_ERROR|hipError	errors

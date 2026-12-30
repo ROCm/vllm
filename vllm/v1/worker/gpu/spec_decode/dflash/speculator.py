@@ -226,11 +226,11 @@ class DFlashSpeculator(DraftModelSpeculator):
         states, publish the context anchor and store the context K/V."""
         num_context = self._num_graph_context_tokens(num_reqs)
         if self._aux_staging is not None:
-            self.hidden_states[:num_context].copy_(
-                self.model.combine_hidden_states(
-                    self._aux_staging[:num_context].to(self.dtype)
-                )
+            hidden_states = self.model.combine_hidden_states(
+                self._aux_staging[:num_context].to(self.dtype)
             )
+            if hidden_states.data_ptr() != self.hidden_states.data_ptr():
+                self.hidden_states[:num_context].copy_(hidden_states)
         self.prepare_context_anchor(
             num_reqs, self.target_input_buffers.query_start_loc, self._num_rejected
         )
@@ -269,6 +269,20 @@ class DFlashSpeculator(DraftModelSpeculator):
         else:
             # Prefill context beyond the graph's rows is stored before replay.
             self._precompute_context_kv(num_context, num_target_tokens)
+        prepare = getattr(self.model, "before_context_replay", None)
+        if prepare is not None and self._aux_staging is not None:
+            staged = self._is_staged(aux_hidden_states)
+            prepare(input_batch, self._aux_staging[:num_context], staged)
+
+    def _is_staged(self, aux_hidden_states: list[torch.Tensor] | None) -> bool:
+        staging = self._aux_staging
+        if staging is None or not aux_hidden_states:
+            return False
+        first = aux_hidden_states[0]
+        return (first.data_ptr(), first.stride()) == (
+            staging.data_ptr(),
+            staging.stride(),
+        )
 
     def load_draft_model(
         self,
@@ -482,11 +496,12 @@ class DFlashSpeculator(DraftModelSpeculator):
         if num_graph_tokens and self._aux_staging is not None:
             assert aux_hidden_states
             start = min(num_tokens, num_graph_tokens)
-            torch.cat(
-                [h[:start] for h in aux_hidden_states],
-                dim=-1,
-                out=self._aux_staging[:start],
-            )
+            if not self._is_staged(aux_hidden_states):
+                torch.cat(
+                    [h[:start] for h in aux_hidden_states],
+                    dim=-1,
+                    out=self._aux_staging[:start],
+                )
         if start == num_tokens:
             return
         if aux_hidden_states:

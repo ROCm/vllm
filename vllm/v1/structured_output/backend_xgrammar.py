@@ -136,7 +136,7 @@ class XgrammarBackend(StructuredOutputBackend):
         # but also specify a list of separators after which
         # xgrammar must not insert spaces.
         # This is a requirement of xgrammar's API, so we must comply with it.
-        separators = (",", ":") if self.disable_any_whitespace else None
+        separators = (", ", ": ") if self.disable_any_whitespace else None
         if request_type == StructuredOutputOptions.JSON:
             ctx = self.compiler.compile_json_schema(
                 grammar_spec,

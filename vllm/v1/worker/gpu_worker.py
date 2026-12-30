@@ -345,7 +345,23 @@ class Worker(WorkerBase):
             )
         return set(storage.values()) - preserved
 
+    def _check_weights_can_return(self, model: nn.Module) -> None:
+        from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
+
+        for root in (model, self.get_draft_model()):
+            for module in root.modules() if root is not None else ():
+                if isinstance(module, WeightReloadValidator):
+                    module.validate_weight_reload()
+
     def sleep(self, level: int = 1) -> None:
+        discardable = (
+            self._discardable_parameters(self.model_runner.model)
+            if level == 2
+            else set()
+        )
+        if discardable:
+            self._check_weights_can_return(self.model_runner.model)
+
         aux_connector = getattr(self.model_runner, "aux_output_connector", None)
         if aux_connector is not None:
             aux_connector.flush()
@@ -355,12 +371,6 @@ class Worker(WorkerBase):
 
         torch.accelerator.synchronize()
         free_bytes_before_sleep = torch.accelerator.get_memory_info()[0]
-        # Level 2 keeps everything the weight update doesn't rewrite.
-        discardable = (
-            self._discardable_parameters(self.model_runner.model)
-            if level == 2
-            else set()
-        )
 
         if has_kv_transfer_group():
             get_kv_transfer_group().unregister_kv_caches()

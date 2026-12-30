@@ -3,7 +3,12 @@
 
 import torch
 
-from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
+from vllm.distributed import (
+    get_tensor_model_parallel_rank,
+    get_tensor_model_parallel_world_size,
+    get_tp_group,
+    tensor_model_parallel_all_reduce,
+)
 from vllm.models.common.ops.sequence_parallel import sp_reduce_scatter
 
 
@@ -29,3 +34,11 @@ def sp_reduce_scatter_fp32(x: torch.Tensor) -> torch.Tensor:
             aiter.custom_reduce_scatter(padded, out, dim=0)
             return out
     return sp_reduce_scatter(x.float()).to(x.dtype)
+
+
+def sp_select_rows(x: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
+    """Rows `rows` of the whole stream on every rank, from each rank's `sp_shard` rows `x`."""
+    local = rows - get_tensor_model_parallel_rank() * x.shape[0]
+    mine = (local >= 0) & (local < x.shape[0])
+    picked = x[local.clamp(0, x.shape[0] - 1)]
+    return tensor_model_parallel_all_reduce(picked.masked_fill_(~mine[:, None], 0))

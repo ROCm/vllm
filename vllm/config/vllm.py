@@ -987,6 +987,8 @@ class VllmConfig:
     def _maybe_enable_breakable_cudagraph(self) -> bool:
         if "VLLM_USE_BREAKABLE_CUDAGRAPH" in os.environ:
             enabled = envs.VLLM_USE_BREAKABLE_CUDAGRAPH
+        elif self.compilation_config.use_breakable_cudagraph:
+            return True
         elif self._uses_breakable_cudagraph_by_default():
             enabled = True
             logger.info_once(
@@ -2688,6 +2690,8 @@ class VllmConfig:
                 "support HMA."
             )
 
+        self.validate_draft_kv_pool()
+
         if self.compilation_config.debug_dump_path:
             self.compilation_config.debug_dump_path = (
                 self.compilation_config.debug_dump_path.absolute().expanduser()
@@ -3697,6 +3701,12 @@ class VllmConfig:
             unsupported = (
                 "kv_cache_host_pinned backs its KV cache with registered host memory"
             )
+        elif cache_config.draft_kv_pool and self.kv_transfer_config is not None:
+            unsupported = (
+                "with --draft-kv-pool, a KV connector expects the drafter's pool "
+                "in the shared pool's allocation, which the extensible KV cache "
+                "keeps apart"
+            )
         elif self.parallel_config.enable_elastic_ep:
             unsupported = (
                 "elastic EP scale-up skips warmup and reuses the profiled KV "
@@ -3795,6 +3805,36 @@ class VllmConfig:
             raise ValueError(
                 "Adaptive verification is not currently compatible "
                 "with pipeline parallelism"
+            )
+
+    def validate_draft_kv_pool(self) -> None:
+        if not self.cache_config.draft_kv_pool:
+            return
+        spec_config = self.speculative_config
+        if spec_config is None or spec_config.method not in ("dflash", "dspark"):
+            raise ValueError("--draft-kv-pool needs a DFlash or DSpark drafter.")
+        if self.scheduler_config.disable_hybrid_kv_cache_manager:
+            raise ValueError(
+                "--draft-kv-pool needs the hybrid KV cache manager; drop "
+                "--disable-hybrid-kv-cache-manager."
+            )
+        if self.attention_config.hisparse_config is not None:
+            raise NotImplementedError("--draft-kv-pool does not support HiSparse.")
+        kv_transfer_config = self.kv_transfer_config
+        if kv_transfer_config is None:
+            return
+        if kv_transfer_config.kv_connector != "NixlConnector":
+            raise NotImplementedError(
+                "--draft-kv-pool supports NixlConnector as its only KV connector."
+            )
+        if (
+            kv_transfer_config.is_kv_consumer
+            and self.scheduler_config.max_num_inflight_kv_loads is None
+        ):
+            raise ValueError(
+                "--draft-kv-pool with a KV consumer needs "
+                "--max-num-inflight-kv-loads: the pool holds that many async loads "
+                "beyond max_num_seqs."
             )
 
     def _validate_kv_checksum(self) -> None:

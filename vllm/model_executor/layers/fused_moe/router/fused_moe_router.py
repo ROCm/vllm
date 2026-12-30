@@ -23,6 +23,7 @@ class FusedMoERouter(PluggableLayer, ABC):
         # bias for image sentinel tokens; attached by model code when present.
         self.bias_vl: torch.Tensor | None = None
         self.image_sentinel_lo: int = 0
+        self.selected: tuple[torch.Tensor, torch.Tensor] | None = None
 
     @abstractmethod
     def set_capture_fn(
@@ -90,12 +91,17 @@ class FusedMoERouter(PluggableLayer, ABC):
             plain MoE implementations without redundant experts.
 
         """
-        topk_weights, topk_ids = self._select_experts(
-            hidden_states,
-            router_logits,
-            topk_indices_dtype=topk_indices_dtype,
-            input_ids=input_ids,
-        )
+        if self.selected is not None:
+            (topk_weights, topk_ids), self.selected = self.selected, None
+            if topk_ids.shape[0] != hidden_states.shape[0]:
+                raise ValueError("the experts were selected for another step")
+        else:
+            topk_weights, topk_ids = self._select_experts(
+                hidden_states,
+                router_logits,
+                topk_indices_dtype=topk_indices_dtype,
+                input_ids=input_ids,
+            )
         # MoE kernels read routing tensors as dense buffers and ignore strides
         if not (topk_weights.is_contiguous() and topk_ids.is_contiguous()):
             raise ValueError(

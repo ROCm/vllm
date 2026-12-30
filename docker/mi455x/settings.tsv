@@ -1,0 +1,7 @@
+# sessions	max_num_seqs	max_num_batched_tokens	prefill_schedule_interval	draft_kv_split_heads	rccl_channels	prefix_cache_retention_interval	more_weights	draft_kv_pool_cache_fraction
+1	16	16384	24	off	-	-	-	-
+4	16	16384	24	off	-	-	-	-
+8	16	16384	32	off	-	-	-	-
+16	24	16384	24	on	-	-	-	-
+32	24	16384	24	on	-	-	-	-
+64	64	8192	8	off	8	131072	-	3.4

@@ -158,6 +158,7 @@ def fused_topk_bias(
     routed_scaling_factor: float = 1.0,
     bias_vl: torch.Tensor | None = None,
     image_sentinel_lo: int = 0,
+    skip_padding: bool = False,
 ):
     if (
         input_tokens is not None
@@ -285,6 +286,18 @@ def fused_topk_bias(
                 dtype=torch.int32 if indices_type is None else indices_type,
                 device=hidden_states.device,
             )
+            if skip_padding and torch.cuda.is_current_stream_capturing():
+                from . import rocm_sigmoid_bias_flat_topk as flat
+
+                groups = (num_expert_group, num_expert_group)
+                args = (gating_output, e_score_correction_bias, topk_weights, topk_ids)
+                padding = flat.graph_padding(M)
+                most = flat.MAX_TOKENS_SKIP_PADDING
+                if flat.can_use_sigmoid_bias_flat_topk(*args, *groups, most):
+                    flat.sigmoid_bias_flat_topk(
+                        *args, renormalize, routed_scaling_factor, padding=padding
+                    )
+                    return topk_weights, topk_ids
             rocm_aiter_ops.biased_grouped_topk(
                 gating_output,
                 e_score_correction_bias,
@@ -293,9 +306,8 @@ def fused_topk_bias(
                 num_expert_group=num_expert_group,
                 topk_group=num_expert_group,
                 need_renorm=renormalize,
+                routed_scaling_factor=routed_scaling_factor,
             )
-            if routed_scaling_factor != 1.0:
-                topk_weights *= routed_scaling_factor
             return topk_weights, topk_ids
 
     if (
@@ -429,6 +441,8 @@ def fused_topk_bias(
 class FusedTopKBiasRouter(BaseRouter):
     """Router using fused top-k with e_score_correction_bias."""
 
+    skip_padding = False
+
     def __init__(
         self,
         top_k: int,
@@ -505,6 +519,7 @@ class FusedTopKBiasRouter(BaseRouter):
             routed_scaling_factor=self.routed_scaling_factor,
             bias_vl=self.bias_vl.data if self.bias_vl is not None else None,
             image_sentinel_lo=self.image_sentinel_lo,
+            skip_padding=self.skip_padding,
         )
 
         if self.num_fused_shared_experts > 0:

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import math
 import mmap
 from dataclasses import replace
 from types import SimpleNamespace
@@ -36,6 +37,7 @@ from vllm.config import (
 )
 from vllm.config.attention import HiSparseConfig
 from vllm.platforms import current_platform
+from vllm.utils.math_utils import cdiv
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.v1.core.kv_cache_planning import (
     DefaultKVCacheConfigBuilder,
@@ -2437,6 +2439,420 @@ def test_dflash_drafter_sliding_window_layers_back_only_their_tail(
     assert params.num_speculative_tokens == 3
     assert params.max_in_flight_steps == config.max_concurrent_batches
     assert params.num_lookahead_tokens == num_lookahead_tokens
+
+
+def _split_heads_plan(num_kv_heads=2, num_target_layers=4, layout="LBNHC"):
+    config = VllmConfig(model_config=ModelConfig(max_model_len=1024))
+    config.cache_config.kv_cache_layout = layout
+    config.cache_config.draft_kv_split_heads = True
+    spec = new_kv_cache_spec(num_kv_heads=num_kv_heads)
+    draft = replace(
+        DFlashSlidingWindowManager.layer_config(
+            spec, sliding_window=64, num_speculative_tokens=3
+        ),
+        is_draft=True,
+    )
+    full = FullAttentionManager.layer_config(
+        new_kv_cache_spec(block_size=32, num_kv_heads=num_kv_heads, head_size=32)
+    )
+    layers = {f"layers.{i}": full for i in range(num_target_layers)}
+    layers |= {"draft.0": draft, "draft.1": draft}
+    (plan,) = get_kv_cache_configs(config, [layers], [2**22])
+    return plan, config.cache_config.get_resolved_kv_cache_layout()
+
+
+@pytest.mark.parametrize("granule", [None, 1 << 16])
+def test_draft_kv_split_heads_doubles_the_tokens_of_a_draft_block(granule):
+    from vllm.v1.worker.extensible_kv_cache import pad_kv_cache_segments
+    from vllm.v1.worker.utils import allocate_kv_cache
+
+    plan, layout = _split_heads_plan()
+    target, draft = plan.kv_cache_groups
+    assert (target.block_size, draft.block_size) == (32, 32)
+    assert draft.page_size_bytes == target.page_size_bytes
+    if granule is not None:
+        plan = pad_kv_cache_segments(plan, layout, granule)
+    views = allocate_kv_cache(plan, torch.device("cpu"), layout)
+
+    drafts = [views[name].flatten(2) for name in draft.layer_names]
+    count = torch.arange(drafts[0].numel(), dtype=drafts[0].dtype)
+    for i, view in enumerate(drafts):
+        assert view.shape[:2] == (plan.num_blocks, 2)
+        view.copy_((count + i * count.numel()).view(view.shape))
+    for i, view in enumerate(drafts):
+        assert torch.equal(view.reshape(-1), count + i * count.numel())
+
+    for view in drafts:
+        view.zero_()
+    drafts[1][3].fill_(1.0)
+    for name in target.layer_names:
+        touched = views[name].flatten(1).any(dim=1).nonzero().flatten().tolist()
+        assert touched in ([], [3])
+    assert any(views[name][3].any() for name in target.layer_names)
+
+
+@pytest.mark.parametrize(
+    "plan",
+    [dict(num_kv_heads=1), dict(num_target_layers=3), dict(layout="BLHNC")],
+    ids=["one_head", "too_few_regions", "block_outermost"],
+)
+def test_draft_kv_split_heads_refuses_what_does_not_fit(plan):
+    with pytest.raises(ValueError, match="--draft-kv-split-heads"):
+        _split_heads_plan(**plan)
+
+
+def _draft_kv_pool_config(method="dspark") -> VllmConfig:
+    config = VllmConfig(
+        model_config=ModelConfig(max_model_len=1024),
+        scheduler_config=SchedulerConfig(
+            max_num_seqs=8,
+            max_num_batched_tokens=256,
+            max_model_len=1024,
+            is_encoder_decoder=False,
+        ),
+    )
+    config.cache_config.draft_kv_pool = True
+    config.cache_config.kv_cache_layout = "BLHNC"
+    config.cache_config.enable_extensible_kv_cache = False
+    config.speculative_config = fake_speculative_config(
+        method=method,
+        num_speculative_tokens=3,
+        draft_model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(), architectures=[]
+        ),
+        use_eagle=lambda: True,
+        use_dflash=lambda: method == "dflash",
+        use_dspark=lambda: method == "dspark",
+        use_multi_module_mtp=lambda: False,
+        parallel_drafting=False,
+    )
+    return config
+
+
+def _draft_kv_pool_layers() -> dict[str, KVCacheLayerConfig]:
+    draft = replace(
+        DFlashSlidingWindowManager.layer_config(
+            new_kv_cache_spec(), sliding_window=64, num_speculative_tokens=3
+        ),
+        is_draft=True,
+    )
+    return {
+        "layers.0": new_kv_cache_layer(),
+        "layers.1": new_sliding_window_layer(sliding_window=64),
+        "layers.2": new_kv_cache_layer(),
+        "draft.0": draft,
+        "draft.1": draft,
+    }
+
+
+def _expected_draft_pool_blocks(config: VllmConfig, draft_group) -> int:
+    scheduler_config = config.scheduler_config
+    seqs = scheduler_config.max_num_seqs
+    loads = scheduler_config.max_num_inflight_kv_loads or 0
+    cap = draft_group.max_allocated_blocks_per_request(config)
+    tail = DFlashSlidingWindowManager.tail_blocks(
+        draft_group.manager_config, draft_group.block_size
+    )
+    in_flight = config.max_concurrent_batches * (
+        cdiv(scheduler_config.max_num_batched_tokens, draft_group.block_size) + 2 * seqs
+    )
+    running = min(seqs * tail + in_flight + cap - tail, seqs * cap)
+    cached = math.ceil(seqs * tail * config.cache_config.draft_kv_pool_cache_fraction)
+    return 1 + running + loads * cap + cached
+
+
+@pytest.mark.parametrize("max_loads", [None, 4])
+def test_draft_kv_pool_places_the_drafter_after_the_shared_pool(max_loads):
+    config = _draft_kv_pool_config()
+    config.scheduler_config.max_num_inflight_kv_loads = max_loads
+    (kv_cache_config,) = get_kv_cache_configs(
+        config, [_draft_kv_pool_layers()], [2**30]
+    )
+
+    *shared_groups, draft_group = kv_cache_config.kv_cache_groups
+    assert draft_group.layer_names == ["draft.0", "draft.1"]
+    assert draft_group.pool_id == 1
+    assert draft_group.manager_cls is DFlashSlidingWindowManager
+    assert not any(group.pool_id for group in shared_groups)
+
+    num_pool_blocks = _expected_draft_pool_blocks(config, draft_group)
+    assert kv_cache_config.private_pool_num_blocks == {1: num_pool_blocks}
+
+    shared_bytes_per_block = kv_cache_planning._pool_bytes_per_block(
+        config, kv_cache_config.kv_cache_groups
+    )
+    pool_bytes_per_block = draft_group.page_size_bytes
+    shared_bytes = kv_cache_config.num_blocks * shared_bytes_per_block
+    pool_bytes = num_pool_blocks * pool_bytes_per_block
+    assert kv_cache_config.num_blocks == (2**30 - pool_bytes) // shared_bytes_per_block
+    assert {t.size for t in kv_cache_config.kv_cache_tensors} == {
+        shared_bytes + pool_bytes
+    }
+    (pool_tensor,) = [t for t in kv_cache_config.kv_cache_tensors if t.pool_id]
+    assert pool_tensor.layers == ["draft.0", "draft.1"]
+    assert pool_tensor.offset == shared_bytes
+    assert pool_tensor.block_stride == pool_bytes_per_block
+
+
+def test_draft_kv_pool_tail_is_the_window_plus_in_flight_drafts():
+    config = _draft_kv_pool_config()
+    (kv_cache_config,) = get_kv_cache_configs(
+        config, [_draft_kv_pool_layers()], [2**30]
+    )
+    *_, draft_group = kv_cache_config.kv_cache_groups
+    params = draft_group.manager_config.params
+    assert isinstance(params, DFlashSlidingWindowManager.Params)
+    tail = DFlashSlidingWindowManager.tail_blocks(
+        draft_group.manager_config, draft_group.block_size
+    )
+    tail_tokens = 64 + 3 * params.max_in_flight_steps
+    expected_tail = (
+        cdiv(
+            tail_tokens + params.extra_retained_tokens + params.num_lookahead_tokens,
+            draft_group.block_size,
+        )
+        + 1
+    )
+    assert tail == expected_tail
+    assert (
+        draft_group.max_allocated_blocks_per_request(config)
+        <= (params.max_in_flight_steps + 1) * tail
+    )
+
+
+def test_draft_kv_pool_is_sized_for_in_flight_tails_not_every_cap():
+    config = _draft_kv_pool_config()
+    config.scheduler_config.max_num_seqs = 64
+    config.cache_config.draft_kv_pool_cache_fraction = 0
+    (kv_cache_config,) = get_kv_cache_configs(
+        config, [_draft_kv_pool_layers()], [2**30]
+    )
+    *_, draft_group = kv_cache_config.kv_cache_groups
+    cap = draft_group.max_allocated_blocks_per_request(config)
+    every_cap = 1 + 64 * cap
+    num_pool_blocks = kv_cache_config.private_pool_num_blocks[1]
+    assert num_pool_blocks == _expected_draft_pool_blocks(config, draft_group)
+    assert num_pool_blocks < every_cap
+
+
+def test_draft_kv_pool_never_exceeds_every_request_at_its_cap():
+    config = _draft_kv_pool_config()
+    config.scheduler_config.max_num_seqs = 1
+    (kv_cache_config,) = get_kv_cache_configs(
+        config, [_draft_kv_pool_layers()], [2**30]
+    )
+    *_, draft_group = kv_cache_config.kv_cache_groups
+    cap = draft_group.max_allocated_blocks_per_request(config)
+    tail = DFlashSlidingWindowManager.tail_blocks(
+        draft_group.manager_config, draft_group.block_size
+    )
+    assert kv_cache_config.private_pool_num_blocks == {
+        1: 1 + cap + math.ceil(tail * config.cache_config.draft_kv_pool_cache_fraction)
+    }
+
+
+def test_draft_kv_pool_sizes_agree_across_pp_stages():
+    config = _draft_kv_pool_config()
+    config.parallel_config.pipeline_parallel_size = 2
+    layers = _draft_kv_pool_layers()
+    stages = [
+        {name: layers[name] for name in ("layers.0", "layers.1")},
+        {name: layers[name] for name in ("layers.2", "draft.0", "draft.1")},
+    ]
+    scheduler_config, (first, last) = plan_kv_cache(config, stages, [2**30, 2**30])
+
+    assert first.private_pool_num_blocks == last.private_pool_num_blocks
+    assert scheduler_config.private_pool_num_blocks == last.private_pool_num_blocks
+    assert first.num_blocks == last.num_blocks
+    assert not any(t.pool_id for t in first.kv_cache_tensors)
+    assert any(t.pool_id for t in last.kv_cache_tensors)
+    assert scheduler_config.kv_cache_groups[-1].pool_id == 1
+
+
+def test_draft_kv_pool_has_its_own_allocation_under_extensible_kv_cache():
+    from vllm.v1.worker.worker_base import CompilationTimes
+
+    config = _draft_kv_pool_config()
+    config.cache_config.enable_extensible_kv_cache = True
+    scheduler_config, (kv_cache_config,) = plan_kv_cache(
+        config, [_draft_kv_pool_layers()], [2**30]
+    )
+
+    assert kv_cache_config.separate_pool_backings
+    shared = [t for t in kv_cache_config.kv_cache_tensors if not t.pool_id]
+    (pool_tensor,) = [t for t in kv_cache_config.kv_cache_tensors if t.pool_id]
+    *_, draft_group = kv_cache_config.kv_cache_groups
+    pool_bytes = (
+        kv_cache_config.private_pool_num_blocks[1] * draft_group.page_size_bytes
+    )
+    shared_bytes = kv_cache_config.num_blocks * kv_cache_planning._pool_bytes_per_block(
+        config, kv_cache_config.kv_cache_groups
+    )
+    assert {t.size for t in shared} == {shared_bytes}
+    assert pool_tensor.offset == 0
+    assert pool_tensor.size == pool_bytes
+    assert kv_cache_config.backing_of(pool_tensor) == 1
+    assert kv_cache_config.num_blocks == (2**30 - pool_bytes) // (
+        shared_bytes // kv_cache_config.num_blocks
+    )
+
+    pool_num_blocks = dict(scheduler_config.private_pool_num_blocks)
+    num_blocks = scheduler_config.num_blocks // 2
+    kv_cache_planning.finalize_extensible_kv_cache(
+        config, scheduler_config, [CompilationTimes(0.0, 0.0, num_kv_blocks=num_blocks)]
+    )
+    assert scheduler_config.num_blocks == num_blocks
+    assert scheduler_config.private_pool_num_blocks == pool_num_blocks
+
+
+def test_draft_kv_pool_allocates_its_own_backing_under_extensible_kv_cache():
+    from vllm.v1.worker.utils import allocate_kv_cache
+
+    config = _draft_kv_pool_config()
+    config.cache_config.enable_extensible_kv_cache = True
+    (kv_cache_config,) = get_kv_cache_configs(
+        config, [_draft_kv_pool_layers()], [2**28]
+    )
+    shared_size = next(
+        t.size for t in kv_cache_config.kv_cache_tensors if not t.pool_id
+    )
+    requested: list[int] = []
+
+    def allocate(size: int) -> torch.Tensor:
+        requested.append(size)
+        return torch.zeros(size, dtype=torch.int8)
+
+    kv_caches = allocate_kv_cache(
+        kv_cache_config,
+        torch.device("cpu"),
+        config.cache_config.get_resolved_kv_cache_layout(),
+        allocate=allocate,
+    )
+    assert requested == [shared_size]
+    shared_storage = kv_caches["layers.0"].untyped_storage()
+    pool_storage = kv_caches["draft.0"].untyped_storage()
+    assert pool_storage.data_ptr() != shared_storage.data_ptr()
+    assert pool_storage.nbytes() == next(
+        t.size for t in kv_cache_config.kv_cache_tensors if t.pool_id
+    )
+    assert kv_caches["draft.0"].untyped_storage().data_ptr() == (
+        kv_caches["draft.1"].untyped_storage().data_ptr()
+    )
+
+
+def test_pad_kv_cache_segments_leaves_a_separate_pool_alone():
+    from vllm.v1.worker.extensible_kv_cache import pad_kv_cache_segments
+
+    config = _draft_kv_pool_config()
+    config.cache_config.kv_cache_layout = "LBHNC"
+    config.cache_config.enable_extensible_kv_cache = True
+    (kv_cache_config,) = get_kv_cache_configs(
+        config, [_draft_kv_pool_layers()], [2**28]
+    )
+    layout = config.cache_config.get_resolved_kv_cache_layout()
+    assert not layout.is_block_outermost
+    granule = 1 << 16
+    padded = pad_kv_cache_segments(kv_cache_config, layout, granule)
+
+    pool_before = [t for t in kv_cache_config.kv_cache_tensors if t.pool_id]
+    pool_after = [t for t in padded.kv_cache_tensors if t.pool_id]
+    assert pool_after == pool_before
+    shared_after = [t for t in padded.kv_cache_tensors if not t.pool_id]
+    assert all(t.offset % granule == 0 for t in shared_after)
+    assert len({t.size for t in shared_after}) == 1
+
+
+@pytest.mark.parametrize("extensible", [False, True])
+def test_draft_kv_pool_profiling_cache_holds_the_drafter_in_its_pool(extensible):
+    config = _draft_kv_pool_config()
+    config.cache_config.enable_extensible_kv_cache = extensible
+    builder = kv_cache_planning.get_kv_cache_config_builder(config)
+    minimal = kv_cache_planning.get_profiling_kv_cache_config(
+        builder, config, _draft_kv_pool_layers(), num_blocks=4
+    )
+    *shared_groups, draft_group = minimal.kv_cache_groups
+    assert draft_group.pool_id == 1
+    assert draft_group.layer_names == ["draft.0", "draft.1"]
+    assert not any(
+        name.startswith("draft") for g in shared_groups for name in g.layer_names
+    )
+    assert minimal.num_blocks == 4
+    assert minimal.private_pool_num_blocks == {1: 4}
+    assert minimal.separate_pool_backings is extensible
+
+    layers = _draft_kv_pool_layers()
+    first_stage = {name: layers[name] for name in ("layers.0", "layers.1")}
+    minimal = kv_cache_planning.get_profiling_kv_cache_config(
+        builder, config, first_stage, num_blocks=4
+    )
+    assert not minimal.private_pool_num_blocks
+    assert not any(g.pool_id for g in minimal.kv_cache_groups)
+
+
+@pytest.mark.parametrize("auto_fit", [False, True])
+def test_too_little_memory_beside_the_draft_kv_pool_names_the_pool(auto_fit):
+    config = _draft_kv_pool_config()
+    config.cache_config.draft_kv_pool_cache_fraction = 3.4
+    if auto_fit:
+        config.model_config.original_max_model_len = -1
+    with pytest.raises(ValueError, match=r"--draft-kv-pool takes .* GiB") as error:
+        get_kv_cache_configs(config, [_draft_kv_pool_layers()], [2**20])
+    assert "--draft-kv-pool-cache-fraction (3.4)" in str(error.value)
+    assert "--max-num-seqs (8)" in str(error.value)
+
+    config.cache_config.draft_kv_pool = False
+    with pytest.raises(ValueError) as error:
+        get_kv_cache_configs(config, [_draft_kv_pool_layers()], [2**14])
+    assert "draft-kv-pool" not in str(error.value)
+
+
+@pytest.mark.parametrize("draft_kv_pool", [True, False])
+def test_auto_fit_warns_with_the_draft_kv_pools_share(monkeypatch, draft_kv_pool):
+    config = _draft_kv_pool_config()
+    config.cache_config.draft_kv_pool = draft_kv_pool
+    config.model_config.original_max_model_len = -1
+    config.model_config.max_model_len = config.scheduler_config.max_model_len = 65536
+    layers = [_draft_kv_pool_layers()]
+    pool_bytes = kv_cache_planning._private_pool_bytes(
+        config, kv_cache_planning.get_global_kv_cache_groups(config, layers)
+    )
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        kv_cache_planning.logger,
+        "warning",
+        lambda msg, *args: warnings.append(msg % args),
+    )
+    get_kv_cache_configs(config, layers, [pool_bytes + 2 * 2**20 * 64])
+    assert 8192 <= config.model_config.max_model_len < 65536
+    assert [("--draft-kv-pool takes" in w) for w in warnings] == [True] * draft_kv_pool
+
+
+@pytest.mark.parametrize(
+    ("method", "disable_hma", "connector", "error"),
+    [
+        ("eagle", False, None, ValueError),
+        ("dspark", True, None, ValueError),
+        ("dspark", False, "OffloadingConnector", NotImplementedError),
+        ("dspark", False, "NixlConnector", ValueError),
+    ],
+    ids=[
+        "eagle",
+        "no_hybrid_manager",
+        "offloading_connector",
+        "nixl_consumer_without_inflight_load_cap",
+    ],
+)
+def test_draft_kv_pool_refuses_unsupported_configs(
+    method, disable_hma, connector, error
+):
+    config = _draft_kv_pool_config(method)
+    config.scheduler_config.disable_hybrid_kv_cache_manager = disable_hma
+    if connector is not None:
+        config.kv_transfer_config = SimpleNamespace(
+            kv_connector=connector, is_kv_consumer=True
+        )
+    with pytest.raises(error, match="--draft-kv-pool"):
+        get_kv_cache_configs(config, [_draft_kv_pool_layers()], [2**30])
 
 
 _GQA_SPEC = AttentionSpec(
