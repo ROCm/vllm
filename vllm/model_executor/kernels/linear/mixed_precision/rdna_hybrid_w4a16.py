@@ -784,6 +784,15 @@ def _rdna_hybrid_w4a16_apply_impl(
         with _profile_scope(f"hybrid_dequant_w4a16 {M}x{N}x{K}"):
             return rocm_unquantized_gemm_impl(x_2d, w_dequant, bias)
 
+    # Decode-sized group-32 batches: the skinny kernel below clamps BLOCK_K to
+    # the group size, so use a kernel that reads several groups per K tile.
+    if _on_gfx12x():
+        from .w4a16_dec import w4a16_dec_dispatch, w4a16_dec_supported
+
+        if w4a16_dec_supported(x_2d, w_q, group_size, w_zp is not None, bias):
+            with _profile_scope(f"hybrid_dec_w4a16 {M}x{N}x{K} g={group_size}"):
+                return w4a16_dec_dispatch(x_2d, w_q, w_s, group_size)
+
     with _profile_scope(f"hybrid_triton_w4a16 {M}x{N}x{K} g={group_size} {symmetry}"):
         output = triton_w4a16_skinny_fmt_gemm(
             a=_pad_activation_rows(x_2d),

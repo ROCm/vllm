@@ -977,7 +977,46 @@ def invoke_fused_moe_wna16_triton_kernel(
     if use_td:
         set_triton_allocator(A.device)
 
-    fused_moe_kernel_gptq_awq[grid](
+    # Packed dequantization, enabled per batch size by the tuned config.
+    moe_kernel = fused_moe_kernel_gptq_awq
+    if config.pop("PACKED_DEQUANT", 0):
+        from vllm.platforms.rocm import on_gfx12x
+
+        if (
+            on_gfx12x()
+            and B_zp is None
+            and use_int4_w4a16
+            and not use_td
+            and block_shape[1] == 32
+            and compute_type == tl.bfloat16
+            and A.size(1) % config["BLOCK_SIZE_K"] == 0
+            and config["BLOCK_SIZE_K"] % 32 == 0
+        ):
+            from vllm.model_executor.layers.fused_moe.moe_wna16_packed import (
+                fused_moe_kernel_gptq_awq_packed,
+            )
+
+            moe_kernel = fused_moe_kernel_gptq_awq_packed
+        else:
+            # This entry's tiles are tuned for the packed kernel and are many
+            # times slower on the stock one, so use the untuned tiles.
+            del config["BLOCK_SIZE_N"], config["BLOCK_SIZE_K"]
+            config.pop("waves_per_eu", None)
+            config.update(
+                get_moe_wna16_block_config(
+                    config=config,
+                    use_moe_wna16_cuda=False,
+                    num_valid_tokens=num_tokens,
+                    size_k=A.size(1),
+                    size_n=B.size(1),
+                    num_experts=B.size(1),
+                    group_size=block_shape[1],
+                    real_top_k=top_k,
+                    block_size_m=config["BLOCK_SIZE_M"],
+                )
+            )
+
+    moe_kernel[grid](
         A,
         B,
         C,
