@@ -176,6 +176,33 @@ def test_splitk_admission_preserves_decode_and_bounds_verification(
 
 
 @pytest.mark.parametrize(
+    "num_seqs,window_size,expect_3d",
+    [
+        (63, (1023, 0), True),
+        (64, (1023, 0), False),
+        (64, (-1, -1), True),
+    ],
+)
+def test_gfx1100_head256_sliding_window_2d_switch(
+    monkeypatch, num_seqs, window_size, expect_3d
+):
+    monkeypatch.setattr(attention, "is_batch_invariant", False)
+    monkeypatch.setattr(attention, "is_gfx1100", True)
+    monkeypatch.setattr(attention, "is_gfx1201", False)
+    # One KV head, so requests x KV heads equals num_seqs.
+    uses_splitk = _uses_splitk(
+        monkeypatch,
+        1,
+        _scratch(num_seqs),
+        num_seqs=num_seqs,
+        head_size=256,
+        window_size=window_size,
+        threshold=128,
+    )
+    assert uses_splitk is expect_3d
+
+
+@pytest.mark.parametrize(
     "query_len,options,expect_3d,expect_window_segments",
     [
         (1, {}, True, True),
