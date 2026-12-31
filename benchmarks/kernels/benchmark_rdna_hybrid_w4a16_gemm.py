@@ -50,6 +50,13 @@ WEIGHT_SHAPES = {
         ([4096, 24576], 1),  # gate_up_proj
         ([12288, 4096], 0),  # down_proj
     ],
+    "RedHatAI/Qwen3.8-27B-INT4": [
+        ([5120, 14336], 1),  # qkv_proj (gated q)
+        ([6144, 5120], 0),  # o_proj, and the linear attention out_proj
+        ([5120, 16384], 1),  # linear attention in_proj_qkvz
+        ([5120, 34816], 1),  # gate_up_proj
+        ([17408, 5120], 0),  # down_proj
+    ],
 }
 
 

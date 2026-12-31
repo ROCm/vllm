@@ -19,7 +19,12 @@ if not current_platform.is_rocm():
 
 pytest.importorskip("triton")
 
-from vllm.platforms.rocm import on_gfx1x, on_gfx115x, on_gfx1151  # noqa: E402
+from vllm.platforms.rocm import (  # noqa: E402
+    on_gfx1x,
+    on_gfx12x,
+    on_gfx115x,
+    on_gfx1151,
+)
 
 device = "cuda"
 
@@ -37,6 +42,7 @@ MEDIUM_SKINNY_LIMIT_ELEMENTS = hybrid_module.MEDIUM_SKINNY_LIMIT_ELEMENTS
 MIN_DENSE_M = hybrid_module.MIN_DENSE_M
 triton_w4a16_skinny_fmt_gemm = hybrid_module.triton_w4a16_skinny_fmt_gemm
 _select_skinny_gfx1151_config = hybrid_module._select_skinny_gfx1151_config
+_gfx12_sym_config = hybrid_module._gfx12_sym_config
 
 
 # ---------------------------------------------------------------------------
@@ -354,6 +360,67 @@ def test_triton_prefill_gemm_matches_reference(dtype, zp_mode, M, K, N, G):
     )
     ref = _rdna_hybrid_w4a16_reference(x, w_int4, scales, zp_raw, G, bias=None)
     torch.testing.assert_close(out, ref, rtol=1e-2, atol=5e-2)
+
+
+@pytest.mark.skipif(not on_gfx12x(), reason="The symmetric kernel is gfx12 only")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    "M,K,N",
+    [
+        (3, 17408, 5120),  # split-K 2
+        (6, 5120, 14336),  # no split-K, uneven M
+        (12, 4096, 4096),  # split-K 2, rotated K
+        (12, 8192, 2560),  # split-K 4, rotated K
+        (12, 9728, 2560),  # split-K 4
+        (24, 3072, 3072),  # split-K 3, 32-row tile
+        (17, 4096, 6144),  # rotated K without split-K
+        (16, 5120, 1000),  # split-K 4, uneven N
+        (32, 2560, 19456),
+        (129, 5120, 6144),  # precomputed row sums, uneven M
+        (1100, 5120, 1000),  # uneven M and N
+    ],
+)
+def test_gfx12_sym_gemm_matches_reference(dtype, M, K, N):
+    """The gfx12 symmetric kernel against a float32 oracle. Each case runs
+    repeatedly: the split-K counters must be left zeroed for the next call,
+    and the split-K reduction must give bitwise-identical results."""
+    G = 128
+    set_random_seed(0)
+    x, w_int4, b_q, scales, _, _ = _make_prefill_case(M, K, N, G, dtype, False)
+    assert _gfx12_sym_config(M, N, K, G, has_zp=False) is not None
+    ref = _rdna_hybrid_w4a16_reference(x, w_int4, scales, None, G, bias=None)
+    first = triton_w4a16_skinny_fmt_gemm(a=x, b_q=b_q, scales=scales, group_size=G)
+    torch.testing.assert_close(first, ref, rtol=1e-2, atol=5e-2)
+    for _ in range(20):
+        out = triton_w4a16_skinny_fmt_gemm(a=x, b_q=b_q, scales=scales, group_size=G)
+        torch.testing.assert_close(out, first, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not on_gfx12x(), reason="The symmetric kernel is gfx12 only")
+@pytest.mark.parametrize(
+    "M,K,N,G,has_zp,expected",
+    [
+        (16, 5120, 34816, 128, False, ((16, 64, 1, 2), False)),
+        (32, 5120, 34816, 128, False, ((32, 64, 1, 2), False)),
+        (32, 17408, 5120, 128, False, ((32, 64, 2, 2), False)),
+        (16, 8192, 2560, 128, False, ((16, 64, 4, 2), True)),
+        # Short K limits the split count.
+        (16, 1024, 1024, 128, False, ((16, 64, 1, 2), False)),
+        (129, 5120, 1000, 128, False, ((64, 128, 1, 1), False)),
+        # Between 33 and 128 rows the generic kernel is kept.
+        (64, 5120, 34816, 128, False, None),
+        (128, 5120, 34816, 128, False, None),
+        # Asymmetric layers and group sizes that are not a multiple of 128
+        # keep the generic kernel.
+        (16, 5000, 5120, 5000, False, None),
+        (16, 5120, 34816, 64, False, None),
+        (256, 5120, 34816, 32, False, None),
+        (16, 5120, 34816, 128, True, None),
+        (256, 5120, 34816, 128, True, None),
+    ],
+)
+def test_gfx12_sym_gemm_dispatch(M, K, N, G, has_zp, expected):
+    assert _gfx12_sym_config(M, N, K, G, has_zp) == expected
 
 
 @pytest.mark.parametrize(
