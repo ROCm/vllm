@@ -92,7 +92,7 @@ _GFX1100_3D_CONFIGS = {
 }
 # gfx1100 sliding-window decode: padded head size -> requests x KV heads from which
 # a split-KV batch runs as 2D.
-_GFX1100_SW_2D_MIN_FILL = {64: 32, 512: 8}
+_GFX1100_SW_2D_MIN_FILL = {64: 32, 256: 64, 512: 8}
 
 
 def _prefill_band_config(configs, head_size_padded, max_seqlen_q):
