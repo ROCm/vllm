@@ -611,6 +611,16 @@ def rocm_unquantized_gemm_impl(
 
         return tgemm.mm(x, weight, bias)
 
+    # Small-batch fp32 GEMM with few output rows, such as a MoE router gate.
+    if on_rdna4():
+        from vllm.model_executor.layers.fp32_small_gemm import (
+            fp32_small_gemv,
+            fp32_small_gemv_supported,
+        )
+
+        if fp32_small_gemv_supported(x, weight, bias):
+            return fp32_small_gemv(x, weight)
+
     return torch.nn.functional.linear(x, weight, bias)
 
 
