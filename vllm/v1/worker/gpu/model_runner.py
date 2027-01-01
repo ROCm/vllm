@@ -107,6 +107,7 @@ from vllm.v1.worker.extensible_kv_cache import (
     kv_cache_export_handle_types,
 )
 from vllm.v1.worker.gpu import pcp_manager as pcp
+from vllm.v1.worker.gpu import step_reuse
 from vllm.v1.worker.gpu.async_utils import (
     AsyncOutput,
     AsyncPoolingOutput,
@@ -139,6 +140,7 @@ from vllm.v1.worker.gpu.input_batch import (
     InputBatch,
     InputBuffers,
     combine_sampled_and_draft_tokens,
+    count_drafts,
     expand_idx_mapping,
     post_update,
     post_update_num_computed_tokens,
@@ -1524,16 +1526,23 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         num_tokens_after_padding = max(num_tokens, batch_desc.num_tokens)
         assert num_tokens > 0
         is_padding = self.input_buffers.is_padding[:num_tokens_after_padding]
+        reuse = self.input_buffers.reuse
+        if self.adaptive_verification is not None or self.pcp_manager is not None:
+            reuse.reset()  # They write to the inputs.
         if envs.VLLM_MOE_SKIP_PADDING:
-            is_padding[:num_tokens].fill_(False)
-            is_padding[num_tokens:].fill_(True)
+
+            def mark_padding() -> None:
+                is_padding[:num_tokens].fill_(False)
+                is_padding[num_tokens:].fill_(True)
+
+            reuse.get(
+                "is_padding", (num_tokens, num_tokens_after_padding), mark_padding
+            )
 
         req_ids = batch_req_state.req_ids
         num_scheduled_tokens_np = batch_req_state.num_scheduled_tokens
         idx_mapping_np = batch_req_state.idx_mapping_np
-        idx_mapping = async_tensor_h2d(
-            idx_mapping_np, device=self.device, dtype=torch.int64
-        )
+        idx_mapping = reuse.upload("idx_mapping", idx_mapping_np, dtype=torch.int64)
         num_reqs = len(req_ids)
 
         # Get the number of draft tokens for each request.
@@ -1566,7 +1575,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             cu_num_logits_np = np.empty(num_reqs + 1, dtype=np.int32)
             cu_num_logits_np[0] = 0
             np.cumsum(num_logits, out=cu_num_logits_np[1:])
-            cu_num_logits = async_tensor_h2d(cu_num_logits_np, device=self.device)
+            cu_num_logits = reuse.upload("cu_num_logits", cu_num_logits_np)
 
         # The general branch also serves a no-draft batch with k != 1, and
         # compact_batch's budget is only primed when drafts are scheduled.
@@ -1595,7 +1604,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Some attention backends like FA3 require query_start_loc to be non-decreasing.
         query_start_loc_np[num_reqs + 1 :] = num_tokens
         query_start_loc = self.input_buffers.query_start_loc
-        async_tensor_h2d(query_start_loc_np, out=query_start_loc)
+        reuse.upload("query_start_loc", query_start_loc_np, out=query_start_loc)
         if adaptive_verification is not None:
             (
                 cu_num_logits,
@@ -1605,8 +1614,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             ) = adaptive_verification.reallocate_drafts(req_ids, idx_mapping)
             total_num_logits = num_reqs * num_bonus_tokens + total_num_draft_tokens
         if num_draft_tokens_per_req is not None:
-            expanded_idx_mapping, expanded_local_pos = expand_idx_mapping(
-                idx_mapping, total_num_logits, cu_num_logits, self.decode_query_len
+            expanded_idx_mapping, expanded_local_pos = reuse.get(
+                "expanded_idx_mapping",
+                (idx_mapping_np.tobytes(), cu_num_logits_np.tobytes()),
+                lambda: expand_idx_mapping(
+                    idx_mapping, total_num_logits, cu_num_logits, self.decode_query_len
+                ),
             )
         query_start_loc_np = query_start_loc_np[: num_reqs_padded + 1]
         query_start_loc = query_start_loc[: num_reqs_padded + 1]
@@ -1669,6 +1682,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         seq_lens_cpu_upper_bound = torch.from_numpy(seq_lens_cpu_upper_bound_np)
 
+        bounds = None
+        max_unsettled_drafts = step_reuse.max_unsettled_drafts(self.vllm_config)
+        if max_unsettled_drafts is not None:
+            bounds = step_reuse.StepBounds(
+                layout=idx_mapping_np.tobytes() + query_start_loc_np.tobytes(),
+                lower=num_computed_tokens_np - max_unsettled_drafts,
+                upper=num_computed_tokens_np,
+            )
+
         prompt_lens = None
         if self.model_config.rswa_window is not None:
             # prompt_lens is only used in R-SWA case.
@@ -1718,6 +1740,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             mamba_prefill_checkpoints=align_mamba_prefill_checkpoints(
                 scheduler_output.mamba_prefill_checkpoints, req_ids
             ),
+            bounds=bounds,
         )
         if self.pcp_manager is not None:
             input_batch = self.pcp_manager.partition_batch(input_batch, batch_desc)
@@ -1734,6 +1757,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch.idx_mapping,
             num_reqs_padded=input_batch.num_reqs_after_padding,
             num_computed_tokens=self.req_states.num_computed_tokens.gpu,
+            bounds=input_batch.bounds,
         )
         # Slot mappings: [num_kv_cache_groups, num_tokens_padded].
         # Kernel pads beyond num_tokens with PAD_SLOT_ID.
@@ -2498,7 +2522,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.num_speculative_steps > 0:
             # Spec-decode and diffusion LLMs both use draft tokens but the latter does
             # not have a speculator (i.e. self.speculator is None)
-            draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
+            draft_tokens = self.req_states.draft_tokens[: input_batch.num_reqs]
+            if (
+                input_batch.has_structured_output_reqs
+                or self.pp_handler is not None
+                or not step_reuse.ENABLED
+            ):  # Only the number of drafts is needed otherwise.
+                draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
             self.draft_tokens_handler.set_draft_tokens(
                 input_batch, draft_tokens[:, :num_spec_tokens]
             )
@@ -2525,10 +2555,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         """
         if self.speculator is None or input_batch.num_draft_tokens_per_req is None:
             return None, None
+        num_bonus_tokens = self.model_state.num_new_sampled_tokens_per_step
+        if step_reuse.ENABLED:
+            return count_drafts(
+                self.req_states.draft_tokens,
+                input_batch.idx_mapping,
+                input_batch.cu_num_logits,
+                num_bonus_tokens,
+            )
         draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
         # -1 marks a draft slot without a draft token.
         num_drafted = (draft_tokens != -1).sum(dim=-1)
-        num_bonus_tokens = self.model_state.num_new_sampled_tokens_per_step
         num_in_forward = input_batch.cu_num_logits.diff() - num_bonus_tokens
         num_verified = torch.minimum(num_in_forward, num_drafted)
         return num_drafted, num_verified

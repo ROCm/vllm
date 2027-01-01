@@ -43,7 +43,9 @@ LDS_CAP_BYTES = 320 * 1024
 
 # gfx1250 cache policy bits: SC1 = 16 (device scope, coherent across XCDs)
 CPOL_DEV = 16
-CPOL_NT = 2  # nontemporal streaming for weights read once
+CUT = 255  # pieces of L1b, see mk_cut.py
+CPOL_NT = 1  # th:TH_LOAD_NT (nontemporal streaming for weights read once on gfx1250)
+CPOL_HT = 2  # th:TH_LOAD_HT (high-temporal pin for small reused activations on gfx1250)
 
 # Watchdog timeout: 2.0 seconds at 100 MHz steady counter
 WAIT_TICKS = 200_000_000
@@ -256,7 +258,7 @@ def probe(slot: int, with_real: bool = False):
     if PROBE_ADDR == 0:
         return
     c = _PROBE_CTX
-    slot = c.get("remap", {}).get(slot, slot)
+    slot = c.get("remap", {}).get(slot, slot) if slot < 100 else slot - 100
     if not (PROBE_MASK >> slot) & 1 and slot not in (0, 31):
         return
     idx = (
@@ -303,8 +305,15 @@ def code_label(name: str):
     llvm.inline_asm(None, [], f".Lk3_{name}:", "", has_side_effects=True)
 
 
-@traced
 def prefetch_code_range(name: str, wave, again: str = ""):
+    if (
+        CUT & {"kvrec": 16, "pairs": 8, "l2att": 64, "l2late": 64, "l2red": 128}[name]
+    ):  # the code of a piece that is cut out has no labels
+        _prefetch_code_range(name, wave, again)
+
+
+@traced
+def _prefetch_code_range(name: str, wave, again: str = ""):
     """Prefetch the code between labels `name`_beg and `name`_end into the instruction cache, 4 KiB per
     wave (at most 32 KiB). For code that runs once per launch, where every line would miss in turn."""
     asm = lambda ty, text: (
@@ -749,7 +758,7 @@ def bf16_gemm_tdm_loop(
                     fx.Int32(0), fx.Int32(k_total) - fx.Int32(k_off_elems)
                 ),
             )
-            tdm_ops.tensor_load_2d(desc)
+            tdm_load_2d_vnop(desc, cache_policy=CPOL_HT)
         b_owner = (
             ((wave > fx.Int32(0)) & (wave < fx.Int32(7)))
             if BULK_MID
@@ -789,7 +798,7 @@ def bf16_gemm_tdm_loop(
                     fx.Int32(0), fx.Int32(k_total) - fx.Int32(k_off_elems)
                 ),
             )
-            tdm_ops.tensor_load_2d(desc)
+            tdm_load_2d_vnop(desc, cache_policy=CPOL_NT)
 
     mma = fx.make_mma_atom(rocdl.WMMA(16, 16, 32, fx.BFloat16, fx.Float32))
     accs = [
@@ -951,3 +960,61 @@ def check_residency_and_spills(compiled, kernel_name: str, threads: int) -> dict
             f"private_segment_fixed_size={info['spill']} != 0 ({info})"
         )
     return info
+
+
+_TDM_POLICY = {0: "", 1: " th:TH_LOAD_NT", 2: " th:TH_LOAD_HT", 16: " scope:SCOPE_DEV"}
+
+
+def _tdm_guarded(groups, cache_policy: int = 0):
+    """tensor_load_to_lds that survives a queue stop: a context save can drop a load that was already issued (gfx12.1 erratum).
+    The wave sees the stop as a gap of 2^18 cycles or more in the 64-bit clock around the load and loads again, at most 4 times."""
+    n = len(groups)
+    rocdl.sched_barrier(0)
+    llvm.InlineAsmOp(
+        res=ir.Type.parse("!llvm.struct<(i64, i32)>"),
+        operands_=[_ir_of(g) for g in groups],
+        asm_string="""s_wait_tensorcnt 10
+s_mov_b32 $1, 4
+s_get_shader_cycles_u64 $0
+.Ltdm_again${:uid}:
+tensor_load_to_lds """
+        + ", ".join(f"${k + 2}" for k in range(n))
+        + _TDM_POLICY[int(cache_policy)]
+        + """
+v_nop
+s_get_shader_cycles_u64 vcc
+s_sub_nc_u64 $0, vcc, $0
+s_lshr_b64 $0, $0, 18
+s_cbranch_scc0 .Ltdm_done${:uid}
+s_wait_tensorcnt 0
+s_mov_b64 $0, vcc
+s_sub_co_i32 $1, $1, 1
+s_cmp_lg_u32 $1, 0
+s_cbranch_scc1 .Ltdm_again${:uid}
+.Ltdm_done${:uid}:""",
+        constraints="=&s,=&s," + "s," * n + "~{vcc},~{scc},~{memory}",
+        has_side_effects=True,
+    )
+    rocdl.sched_barrier(0)
+
+
+def _ir_of(v):
+    while not isinstance(v, ir.Value):
+        v = (
+            v.ir_value()
+            if hasattr(v, "ir_value")
+            else v._value
+            if hasattr(v, "_value")
+            else v.value
+        )
+    return v
+
+
+def tdm_load_2d_vnop(desc, cache_policy: int = 0):
+    """2D tensor load with the guard."""
+    _tdm_guarded([desc.dgroup0, desc.dgroup1], cache_policy)
+
+
+def tdm_gather_vnop(desc, dgroup4):
+    """Gather tensor load with the guard."""
+    _tdm_guarded([desc.dgroup0, desc.dgroup1, desc.dgroup2, desc.dgroup3])

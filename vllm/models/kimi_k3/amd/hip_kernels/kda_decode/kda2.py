@@ -4,7 +4,7 @@
 
 from . import kda2_op
 
-load = kda2_op._load
+load = kda2_op.load
 
 
 class _Module:

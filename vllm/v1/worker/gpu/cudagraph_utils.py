@@ -655,6 +655,9 @@ class ModelCudaGraphManager(CudaGraphManager):
         )
         self.hidden_states: torch.Tensor | None = None
         self.aux_hidden_states: list[torch.Tensor] = []
+        # Per captured graph: the shared buffers above, or the model's own buffer
+        # for an output that stays valid until the next forward (outlives_forward).
+        self.aux_outputs: dict[BatchExecutionDescriptor, list[torch.Tensor]] = {}
         self.use_aux_hidden_state_outputs = False
         self.intermediate_tensors: IntermediateTensors | None = None
         # Rows of each non-last-stage output per captured graph; a
@@ -730,8 +733,14 @@ class ModelCudaGraphManager(CudaGraphManager):
                     self.aux_hidden_states = [
                         persistent_like(x) for x in aux_hidden_states
                     ]
+                aux_outputs = []
                 for i, aux in enumerate(aux_hidden_states):
+                    if getattr(aux, "outlives_forward", False):
+                        aux_outputs.append(aux)
+                        continue
                     self.aux_hidden_states[i][:num_tokens] = aux
+                    aux_outputs.append(self.aux_hidden_states[i][:num_tokens])
+                self.aux_outputs[desc] = aux_outputs
             else:
                 # Non-last PP rank.
                 assert isinstance(model_output, IntermediateTensors)
@@ -894,7 +903,7 @@ class ModelCudaGraphManager(CudaGraphManager):
         hidden_states = self.hidden_states[: desc.num_tokens]
         if not self.use_aux_hidden_state_outputs:
             return hidden_states
-        return hidden_states, [x[: desc.num_tokens] for x in self.aux_hidden_states]
+        return hidden_states, self.aux_outputs[desc]
 
 
 def set_dcp_capture_context(

@@ -29,7 +29,22 @@ class _Args(ctypes.Structure):
 
 
 @functools.cache
+def _flydsl():
+    """AITER's module if the kernel runs from there, else None."""
+    from vllm.models.kimi_k3.amd.hip_kernels import flydsl_kernel
+
+    if not flydsl_kernel("own_select"):
+        return None
+    from aiter.ops.flydsl import dcp_own_select_gfx1250
+
+    dcp_own_select_gfx1250.preload_dcp_own_select()
+    return dcp_own_select_gfx1250
+
+
+@functools.cache
 def load():
+    # Compile AITER's kernels during warm-up, before any graph capture.
+    _flydsl()
     lib = ctypes.CDLL(
         os.path.join(os.path.dirname(os.path.abspath(__file__)), "libown_select.so")
     )
@@ -57,6 +72,8 @@ def own_select(
     keys: torch.Tensor, ids: torch.Tensor, out: torch.Tensor, me: int, margin: int = 0
 ) -> None:
     """Select own-rank top-2048 winners in place from rank-major int32 keys [R, M, 2048] and own low words [M, 2048]."""
+    if (fly := _flydsl()) is not None and fly.try_dcp_own_select(keys, ids, out, me):
+        return
     assert keys.dim() == 3 and ids.dim() == 2 and out.dim() == 2
     R, M, width = keys.shape
     assert R in (2, 4, 8) and 0 <= me < R and 0 < M < (1 << 24) and width == K

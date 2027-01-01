@@ -14,6 +14,7 @@ from vllm.models.kimi_k3.amd.dspark_mono.draft_persist_gfx1250 import (
     DraftKey,
     DraftPersist,
 )
+from vllm.models.kimi_k3.amd.dspark_mono.markov_loop_gfx1250 import MarkovLoop
 from vllm.models.kimi_k3.amd.dspark_mono.ops_gfx1250 import (
     CTX_ROWS,
     HEAD_DIM,
@@ -40,7 +41,12 @@ logger = init_logger(__name__)
 MAX_QUERY_LEN = 8
 MAX_MARKOV_REQS = 16
 # Request buckets where one launch for the attention half of a layer beats four.
-FUSED_ATTENTION_REQS = (1, 2, 4)
+FUSED_ATTENTION_REQS = (1, 2)
+# Request counts where gather + Markov loop beat the head kernel. Each step of the head
+# kernel waits for the keys of the other GPUs, the loop runs on each GPU alone.
+LOOP_REQS = (1, 4, 5, 6, 7, 8)
+# Draft lengths whose loop kernels were read and tested.
+LOOP_SPECS = (7,)
 
 
 class DSparkMono:
@@ -82,6 +88,7 @@ class DSparkMono:
             for first_layer in (True, False):
                 self.persist.prepare(DraftKey(reqs, first_layer))
         self.head: DraftHead | None = None
+        self.loop: MarkovLoop | None = None
 
     def connect_head(self, group, rank: int) -> None:
         """Set up the shared head on all ranks of the CPU group `group`, or on none."""
@@ -94,6 +101,30 @@ class DSparkMono:
             logger.warning("DSpark draft head in one launch is off: %s", err)
         if tp_agree(ready, group):
             self.head = head
+
+    def prewarm_loop(self, n_spec: int, group) -> None:
+        """Build the Markov loop in one launch on all ranks of the CPU group, or on none."""
+        if n_spec not in LOOP_SPECS:
+            logger.warning("DSpark Markov loop is off for %d draft tokens", n_spec)
+            return
+        ready = False
+        try:
+            loop = MarkovLoop(self.device)
+            loop.prewarm(n_spec)
+            ready = True
+        except Exception as err:
+            logger.warning("DSpark Markov loop in one launch is off: %s", err)
+        if tp_agree(ready, group):
+            self.loop = loop
+            logger.info("DSpark Markov loop in one launch enabled")
+
+    def prefers_loop(self, num_reqs: int, n_spec: int) -> bool:
+        """Whether gather and Markov loop serve a batch, not the shared head."""
+        return (
+            self.loop is not None
+            and num_reqs in LOOP_REQS
+            and self.loop.has(n_spec, 1 if num_reqs == 1 else 4)
+        )
 
     @staticmethod
     def _check_kv(
@@ -126,6 +157,7 @@ class DSparkMono:
         value_cache: torch.Tensor,
         slot_map: torch.Tensor,
         eps: float,
+        ar=None,
     ) -> None:
         """Residual add + input RMSNorm + TDM QKV GEMM + q/k norm + RoPE + KV insert."""
         rows = positions.shape[0]
@@ -135,15 +167,18 @@ class DSparkMono:
             raise RuntimeError(f"dspark monokernel bad qkv call: {rows} rows")
         self._check_kv(key_cache, value_cache, slot_map)
         xn = self.xn[:rows]
-        fast_add_rmsnorm(
-            res_in,
-            h_in,
-            res_out,
-            w["input_norm"],
-            xn,
-            eps,
-            w_first=(h_in is not None),
-        )
+        if ar is not None and h_in is not None:
+            ar(h_in, res_in, w["input_norm"], xn, res_out, 1, eps)
+        else:
+            fast_add_rmsnorm(
+                res_in,
+                h_in,
+                res_out,
+                w["input_norm"],
+                xn,
+                eps,
+                w_first=(h_in is not None),
+            )
         qkv_rope_kv_tdm(
             xn,
             w["qkv"],
@@ -206,13 +241,19 @@ class DSparkMono:
         h_in: torch.Tensor,
         res_out: torch.Tensor,
         eps: float,
+        ar=None,
     ) -> torch.Tensor:
         """Residual add + post RMSNorm + TDM gate_up GEMM + SiLU*mul."""
         rows = res_in.shape[0]
         if not 1 <= rows <= self.max_rows:
             raise RuntimeError(f"dspark monokernel bad gate_up call: {rows} rows")
         xn = self.xn[:rows]
-        fast_add_rmsnorm(res_in, h_in, res_out, w["post_norm"], xn, eps, w_first=True)
+        if ar is not None:
+            ar(h_in, res_in, w["post_norm"], xn, res_out, 0, eps)
+        else:
+            fast_add_rmsnorm(
+                res_in, h_in, res_out, w["post_norm"], xn, eps, w_first=True
+            )
         gate_up_silu_tdm(xn, w["gate_up_ilv"], self.act[:rows])
         return self.act[:rows]
 
@@ -223,13 +264,18 @@ class DSparkMono:
         weight: torch.Tensor,
         eps: float,
         out: torch.Tensor | None = None,
+        ar=None,
     ) -> torch.Tensor:
         """Final residual add + RMSNorm; writes into `out` or `self.out[:rows]`."""
         rows = h_in.shape[0]
         if not 1 <= rows <= self.max_rows:
             raise RuntimeError(f"dspark monokernel bad final norm shape: {rows} rows")
         dst = self.out[:rows] if out is None else out
-        fast_add_rmsnorm(res_in, h_in, None, weight, dst, eps, w_first=True)
+        if ar is not None:
+            # The final residual is dead. Reuse the consumed gate/up workspace.
+            ar(h_in, res_in, weight, dst, self.xn[:rows], 1, eps)
+        else:
+            fast_add_rmsnorm(res_in, h_in, None, weight, dst, eps, w_first=True)
         return dst
 
     def context_kv(
@@ -298,6 +344,34 @@ class DSparkMono:
         )
         if not ok:
             raise RuntimeError("dspark monokernel bad Markov shapes")
+        if self.loop is not None and self.loop.serves(
+            w1,
+            w2,
+            input_ids,
+            (anchor_idx, draft_tokens, idx_map, sample_pos, seeds),
+            base_tp,
+            temperature,
+            cache,
+            num_reqs,
+            n_spec,
+        ):
+            self.loop.forward(
+                w1,
+                w2,
+                base_logits,
+                input_ids,
+                anchor_idx,
+                draft_tokens,
+                idx_map,
+                sample_pos,
+                temperature,
+                seeds,
+                cache,
+                num_reqs,
+                n_spec,
+                base_tp,
+            )
+            return
         markov_tdm(
             w1,
             w2,

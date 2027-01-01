@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""FP8 pack of the queries of the sparse MLA prefill, with the HIP kernel in qpack.hip.
+"""FP8 pack of the queries of the sparse MLA prefill, with AITER's FlyDSL kernel or the
+HIP kernel in qpack.hip (see flydsl_kernel).
 
 k3_mla_640_q_pack has the call and the result bytes of the installed function in
-aiter.ops.triton.quant.fused_mxfp8_quant. The HIP kernel does contiguous BF16 q_nope
-and a BF16 q_pe that is contiguous along its last dimension. The installed function
-does the rest.
+aiter.ops.triton.quant.fused_mxfp8_quant. The kernels do contiguous BF16 q_nope
+and a BF16 q_pe. The installed function does the rest.
 """
 
 import ctypes
@@ -16,8 +16,11 @@ import torch
 from aiter.ops.triton.quant.fused_mxfp8_quant import k3_mla_640_q_pack as _installed
 from aiter.ops.triton.utils._triton import arch_info
 
+from vllm.models.kimi_k3.amd.hip_kernels import flydsl_kernel
+
 NOPE, ROPE, RECORD = 512, 64, 640
-FEW = 20000  # records (rows x heads). With fewer the installed kernel is up to 1 us faster
+# HIP kernel only: with fewer records (rows x heads) the installed one is up to 1 us faster
+FEW = 20000
 BATCHES = 1  # batches of 4 records per wave
 LDS = 11000  # only limits the waves per CU to 29
 
@@ -31,7 +34,18 @@ class _Args(ctypes.Structure):
 
 
 @functools.cache
+def _flydsl():
+    """AITER's kernel, compiled and loaded: a graph capture must not compile."""
+    from aiter.ops.flydsl import k3_mla_640_q_pack_gfx1250 as flydsl
+
+    flydsl.preload_k3_mla_640_q_pack()
+    return flydsl
+
+
+@functools.cache
 def load():
+    if flydsl_kernel("q_pack"):
+        return _flydsl()
     here = os.path.dirname(os.path.abspath(__file__))
     launch = ctypes.CDLL(os.path.join(here, "libqpack.so")).launch_qpack
     launch.argtypes = [
@@ -73,6 +87,8 @@ def _apart(a, a_bytes, b, b_bytes):
 
 def k3_mla_640_q_pack(q_nope, q_pe, out=None):
     """Pack bf16 q_nope [..., 512] and q_pe [..., 64] into uint8 [..., 640] records."""
+    if flydsl_kernel("q_pack"):
+        return _flydsl().k3_mla_640_q_pack(q_nope, q_pe, out)
     if not _fits(q_nope, q_pe, out):
         return _installed(q_nope, q_pe, out)
     rows = q_nope.numel() // NOPE

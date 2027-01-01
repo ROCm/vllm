@@ -32,9 +32,10 @@ def _reports(cpu, world, data):
 
 
 def _provider():
-    from .. import hip_kernel
+    from .. import flydsl_kernel, hip_kernel
 
-    return hip_kernel("exchange")
+    kernel = hip_kernel("exchange")
+    return kernel.load() if kernel is not None and flydsl_kernel("exchange") else kernel
 
 
 def _elect(cpu, group, o, lse, seq, qsl, rank, base_e, n, page, capacity, provider):
@@ -66,10 +67,11 @@ def _elect(cpu, group, o, lse, seq, qsl, rank, base_e, n, page, capacity, provid
             host = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
             if not host:
                 raise RuntimeError("Missing host boot ID")
-            root = Path(kernel.__file__).parent
-            key = hashlib.sha256(("exchange-2:" + host).encode())
-            for name in ("fast.so", "merge.py", "__init__.py"):
-                key.update((root / name).read_bytes())
+            key = hashlib.sha256(
+                f"exchange-2:{Path(kernel.__file__).name}:{host}".encode()
+            )
+            for path in kernel.SOURCES:
+                key.update(Path(path).read_bytes())
             box = kernel.Inbox(o.device, world, rank, slot)
             bus, handle = box.pool.bus, box.pool.handle
             tag = key.digest()
@@ -97,7 +99,7 @@ def _elect(cpu, group, o, lse, seq, qsl, rank, base_e, n, page, capacity, provid
         return None
     ok = True
     try:
-        box.connect([bytes(v[70:]) for v in votes])
+        box.connect([bytes(v[70:]) for v in votes], group, gathered // world)
     except Exception as exc:
         logger.warning("Local DCP mapping veto: %s", exc)
         ok = False

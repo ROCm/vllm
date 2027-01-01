@@ -25,6 +25,8 @@ from flydsl.expr.typing import Vector as Vec
 
 from .common import (
     CPOL_DEV,
+    CPOL_HT,
+    CPOL_NT,
     CTRL_HEALTH,
     FRONT_N,
     HIDDEN,
@@ -43,6 +45,8 @@ from .common import (
     bf16_pair_i32,
     bf_hi,
     bf_lo,
+    code_label,
+    prefetch_code_range,
     divmod_block_size,
     gptr_i32,
     hw_rsq,
@@ -58,6 +62,7 @@ from .common import (
     quant_mxfp4_pair_e2m1,
     raw_barrier,
     rsrc,
+    tdm_load_2d_vnop,
     traced,
     uni,
     wave_sum_f32,
@@ -70,6 +75,8 @@ ROWS = 8
 # 8-column tiles of W_FRONT. Critical: Q 0..191, index K/V 192..211. Background: KV 0..71, gate 72..455.
 N_FRONT, N_Q8 = 212, 192
 N_BG, N_BG_KV = 456, 72
+KV_PF = 1
+BG_SKIP = 0
 COL_KV, COL_GATE, COL_IDX = LQ, LQ + KV_LORA + QK_ROPE, LQ + KV_LORA + QK_ROPE + 3072
 # W_MID: index Q (32 columns) on workgroups 0..127, q_b (48 columns) on 160..255.
 N_IDXQ, B_QB = 128, 160
@@ -82,7 +89,8 @@ MID_AFTER = 0  # all W_MID loads of a workgroup wait until its front tile is mul
 BG_IN_L1B = 1  # KV and gate columns run in L1b, on the second workgroup of every compute unit (L1B_FIRST..511)
 L1B_FIRST = 256  # workgroups below sweep the pages: that is vector work, the columns are memory traffic
 L1B_SLOTS = 4  # segments in flight per wave there
-L1B_LAG = 0  # units of 64 clocks before a tile starts there
+GATE_LATE = 1  # gate columns run behind the page sweep, on workgroups GATE_FIRST..255, if the attention is in L1b
+GATE_FIRST = 64
 NO_BG = 0  # test switch: no KV and gate columns at all (results are wrong)
 FINE = 0  # extra probes inside the front tile
 NO_X = 0  # test switch: front tiles without loads of x (results are wrong)
@@ -226,7 +234,14 @@ def poll_xq(rs, offs, need, ctrl_ptr, *, FIRST_CACHED: bool = False):
 # W_FRONT
 # ---------------------------------------------------------------------------
 def _tdm(
-    gaddr, dst, rows: int, cols: int, stride: int, bound=None, pad_every: int = 128
+    gaddr,
+    dst,
+    rows: int,
+    cols: int,
+    stride: int,
+    bound=None,
+    pad_every: int = 128,
+    cpol: int = CPOL_NT,
 ):
     g_ty = fx.PointerType.get(fx.BFloat16.ir_type, fx.AddressSpace.Global, 16)
     l_ty = fx.PointerType.get(fx.BFloat16.ir_type, fx.AddressSpace.Shared, 16)
@@ -240,7 +255,7 @@ def _tdm(
             fx.inttoptr(l_ty, dst), fx.make_layout((rows, cols), (cols + 8, 1))
         )
     )
-    tdm_ops.tensor_load_2d(
+    tdm_load_2d_vnop(
         tdm_ops.make_tensor_descriptor_2d(
             global_ptr=g,
             lds_memref=l,
@@ -253,7 +268,8 @@ def _tdm(
             pad_amount=8,
             num_warps=1,
             oob_outer_bound=bound,
-        )
+        ),
+        cache_policy=cpol,
     )
 
 
@@ -264,12 +280,12 @@ def fine(slot):
 
 def _tdm_x(*a, **k):
     if not NO_X:
-        _tdm(*a, **k)
+        _tdm(*a, cpol=CPOL_HT, **k)
 
 
 def _tdm_w(*a, **k):
     if not NO_W:
-        _tdm(*a, **k)
+        _tdm(*a, cpol=CPOL_NT, **k)
 
 
 def _left(n):
@@ -1036,6 +1052,7 @@ def kv_record(
         [fx.Boolean(True)] * 3,
         ctrl_ptr,
     )
+    probe(128)
     vals = []
     ss = []
     for h in range_constexpr(2):
@@ -1261,9 +1278,101 @@ def gate_tile(bid, group):
 # ---------------------------------------------------------------------------
 # Background tiles inside L1b
 # ---------------------------------------------------------------------------
-L1B_PART = 3 * 5 * BG_SLOT
+PAIR_SLOT = (ROWS + 16) * SEG  # 8 rows of x, 16 weight columns
+L1B_PART = 3 * L1B_SLOTS * PAIR_SLOT
 L1B_CNT = 160000  # not used by pass 1, so it can be cleared before its last LDS access
-assert L1B_PART + 1536 <= L1B_CNT
+assert (
+    L1B_PART + 2 * 1536 <= L1B_CNT
+    and N_BG % 2 == 0
+    and N_BG_KV % 2 == 0
+    and N_BG // 2 <= 512 - L1B_FIRST - ROWS
+    and N_BG - N_BG_KV == 2 * (256 - GATE_FIRST)
+)
+
+
+@traced
+def bg_pair(
+    lds, hidden_ptr, w_front_ptr, front_out_ptr, xq_ptr, copy, m_rows, g, s, lane
+):
+    """Background tiles g and g + 1 (both KV or both gate): as `bg_tile`, wave s streams its K split once for both."""
+    i = fx.Int32
+    r8, up = _pack_off(lane)
+    k0, _ = _split(s)
+    n = (s == i(0)).select(i(10), i(9))
+    base = uni(lds + s * i(L1B_SLOTS * PAIR_SLOT))
+    kb = fx.Int64(uni(k0)) * fx.Int64(2)
+    w = (
+        fx.Int64(w_front_ptr)
+        + fx.Int64(i(COL_KV) + uni(g) * i(8)) * fx.Int64(HIDDEN * 2)
+        + kb
+    )
+    x = fx.Int64(hidden_ptr) + kb
+
+    def issue(kt, slot):
+        dst = base + slot * i(PAIR_SLOT)
+        o = fx.Int64(kt) * fx.Int64(512)
+        _tdm_x(x + o, dst, ROWS, 256, HIDDEN, m_rows, pad_every=128)
+        _tdm_w(w + o, dst + i(ROWS * SEG), 16, 256, HIDDEN, pad_every=128)
+
+    mma = fx.make_mma_atom(rocdl.WMMA(16, 16, 32, fx.BFloat16, fx.Float32))
+    acc = [fx.make_rmem_tensor(8, fx.Float32) for _ in range(2)]
+    for a in acc:
+        a.store(Vec.filled(8, 0.0, fx.Float32))
+
+    def load(slot):
+        a = base + slot * i(PAIR_SLOT) + r8 * i(SEG) + up
+        return [
+            [_frag(a + i(k * 8 * SEG), q * 64) for k in range_constexpr(3)]
+            for q in range_constexpr(4)
+        ]
+
+    def mul(fr):
+        for q in range_constexpr(4):
+            for k in range_constexpr(2):
+                fx.gemm(mma, acc[k], fr[q][1 + k], fr[q][0], acc[k])
+
+    for p in range_constexpr(L1B_SLOTS):
+        issue(i(p), i(p))
+    # The wave's earlier stores (W_UK) are visible from here on: the wait hides behind the first loads. The other waves join here too.
+    rocdl.s_wait_storecnt(0)
+    raw_barrier()
+    kt = i(0)
+    slot = i(0)
+    while kt < n - i(L1B_SLOTS - 1):
+        tdm_ops.tensor_wait(_left(2 * (L1B_SLOTS - 1)))
+        fr = load(slot)
+        rocdl.s_wait_dscnt(0)
+        if kt + i(L1B_SLOTS) < n:
+            issue(kt + i(L1B_SLOTS), slot)
+        mul(fr)
+        kt = kt + i(1)
+        slot = (slot == i(L1B_SLOTS - 1)).select(i(0), slot + i(1))
+    tdm_ops.tensor_wait(0)
+    while kt < n:
+        mul(load(slot))
+        kt = kt + i(1)
+        slot = (slot == i(L1B_SLOTS - 1)).select(i(0), slot + i(1))
+    for k in range_constexpr(2):
+        _put_partials(lds + i(L1B_PART + k * 1536), s, lane, Vec(acc[k].load()))
+    if lds_add(lds, i(L1B_CNT), lane) == i(2):
+        kv = g < i(N_BG_KV)
+        rs = rsrc(kv.select(fx.Int64(xq_ptr), fx.Int64(front_out_ptr)))
+        if lane < i(8):
+            v = [
+                _sum_partials(
+                    lds + i(L1B_PART + k * 1536), lane, kv.select(i(-1), i(0))
+                )
+                for k in range_constexpr(2)
+            ]
+            if lane < m_rows:
+                off = (
+                    kv.select(copy + lane * i(XQ_ROW), lane * i(FRONT_N // 2))
+                    + i(COL_KV // 2)
+                    + g * i(4)
+                )
+                for k in range_constexpr(2):
+                    bo.buffer_store(v[k], rs, off + i(k * 4), cache_modifier=CPOL_DEV)
+        probe(3)
 
 
 @traced
@@ -1301,7 +1410,12 @@ def l1b_background(
     ) >> i(8)
     copy = (tag & i(1)) * i(XQ_COPY)
     t = i(GRID - 1) - bid
+    if const_expr(KV_PF):
+        if t < m_rows:
+            prefetch_code_range("kvrec", wave)
     if (wave == i(4)) & (t < m_rows) & fx.Boolean(not NO_BG):
+        if const_expr(KV_PF):
+            code_label("kvrec_beg")
         kv_record(
             xq_ptr,
             copy,
@@ -1318,54 +1432,94 @@ def l1b_background(
             CLEAR=False,
         )
         probe(30)
+        if const_expr(KV_PF):
+            code_label("kvrec_end")
     if const_expr(send):
         if wave >= i(3):
             rocdl.s_wait_storecnt(0)
-    # Workgroup L1B_FIRST + row shares its compute unit with the owner of the row and gets no tile.
-    n_wg = i(GRID - L1B_FIRST) - m_rows
-    g = bid - i(L1B_FIRST) - m_rows
-    g = (g < i(0)).select(i(N_BG), g)
-    if const_expr(bool(NO_BG)):
-        g = i(N_BG)
-    if const_expr(L1B_LAG > 0):
-        rocdl.s_sleep(L1B_LAG)
-    has_tile = g < i(N_BG)
-    first = i(1)
-    while g < i(N_BG):
-        if wave < i(3):
-            bg_tile(
-                lds,
-                i(0),
-                i(L1B_PART),
-                i(L1B_CNT),
-                hidden_ptr,
-                w_front_ptr,
-                front_out_ptr,
-                xq_ptr,
-                copy,
-                m_rows,
-                g,
-                uni(wave),
-                lane,
-                STAMP=3,
-                SLOTS=L1B_SLOTS,
-                ACK=send,
-            )
-        raw_barrier()
-        if (wave == i(3)) & (lane == i(0)):
-            lds_st_i32(lds, i(L1B_CNT), i(0))
-        if const_expr(send):
-            pairs.arrive(
-                mail_ptr,
-                pairs.MAIL_QKV,
-                (first != i(0)) & (wave == i(3)) & (lane == i(0)),
-            )
-        raw_barrier()
-        first = i(0)
-        g = g + n_wg
-    if const_expr(send):
+    # Workgroup L1B_FIRST + row shares its compute unit with the owner of the row: no tiles and no arrival. The others
+    # all arrive at both counters, also the last ones, for which no pair of tiles is left.
+    p = bid - i(L1B_FIRST) - m_rows
+    if const_expr(BG_SKIP):
+        q = bid - i(L1B_FIRST)
+        p = (q < i(BG_SKIP)).select(
+            q, (q < i(BG_SKIP) + m_rows).select(i(-1), q - m_rows)
+        )
+    live = p >= i(0)
+    late = send and bool(GATE_LATE)
+    if (
+        live
+        & (p < i((N_BG_KV if late else N_BG) // 2))
+        & (wave < i(3))
+        & fx.Boolean(not NO_BG)
+    ):
+        bg_pair(
+            lds,
+            hidden_ptr,
+            w_front_ptr,
+            front_out_ptr,
+            xq_ptr,
+            copy,
+            m_rows,
+            p * i(2),
+            uni(wave),
+            lane,
+        )
+    else:
+        # KV record and W_UK stores of the whole workgroup are visible behind this barrier, the tiles may still run.
         rocdl.s_wait_storecnt(0)
         raw_barrier()
-        pairs.arrive(
-            mail_ptr, pairs.MAIL_COL, has_tile & (wave == i(3)) & (lane == i(0))
+        if const_expr(send):
+            if const_expr(pairs.QKV_COPIES):
+                pairs.arrive_qkv(mail_ptr, live & (wave == i(3)), lane)
+            else:
+                pairs.arrive(
+                    mail_ptr, pairs.MAIL_QKV, live & (wave == i(3)) & (lane == i(0))
+                )
+            if t < m_rows:
+                probe(129)
+    if const_expr(send):
+        rocdl.s_wait_storecnt(0)
+    raw_barrier()
+    if const_expr(send and not late):
+        pairs.arrive(mail_ptr, pairs.MAIL_COL, live & (wave == i(3)) & (lane == i(0)))
+
+
+@traced
+def l1b_gates(
+    lds,
+    hidden_ptr,
+    w_front_ptr,
+    front_out_ptr,
+    xq_ptr,
+    m_rows,
+    bid,
+    wave,
+    lane,
+    mail_ptr,
+):
+    """GATE_LATE: one pair of gate tiles on each of the workgroups GATE_FIRST..255, behind their pages. All of them arrive at MAIL_COL."""
+    i = fx.Int32
+    raw_barrier()  # the other waves are done with the pages: their banks reach up to 160512, over the counter
+    if (wave == i(3)) & (lane == i(0)):
+        lds_st_i32(
+            lds, i(L1B_CNT), i(0)
+        )  # first use behind the barrier inside `bg_pair`
+    if wave < i(3):
+        bg_pair(
+            lds,
+            hidden_ptr,
+            w_front_ptr,
+            front_out_ptr,
+            xq_ptr,
+            i(0),
+            m_rows,
+            i(N_BG_KV) + (bid - i(GATE_FIRST)) * i(2),
+            uni(wave),
+            lane,
         )
+    else:
+        raw_barrier()
+    rocdl.s_wait_storecnt(0)
+    raw_barrier()
+    pairs.arrive(mail_ptr, pairs.MAIL_COL, (wave == i(3)) & (lane == i(0)))

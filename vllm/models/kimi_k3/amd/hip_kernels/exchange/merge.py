@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""DCP exchange: the merge of the partial outputs of 2, 4 or 8 ranks in one launch, 1 to 512 rows."""
+"""DCP exchange: the merge of the partial outputs of 2, 4 or 8 ranks in one launch, 1 to 512 rows.
+The HIP kernel in fast.cu. flydsl.py has the same interface for AITER's kernel (see flydsl_kernel)."""
 
 import ctypes as C
 import functools
@@ -12,10 +13,21 @@ import torch
 
 MAX_ROWS = 512
 PACKS = 64
+# What has to be the same on every rank of a group
+SOURCES = [
+    Path(__file__).with_name(name) for name in ("fast.so", "merge.py", "__init__.py")
+]
 
 
 @functools.cache
 def load():
+    if __package__:
+        from .. import flydsl_kernel
+
+        if flydsl_kernel("exchange"):
+            from . import flydsl
+
+            return flydsl
     lib = C.CDLL(str(Path(__file__).with_name("fast.so")))
     p, i = C.c_void_p, C.c_int
     lib.run_merge.argtypes = [p, C.POINTER(C.c_int64), p, p, p, i, i, p, p, i, i, i]
@@ -39,34 +51,34 @@ def compatible(group, o, lse, seq, qsl, rank, base_e, requests):
     world = group.world_size
     if not base_e or world not in (2, 4, 8) or group.rank_in_group != rank:
         return False
-    if o.dim() != 3 or o.size(2) != 512 or o.size(1) % world:
+    if o.dim() != 3 or seq is None or qsl is None or seq.dim() != 1:
         return False
-    if not 1 <= o.size(1) // world <= 48 or o.size(1) > 192:
-        return False
-    if seq is None or qsl is None or seq.dim() != 1 or seq.numel() < requests:
-        return False
-    if qsl.shape != (requests + 1,) or lse.shape != o.shape[:2]:
+    rows, heads, dim = o.size()
+    if dim != 512 or heads % world or not world <= heads <= min(48 * world, 192):
         return False
     if (
-        not o.is_cuda
-        or o.device.index != torch.cuda.current_device()
-        or o.data_ptr() % 16
+        seq.numel() < requests
+        or qsl.size() != (requests + 1,)
+        or lse.size() != (rows, heads)
     ):
         return False
-    inputs = (
+    gpu = o.get_device()  # -1 for a tensor in host memory
+    if gpu != torch.cuda.current_device() or o.data_ptr() % 16:
+        return False
+    for x, dt in (
         (o, torch.bfloat16),
         (lse, torch.float32),
         (seq, torch.int32),
         (qsl, torch.int32),
-    )
-    return all(
-        x.device == o.device
-        and x.dtype == dt
-        and x.is_contiguous()
-        and not x.is_neg()
-        and not x.is_conj()
-        for x, dt in inputs
-    )
+    ):
+        if (
+            x.dtype != dt
+            or x.get_device() != gpu
+            or not x.is_contiguous()
+            or x.is_neg()
+        ):
+            return False
+    return True
 
 
 class _Pool:
@@ -115,12 +127,12 @@ class _Pool:
 
 class Inbox:
     def __init__(self, device, world, rank, slot):
-        self.world, self.rank, self.slot = world, rank, slot
+        self.device, self.world, self.rank, self.slot = device, world, rank, slot
         self.rounds = torch.zeros(2 * (slot // 32), device=device, dtype=torch.int32)
         self.pool = _Pool(device, world, slot)
         self.args = None
 
-    def connect(self, handles):
+    def connect(self, handles, group=None, heads=None):
         ptrs = [
             self.pool.own.value if i == self.rank else self.pool.map(h)
             for i, h in enumerate(handles)
@@ -208,6 +220,10 @@ def merge(
         page_size,
         slot_packs,
         provider=lambda: SimpleNamespace(
-            __file__=__file__, Inbox=Inbox, compatible=compatible, submit=submit
+            __file__=__file__,
+            SOURCES=SOURCES,
+            Inbox=Inbox,
+            compatible=compatible,
+            submit=submit,
         ),
     )

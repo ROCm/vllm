@@ -53,7 +53,7 @@ from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
     rocm_sparse_decode_bf16_num_splits,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayout
-from vllm.v1.worker.gpu import fused_inputs
+from vllm.v1.worker.gpu import fused_inputs, step_reuse
 from vllm.v1.worker.workspace import current_workspace_manager
 
 if TYPE_CHECKING:
@@ -934,6 +934,9 @@ class ROCMAiterMLASparseMetadataBuilder(
         self._prev_req_extent: int = 0
         self._prev_indices_extent: int = 0
         self._prev_metadata_key: tuple | None = None
+        self._max_unsettled_drafts = step_reuse.max_unsettled_drafts(vllm_config)
+        # Layout of the last step if each of its tokens had topk_tokens entries.
+        self._full_topk_layout: bytes | None = None
 
     def _sparse_decode_max_split(self, max_seq_len: int) -> int:
         """Cap `max_split_per_batch` for the aiter sparse-MLA decode reduce.
@@ -1011,7 +1014,15 @@ class ROCMAiterMLASparseMetadataBuilder(
             self.req_id_per_token_buffer[:new_req_extent].copy_(
                 np_to_pinned_tensor(req_id_per_token), non_blocking=True
             )
-        if not dcp:
+        layout = None
+        seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
+        max_unsettled_drafts = self._max_unsettled_drafts
+        if max_unsettled_drafts is not None and seq_lens_cpu is not None and not dcp:
+            first_len = seq_lens_cpu[:num_reqs].numpy() - seg_lengths + 1
+            first_len -= max_unsettled_drafts
+            if (first_len[seg_lengths > 0] >= self.topk_tokens).all():
+                layout = starts[: num_reqs + 1].tobytes()
+        if not dcp and (layout is None or layout != self._full_topk_layout):
             query_start_loc = common_attn_metadata.query_start_loc[: num_reqs + 1]
             seq_lens = common_attn_metadata.seq_lens[:num_reqs]
             sparse_seqlen = generate_sparse_seqlen_triton(
@@ -1028,6 +1039,7 @@ class ROCMAiterMLASparseMetadataBuilder(
             # fill_() with a value that aliases the destination clones it first.
             indptr_tail = self.paged_kv_indptr[num_tokens + 1 :]
             indptr_tail.copy_(self.paged_kv_indptr[num_tokens].expand_as(indptr_tail))
+        self._full_topk_layout = layout
 
         req_id_per_token = self.req_id_per_token_buffer[:num_tokens]
         qo_indptr = self.qo_indptr[: num_tokens + 1]

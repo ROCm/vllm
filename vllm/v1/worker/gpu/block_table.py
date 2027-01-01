@@ -13,6 +13,7 @@ from vllm.v1.worker.gpu.buffer_utils import (
     UvaBackedTensor,
     _load_ptr,
 )
+from vllm.v1.worker.gpu.step_reuse import StepBounds
 
 
 def make_slot_mappings(
@@ -102,6 +103,10 @@ class BlockTables:
             torch.zeros_like(b.gpu) for b in self.block_tables
         ]
         self._num_dirty_rows = 0
+        # What the rows of the last gather depend on, None if that is not certain.
+        self._gathered: tuple | None = None
+        # Counts the changes of the input tables.
+        self.num_gathers = 0
 
         self.slot_mappings = make_slot_mappings(
             self.num_kv_cache_groups, self.max_num_batched_tokens, self.device
@@ -144,6 +149,8 @@ class BlockTables:
         for i in range(self.num_kv_cache_groups):
             start = self.num_blocks.np[i, req_index] if not overwrite else 0
             block_ids = new_block_ids[i]
+            if block_ids or overwrite:
+                self._gathered = None
             if self.redirect_writes_to_null_block:
                 block_ids = [0] * len(block_ids)
             end = start + len(block_ids)
@@ -177,6 +184,7 @@ class BlockTables:
         out: tuple[torch.Tensor, ...] | None = None,
         out_ptrs: torch.Tensor | None = None,
         num_computed_tokens: torch.Tensor | None = None,
+        bounds: StepBounds | None = None,
     ) -> tuple[torch.Tensor, ...]:
         """Gather the batch's block-table rows into the forward-pass tables.
 
@@ -199,6 +207,11 @@ class BlockTables:
         num_reqs = idx_mapping.shape[0]
         num_rows = num_reqs_padded
         if out is None:
+            rows = self._get_row_key(num_reqs_padded, bounds, mask_sliding_window)
+            if rows is not None and rows == self._gathered:
+                return tuple(bt[:num_reqs_padded] for bt in self.input_block_tables)
+            self._gathered = rows
+            self.num_gathers += 1
             out = tuple(self.input_block_tables)
             out_ptrs = self.input_block_table_ptrs
             num_rows = max(num_rows, self._num_dirty_rows)
@@ -223,6 +236,21 @@ class BlockTables:
         )
         return tuple(bt[:num_reqs_padded] for bt in out)
 
+    def _get_row_key(
+        self, num_rows: int, bounds: StepBounds | None, mask_sliding_window: bool
+    ) -> tuple | None:
+        if bounds is None:
+            return None
+        key: list[int | bytes] = [num_rows, bounds.layout]
+        if mask_sliding_window:
+            for reach, block_size in zip(self._sliding_window_reach, self.block_sizes):
+                if reach > 0:
+                    num_null = bounds.quotient(-reach, block_size)
+                    if num_null is None:
+                        return None
+                    key.append(num_null.clip(0).tobytes())
+        return tuple(key)
+
     def get_dummy_block_tables(self, num_reqs: int) -> tuple[torch.Tensor, ...]:
         # NOTE(woosuk): The output may be used for CUDA graph capture.
         # Therefore, this method must return the persistent tensor
@@ -232,6 +260,8 @@ class BlockTables:
         # Zero the rows so dummy runs write mamba state to the reserved null
         # block rather than through the previous real step's (stale) block
         # ids, which may point at blocks since freed and reallocated.
+        self._gathered = None
+        self.num_gathers += 1
         num_rows = max(num_reqs, self._num_dirty_rows)
         for block_table in self.input_block_tables:
             block_table[:num_rows].zero_()
@@ -240,6 +270,8 @@ class BlockTables:
         return tuple(block_table[:num_reqs] for block_table in self.input_block_tables)
 
     def clear_input_block_tables(self) -> None:
+        self._gathered = None
+        self.num_gathers += 1
         for block_table in self.input_block_tables:
             block_table.zero_()
         self._num_dirty_rows = 0

@@ -2,15 +2,22 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Faster KDA decode core for gfx1250, ReplaySSM path only. kda_mono_core() takes the same arguments as today's op.
 
-kda_mono_core(fallback)(...) launches kda2 where it is covered, everything else goes to `fallback`, the installed kernel.
+kda_mono_core(fallback)(...) launches AITER's FlyDSL kernel (see flydsl_kernel), or kda2
+for other layouts and for the gate order of PAIR_ROWS. Everything else goes to
+`fallback`, the installed kernel.
 """
 
 import ctypes
+import functools
 import os
 
 import torch
 
+from vllm.distributed.parallel_state import get_tensor_model_parallel_world_size
+from vllm.models.kimi_k3.amd.hip_kernels import flydsl_kernel
+
 K = 128
+NUM_HEADS = 96
 HEADS = (24, 12)  # heads per rank: TP4 and TP8, one kernel for each
 MAX_COLS, MAX_REQUESTS = 8, 128  # rows per request, requests per step
 _i32, _i64, _f32, _vp = ctypes.c_int32, ctypes.c_int64, ctypes.c_float, ctypes.c_void_p
@@ -62,6 +69,24 @@ def _open(name):
         [ctypes.c_int] * 4 + [_vp] * 14 + [ctypes.POINTER(_Params), _vp]
     )
     return lib
+
+
+@functools.cache
+def _flydsl():
+    """AITER's kernels, compiled and loaded: a graph capture must not compile."""
+    if not flydsl_kernel("kda_decode"):
+        return None
+    from aiter.ops.flydsl import kda_replay_decode_gfx1250 as flydsl
+
+    heads = NUM_HEADS // get_tensor_model_parallel_world_size()
+    if heads in flydsl.HEADS:
+        flydsl.preload_kda_replay_decode(heads)
+    return flydsl
+
+
+def load():
+    _flydsl()
+    return _load()
 
 
 def _load():
@@ -270,6 +295,12 @@ def kda_mono_core(fallback):
             norm_w,
             out,
         )
+        pairs = a_log.numel() == 24 and gate_rows in PAIR_ROWS
+        flydsl = None if pairs else _flydsl()
+        if flydsl is not None and flydsl.kda_replay_decode(
+            *head, num_seqs, T, lower_bound, norm_eps, cache_updates, rec, rows
+        ):
+            return
         if covered(*head, num_seqs, T, cache_updates, rec, rows):
             s = lambda t, i: t.stride(i)  # noqa: E731
             HV = a_log.numel()
@@ -282,7 +313,7 @@ def kda_mono_core(fallback):
             ptrs = [t.data_ptr() for t in (*head, rec, rows)]
             stream = torch.cuda.current_stream(proj.device).cuda_stream
             lib = _load()
-            if HV == 24 and gate_rows in PAIR_ROWS:
+            if pairs:
                 lib = _pairs
             err = lib.kda_launch(0, 1, 1, num_seqs * HV, *ptrs, ctypes.byref(p), stream)
             if err == 0:

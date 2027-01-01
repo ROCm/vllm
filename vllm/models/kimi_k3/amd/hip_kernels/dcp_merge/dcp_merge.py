@@ -5,6 +5,7 @@
 The HIP kernel takes 2, 4 or 8 ranks x 2,048 candidates and 2,048 results. Everything else goes to the installed function. No state between launches."""
 
 import ctypes
+import functools
 import os
 
 import torch
@@ -35,7 +36,22 @@ class _Args(ctypes.Structure):
 _lib = None
 
 
+@functools.cache
+def _flydsl():
+    """AITER's module if the kernel runs from there, else None."""
+    from vllm.models.kimi_k3.amd.hip_kernels import flydsl_kernel
+
+    if not flydsl_kernel("dcp_merge"):
+        return None
+    from aiter.ops.flydsl import dcp_merge_gfx1250
+
+    dcp_merge_gfx1250.preload_dcp_merge()
+    return dcp_merge_gfx1250
+
+
 def load():
+    # Compile AITER's kernels during warm-up, before any graph capture.
+    _flydsl()
     global _lib
     if _lib is None:
         lib = ctypes.CDLL(
@@ -87,6 +103,8 @@ def _fits(x, out):
 
 
 def select_dcp_candidates(gathered: torch.Tensor, out: torch.Tensor) -> None:
+    if (fly := _flydsl()) is not None and fly.try_dcp_merge(gathered, out):
+        return
     if not _fits(gathered, out):
         return _installed(gathered, out)
     if out.shape[0]:

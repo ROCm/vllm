@@ -153,4 +153,7 @@ def load_dspark_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
         can_share=draft_output_vocab_size == target_vocab_size,
     )
 
+    bind = getattr(draft_model, "bind_tp4_collectives", None)
+    if bind is not None:
+        bind(target_language_model, vllm_config)
     return draft_model

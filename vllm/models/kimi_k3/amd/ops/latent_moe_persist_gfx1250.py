@@ -12893,7 +12893,7 @@ def _build_persistent_kernel(
                     if (ua_first != 0) & (tid == 480):
                         mb_poll_one(p_shp_rdy, up_tile // 2, gen, health_ptr, 9)
                     ua_first = fx.Int32(0)
-                    # In every round, also without a group: the next round overwrites scan, so all waves must have read it (X, #230).
+                    # In every round, also without a group: the next round overwrites scan, so all waves must have read it.
                     lds_barrier()
                     if ua_on != 0:
                         if ua_mine:

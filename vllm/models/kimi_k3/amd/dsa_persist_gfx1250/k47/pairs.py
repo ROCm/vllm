@@ -51,6 +51,7 @@ from .common import (
     sort_key_to_fp32,
     traced,
     uni,
+    wave_sum_i32,
 )
 from .front_idx import (
     ARRIVE,
@@ -67,6 +68,8 @@ from .front_idx import (
 )
 
 CTRL_VERDICT = 1536  # one word per row, L1b control buffer: 8 copies, one 128-byte line per chip column (workgroup & 7)
+OWN_TOP = 1  # 1: keys of the last bin (from the upper bound on, up to half of all) are counted in registers, not by atomics on one address
+OWN_LAZY = 1  # 1: the owner loads only the groups of 2048 places that hold pairs
 REG_LOADS = 32  # 16-byte loads per lane: all NSL places of a row fit in the registers of its owner
 MAIL_ROW = (
     H_BINS + 64
@@ -82,6 +85,8 @@ MAIL_IDS = 16 * MAIL_ROW
 MAIL_QKV = MAIL_IDS + L2_ROWS * TOPK  # queries (W_UK) and KV records are visible
 MAIL_COL = MAIL_QKV + 32  # all W_FRONT columns are visible
 MAIL_WORDS = MAIL_COL + 32
+QKV_COPIES = 32
+MAIL_QKVC = 8 * MAIL_ROW
 
 
 @traced
@@ -206,11 +211,13 @@ def wait_total(addr, expect, ctrl_ptr):
 
 
 @traced
-def wait_background(mail_ptr, word, m_rows, ctrl_ptr, lane):
-    """One wave: wait until every workgroup with background tiles has arrived at counter `word`."""
+def wait_background(mail_ptr, word, m_rows, ctrl_ptr, lane, GATES: int = 0):
+    """One wave: wait until every workgroup with background tiles has arrived at counter `word`. GATES: the 192 behind the sweep."""
     if lane == fx.Int32(0):
         _ = wait_total(
-            fx.Int64(mail_ptr) + fx.Int64(word * 4), fx.Int32(BLOCKS) - m_rows, ctrl_ptr
+            fx.Int64(mail_ptr) + fx.Int64(word * 4),
+            fx.Int32(192) if const_expr(GATES) else fx.Int32(BLOCKS) - m_rows,
+            ctrl_ptr,
         )
 
 
@@ -274,6 +281,20 @@ def arrive(mail_ptr, word, live):
     if live:
         fx.atomic_add(
             gptr_i32(mail_ptr + fx.Int64(word * 4)),
+            fx.Int32(1 << ARRIVE),
+            syncscope="agent",
+        )
+
+
+@traced
+def arrive_qkv(mail_ptr, live, lane):
+    """One wave: as `arrive`, at every copy of the counter MAIL_QKV."""
+    if live & (lane < fx.Int32(QKV_COPIES)):
+        fx.atomic_add(
+            gptr_i32(
+                mail_ptr
+                + fx.Int64((fx.Int32(MAIL_QKVC) + lane * fx.Int32(32)) * fx.Int32(4))
+            ),
             fx.Int32(1 << ARRIVE),
             syncscope="agent",
         )
@@ -505,7 +526,17 @@ def select_row(
                 i(rocdl.ballot(T.i32, fx.Boolean(have != want).ir_value())) != i(0)
             ).select(i(1 << kb), i(0))
 
-        v = [ld(k) for k in range_constexpr(REG_LOADS)]
+        v = [Vec.filled(4, 0, fx.Int32) for _ in range_constexpr(REG_LOADS)]
+        if const_expr(not OWN_LAZY):
+            v = [ld(k) for k in range_constexpr(REG_LOADS)]
+        else:
+            for kb in range_constexpr(REG_LOADS // 4):
+                if i(kb * 2048) < tot:
+                    v = (
+                        v[: 4 * kb]
+                        + [ld(4 * kb + j) for j in range_constexpr(4)]
+                        + v[4 * kb + 4 :]
+                    )
         miss = i(0)
         for kb in range_constexpr(REG_LOADS // 4):
             if i(kb * 2048) < tot:
@@ -531,7 +562,25 @@ def select_row(
             t0, why = watchdog(ctrl_ptr, polls, t0)
             rocdl.s_wait_loadcnt(0)
         # Count the bins. Atomics on one address run one after the other, so empty places must not take part.
-        for kb in range_constexpr(REG_LOADS // 4):
+        n_top = i(0)
+        if const_expr(OWN_TOP):
+            for kb in range_constexpr(REG_LOADS // 4):
+                if i(kb * 2048) < tot:
+                    for j in range_constexpr(8):
+                        b = i(x(v, kb, j) >> u(ID_BITS))
+                        top = b == i(H_BINS - 1)
+                        n_top = n_top + top.select(i(1), i(0))
+                        # The last bin and empty places go to a word of the lane's own.
+                        _ = lds_atomic_add_i32(
+                            lds + i(OWN_HIST),
+                            (top | (x(v, kb, j) == u(0))).select(i(H_BINS) + tid, b)
+                            << i(2),
+                            i(1),
+                        )
+            n_top = wave_sum_i32(n_top)
+            if lane == i(0):
+                _ = lds_atomic_add_i32(lds + i(OWN_HIST), i((H_BINS - 1) * 4), n_top)
+        for kb in range_constexpr(0 if OWN_TOP else REG_LOADS // 4):
             if i(kb * 2048) < tot:
                 if i((kb + 1) * 2048) <= tot:
                     for j in range_constexpr(8):

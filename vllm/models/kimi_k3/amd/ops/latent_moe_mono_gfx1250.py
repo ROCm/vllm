@@ -22,7 +22,10 @@ from aiter.ops.triton._gluon_kernels.gfx1250.gemm.basic.gemm_a16w16 import (
 )
 from triton.experimental import gluon
 
+from vllm.logger import init_logger
 from vllm.utils.torch_utils import LayerNameType, direct_register_custom_op
+
+logger = init_logger(__name__)
 
 H = 7168
 LAT = 3584
@@ -38,10 +41,18 @@ def make_interleaved_front_weight(
     w_sgu: torch.Tensor, w_gate: torch.Tensor, w_down: torch.Tensor
 ) -> torch.Tensor:
     """Interleave w_sgu [3072, 7168] into 96 [gate16, up16] pairs + w_gate + w_down."""
-    w_g = w_sgu[:SH_I].view(SH_I // 16, 16, H)
-    w_u = w_sgu[SH_I:].view(SH_I // 16, 16, H)
-    w_sgu_ilv = torch.stack([w_g, w_u], dim=1).reshape(2 * SH_I, H)
-    return torch.cat([w_sgu_ilv, w_gate, w_down], dim=0).contiguous()
+    # Copies into one new tensor instead of torch.stack + torch.cat: the first large
+    # torch.cat after loading the weights sometimes never returned at startup.
+    n_gate = w_gate.shape[0]
+    out = torch.empty(
+        (2 * SH_I + n_gate + w_down.shape[0], H), dtype=w_sgu.dtype, device=w_sgu.device
+    )
+    w_sgu_ilv = out[: 2 * SH_I].view(SH_I // 16, 2, 16, H)
+    w_sgu_ilv[:, 0].copy_(w_sgu[:SH_I].view(SH_I // 16, 16, H))
+    w_sgu_ilv[:, 1].copy_(w_sgu[SH_I:].view(SH_I // 16, 16, H))
+    out[2 * SH_I : 2 * SH_I + n_gate].copy_(w_gate)
+    out[2 * SH_I + n_gate :].copy_(w_down)
+    return out
 
 
 def make_folded_up_weight(w_up: torch.Tensor, w_lnorm: torch.Tensor) -> torch.Tensor:
@@ -1002,7 +1013,9 @@ def run_latent_moe_mono(
             norm_eps=norm_eps,
             routed_scaling_factor=routed_scaling_factor,
             act_mode=persist_act_mode,
-            shard_front=bool(shard_front and peer_ctx is not None and peer_ctx.tp_ranks == 4),
+            shard_front=bool(
+                shard_front and peer_ctx is not None and peer_ctx.tp_ranks == 4
+            ),
             peer_ctx=peer_ctx,
             out=out,
         )
@@ -1062,7 +1075,13 @@ def run_latent_moe_mono(
     if m_rows <= TAIL_FUSED_MAX_M:
         return (
             fused_tail_tdm(
-                sh_act, w_sdown, fused, w_up_eff, shard_start, norm_eps=norm_eps, out=out
+                sh_act,
+                w_sdown,
+                fused,
+                w_up_eff,
+                shard_start,
+                norm_eps=norm_eps,
+                out=out,
             ),
             False,
         )
@@ -1137,6 +1156,89 @@ direct_register_custom_op(
 )
 
 
+def _launch_stageb_k2(
+    core: torch.Tensor,
+    w_o: torch.Tensor,
+    prefix_sum: torch.Tensor,
+    block_residual: torch.Tensor,
+    mlp_ares_norm_w: torch.Tensor,
+    mlp_ares_qk_w: torch.Tensor,
+    post_attn_ln_w: torch.Tensor,
+    next_ares_norm_w: torch.Tensor | None,
+    next_ares_qk_w: torch.Tensor | None,
+    next_out_norm_w: torch.Tensor | None,
+    layer_name: LayerNameType,
+    mlp_num_blocks: int,
+    mlp_reset: bool,
+    mlp_ares_eps: float,
+    post_attn_ln_eps: float,
+    next_num_blocks: int,
+    next_block_write_idx: int,
+    next_ares_eps: float,
+    next_out_eps: float,
+    **merged,
+) -> torch.Tensor:
+    from vllm.distributed import get_tensor_model_parallel_rank
+    from vllm.model_executor.layers.fused_moe.runner.moe_runner import (
+        _resolve_layer_name,
+        get_layer_from_name,
+    )
+    from vllm.models.kimi_k3.amd.ops.latent_moe_persist_select import (
+        SHORT_A4W4,
+        SHORT_MAX_ROWS,
+        short_module,
+    )
+
+    runner = get_layer_from_name(_resolve_layer_name(layer_name))
+    state = runner._mono_state
+    shard_start = get_tensor_model_parallel_rank() * runner._up_proj_shard_size
+    pw = state["persist_weights"]
+    if SHORT_A4W4 and core.shape[0] <= SHORT_MAX_ROWS:
+        run_k2 = short_module().run_latent_moe_persist_k2
+        peer_ctx, act_mode = state["short_peer_ctx"], "a4w4"
+    else:
+        from vllm.models.kimi_k3.amd.ops.latent_moe_persist_gfx1250 import (
+            run_latent_moe_persist_k2 as run_k2,
+        )
+
+        peer_ctx, act_mode = state["peer_ctx"], state.get("persist_act_mode", "a8w4")
+    return run_k2(
+        core=core,
+        w_o=w_o,
+        prefix_sum=prefix_sum,
+        block_residual=block_residual,
+        mlp_ares_norm_w=mlp_ares_norm_w,
+        mlp_ares_qk_w=mlp_ares_qk_w,
+        post_attn_ln_w=post_attn_ln_w,
+        w_front_ilv=state["w_front_ilv"],
+        b_gate=state["b_gate"],
+        w_sdown=state["w_sdown"],
+        w13_sh=pw["w13_sh"],
+        w13_scale_sh=pw["w13_scale_sh"],
+        w2_sh=pw["w2_sh"],
+        w2_scale_sh=pw["w2_scale_sh"],
+        w_up_eff=state["w_up_eff"],
+        peer_ctx=peer_ctx,
+        mlp_num_blocks=mlp_num_blocks,
+        mlp_reset=mlp_reset,
+        mlp_ares_eps=mlp_ares_eps,
+        post_attn_ln_eps=post_attn_ln_eps,
+        shard_start=shard_start,
+        norm_eps=state["norm_eps"],
+        routed_scaling_factor=state["routed_scaling_factor"],
+        act_mode=act_mode,
+        shard_front=state.get("shard_front", False),
+        next_ares_norm_w=next_ares_norm_w,
+        next_ares_qk_w=next_ares_qk_w,
+        next_out_norm_w=next_out_norm_w,
+        next_num_blocks=next_num_blocks,
+        next_block_write_idx=next_block_write_idx,
+        next_ares_eps=next_ares_eps,
+        next_out_eps=next_out_eps,
+        **merged,
+    )
+
+
 def _kimi_k3_stageb_k2_post_op(
     core: torch.Tensor,
     w_o: torch.Tensor,
@@ -1158,53 +1260,93 @@ def _kimi_k3_stageb_k2_post_op(
     next_ares_eps: float,
     next_out_eps: float,
 ) -> torch.Tensor:
-    from vllm.distributed import get_tensor_model_parallel_rank
-    from vllm.model_executor.layers.fused_moe.runner.moe_runner import (
-        _resolve_layer_name,
-        get_layer_from_name,
-    )
-    from vllm.models.kimi_k3.amd.ops.latent_moe_persist_gfx1250 import (
-        run_latent_moe_persist_k2,
+    return _launch_stageb_k2(
+        core,
+        w_o,
+        prefix_sum,
+        block_residual,
+        mlp_ares_norm_w,
+        mlp_ares_qk_w,
+        post_attn_ln_w,
+        next_ares_norm_w,
+        next_ares_qk_w,
+        next_out_norm_w,
+        layer_name,
+        mlp_num_blocks,
+        mlp_reset,
+        mlp_ares_eps,
+        post_attn_ln_eps,
+        next_num_blocks,
+        next_block_write_idx,
+        next_ares_eps,
+        next_out_eps,
     )
 
-    runner = get_layer_from_name(_resolve_layer_name(layer_name))
-    state = runner._mono_state
-    shard_start = get_tensor_model_parallel_rank() * runner._up_proj_shard_size
-    pw = state["persist_weights"]
-    return run_latent_moe_persist_k2(
-        core=core,
-        w_o=w_o,
-        prefix_sum=prefix_sum,
-        block_residual=block_residual,
-        mlp_ares_norm_w=mlp_ares_norm_w,
-        mlp_ares_qk_w=mlp_ares_qk_w,
-        post_attn_ln_w=post_attn_ln_w,
-        w_front_ilv=state["w_front_ilv"],
-        b_gate=state["b_gate"],
-        w_sdown=state["w_sdown"],
-        w13_sh=pw["w13_sh"],
-        w13_scale_sh=pw["w13_scale_sh"],
-        w2_sh=pw["w2_sh"],
-        w2_scale_sh=pw["w2_scale_sh"],
-        w_up_eff=state["w_up_eff"],
-        peer_ctx=state["peer_ctx"],
-        mlp_num_blocks=mlp_num_blocks,
-        mlp_reset=mlp_reset,
-        mlp_ares_eps=mlp_ares_eps,
-        post_attn_ln_eps=post_attn_ln_eps,
-        shard_start=shard_start,
-        norm_eps=state["norm_eps"],
-        routed_scaling_factor=state["routed_scaling_factor"],
-        act_mode=state.get("persist_act_mode", "a8w4"),
-        shard_front=state.get("shard_front", False),
-        next_ares_norm_w=next_ares_norm_w,
-        next_ares_qk_w=next_ares_qk_w,
-        next_out_norm_w=next_out_norm_w,
-        next_num_blocks=next_num_blocks,
-        next_block_write_idx=next_block_write_idx,
-        next_ares_eps=next_ares_eps,
-        next_out_eps=next_out_eps,
+
+def run_stageb_k2_with_kda(
+    *args, kda: dict, layer_idx: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """K2 of layer i and the KDA core of layer i + 1 in one launch. `args` are the
+    arguments of kimi_k3_stageb_k2_post, `kda` comes from
+    KimiK3DeltaAttention.merged_decode_inputs. Returns the KDA input (normalized)
+    and the core [M, 3072]. The KDA state is updated: never run that KDA again."""
+    from vllm.models.kimi_k3.amd.ops.latent_moe_persist_select import (
+        merged_outputs,
+        short_module,
     )
+
+    core = args[0]
+    out, next_core = merged_outputs(layer_idx, core.shape[0], core.device)
+    desc = short_module().pack_kda_desc(core.device, x=out, core_buf=next_core, **kda)
+    logger.info_once(
+        "Kimi-K3.1 merged MoE + KDA decode launch: layer %d, %d rows",
+        layer_idx,
+        core.shape[0],
+    )
+    _launch_stageb_k2(*args, out=out, kda_desc=desc, kda_w_in=kda["w_in"])
+    return out, next_core
+
+
+def run_stageb_k2_with_dsa(
+    *args, dsa, layer_idx: int
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Try K2 + the next DSA front, then its existing k47 L1b on the same stream.
+
+    Before the callback the output buffer is only an address. After the callback
+    K2 and index-cache writes are committed and it is unsafe to retry either one.
+    """
+    from vllm.models.kimi_k3.amd.ops.latent_moe_persist_select import (
+        merged_outputs,
+        short_module,
+    )
+
+    core = args[0]
+    out, next_core = merged_outputs(layer_idx, core.shape[0], core.device)
+    issued = False
+
+    def merged_front(*front_args):
+        nonlocal issued
+        if issued or len(front_args) != 41:
+            raise RuntimeError("expected exactly one k47 front with sample keys")
+        desc = short_module().pack_dsa_desc(core.device, front_args[:-1], 2)
+        issued = True
+        _launch_stageb_k2(*args, out=out, dsa_desc=desc)
+
+    result, fused_o = dsa.forward_decode(
+        out, merged_front=merged_front, merged_core=next_core
+    )
+    if not issued:
+        if result is not None or fused_o:
+            raise RuntimeError("DSA executed without its merged front")
+        return torch.ops.vllm.kimi_k3_stageb_k2_post(*args), None
+    if result is not next_core or fused_o:
+        raise RuntimeError("merged DSA did not return the requested core")
+    logger.info_once(
+        "Kimi-K3.1 merged MoE + DSA decode, layer %d, %d rows",
+        layer_idx,
+        core.shape[0],
+    )
+    return out, next_core
 
 
 def _kimi_k3_stageb_k2_post_fake(

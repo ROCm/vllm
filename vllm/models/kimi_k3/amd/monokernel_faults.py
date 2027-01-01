@@ -5,8 +5,9 @@
 The persistent kernels (KDA, latent MoE, DSA, DSpark draft) end every wait for another
 workgroup or rank after some seconds and then set a fault word. The results of that launch
 are wrong, but the launch ends normally. No kernel clears its word, so it can be read later.
-The HIP kernel vup_exchange (DCP 4 and 8) does the same. Its own reader is the next eager
-call, which a server that replays full decode graphs may not make for a long time.
+The DCP exchange kernels (vup_exchange, and AITER's version of exchange) do the same. Their
+own reader is the next eager call, which a server that replays full decode graphs may not make
+for a long time.
 
 Once per step one small launch collects all fault words of this GPU. They are copied to the
 host with the step's output, and are read after the event that the output waits for anyway.
@@ -52,13 +53,17 @@ _AMD = "vllm.models.kimi_k3.amd."
 _KDA = _AMD + "kda_mono.kda_persist_gfx1250"
 _KDA_FLOW = _AMD + "kda_mono.kda_flow_gfx1250"
 _MOE = _AMD + "ops.latent_moe_persist_gfx1250"
+_SHORT_MOE = _AMD + "ops.kda_moe_a4w4_gfx1250"
 _DSA = _AMD + "dsa_persist_gfx1250."
 _VUP_EXCHANGE = _AMD + "hip_kernels.vup_exchange.vupx"
+_EXCHANGE = _AMD + "hip_kernels.exchange.flydsl"
 _DSA_PATHS = ("monokernel_v37", "k20.monokernel", "k47.monokernel", "v13.monokernel")
 
 # Limit for the other ranks' checks. Longer than the longest wait inside a persistent
 # kernel (5 s). The limit of vup_exchange is added to it and to EXIT_SECONDS if it is on.
 RANK_WAIT_SECONDS = 60.0
+# AITER's exchange kernels count trips of their waits, which are minutes.
+FLYDSL_EXCHANGE_SECONDS = 600.0
 # The same after warm-up, which can take much longer on one rank than on another.
 WARMUP_WAIT_SECONDS = 600.0
 # A rank with a fault ends itself after this time if the engine has not ended it before.
@@ -105,7 +110,12 @@ def _find_words(draft_model: Any) -> Iterator[FaultWord]:
     if (flow := sys.modules.get(_KDA_FLOW)) is not None:
         for (_, rows), sc in flow._SCRATCH.items():
             yield _word("KDA", f"flow kernel, up to {rows} rows", sc["health"])
-    if (moe := sys.modules.get(_MOE)) is not None:
+    for name in (_MOE, _SHORT_MOE):
+        if (moe := sys.modules.get(name)) is None:
+            continue
+        if name == _SHORT_MOE:
+            for sc in moe._K3_KDA_SCRATCH_CACHE.values():
+                yield _word("KDA", "in the A4W4 MoE launch", sc["health"])
         for (_, mode), bufs in moe._DEVICE_BUFFERS.items():
             yield _word(
                 "MoE", f"{mode} launch number", bufs["gen_state"], is_fault=False
@@ -136,11 +146,16 @@ def _find_words(draft_model: Any) -> Iterator[FaultWord]:
                 elif name.startswith("ctrl_"):
                     yield _word("DSA", f"{path}, {name[4:]}", ctrl, word)
     if (box := _vup_exchange()) is not None:
-        yield FaultWord("DCP exchange", "vup_exchange", box.flag.value, box)
+        if (op := getattr(box, "op", None)) is not None:
+            yield _word("DCP exchange", "vup_exchange", op.error_word)
+        else:
+            yield FaultWord("DCP exchange", "vup_exchange", box.flag.value, box)
+    if (op := _exchange()) is not None:
+        yield _word("DCP exchange", "exchange", op.error_word)
     if (mono := _draft_mono(draft_model)) is not None:
-        for part in (mono.persist, mono.head):
+        parts = {"attention": mono.persist, "head": mono.head, "Markov loop": mono.loop}
+        for name, part in parts.items():
             if part is not None:
-                name = "attention" if part is mono.persist else "head"
                 yield _word("draft", name, part.health, record_words=8)
 
 
@@ -157,6 +172,16 @@ def _vup_exchange() -> Any:
     return getattr(get_dcp_group(), "_k31_vupx", None)
 
 
+def _exchange() -> Any:
+    """AITER's exchange kernel, or None. The HIP one has no word that can be read."""
+    if _EXCHANGE not in sys.modules:
+        return None
+    from vllm.distributed.parallel_state import get_dcp_group
+
+    inbox = getattr(get_dcp_group(), "_k31_merge_inbox", None)
+    return None if inbox is None else getattr(inbox.pool, "op", None)
+
+
 def _uses_vup_exchange(parallel_config: Any) -> bool:
     if parallel_config.decode_context_parallel_size not in (4, 8):
         return False
@@ -165,7 +190,7 @@ def _uses_vup_exchange(parallel_config: Any) -> bool:
     return "vup_exchange" in picked()
 
 
-def _uses_exchange(vllm_config: Any) -> bool:
+def _uses_hip_exchange(vllm_config: Any) -> bool:
     """Whether the DSA kernel may call the HIP kernel exchange. It counts its given up waits
     in a variable of its library that has no address outside, so it cannot be checked."""
     if (
@@ -173,9 +198,23 @@ def _uses_exchange(vllm_config: Any) -> bool:
         or vllm_config.parallel_config.decode_context_parallel_size == 1
     ):
         return False
-    from vllm.models.kimi_k3.amd.hip_kernels import picked
+    from vllm.models.kimi_k3.amd.hip_kernels import flydsl_kernel, picked
 
-    return "exchange" in picked()
+    return "exchange" in picked() and not flydsl_kernel("exchange")
+
+
+def _exchange_seconds(parallel_config: Any) -> float:
+    """How long an exchange kernel waits for another rank, at most."""
+    from vllm.models.kimi_k3.amd.hip_kernels import flydsl_kernel, picked
+
+    if parallel_config.decode_context_parallel_size == 1:
+        return 0.0
+    names = picked() & {"exchange", "vup_exchange"}
+    if any(map(flydsl_kernel, names)):
+        return FLYDSL_EXCHANGE_SECONDS
+    if _uses_vup_exchange(parallel_config):
+        return float(os.environ.get("VLLM_K31_EXCHANGE_LIMIT_S", "120"))
+    return 0.0
 
 
 def _growing(draft_model: Any) -> Iterator[Any]:
@@ -183,7 +222,11 @@ def _growing(draft_model: Any) -> Iterator[Any]:
     for name, attr in ((_KDA, "_SCRATCH_CACHE"), (_KDA_FLOW, "_SCRATCH")):
         if (module := sys.modules.get(name)) is not None:
             yield getattr(module, attr)
-    if (moe := sys.modules.get(_MOE)) is not None:
+    for name in (_MOE, _SHORT_MOE):
+        if (moe := sys.modules.get(name)) is None:
+            continue
+        if name == _SHORT_MOE:
+            yield moe._K3_KDA_SCRATCH_CACHE
         yield moe._DEVICE_BUFFERS
         yield moe._PEER_CTX_CACHE
     for path in _DSA_PATHS:
@@ -195,10 +238,11 @@ def _growing(draft_model: Any) -> Iterator[Any]:
                 yield ws.ctrls_l1b_dcp
                 yield ws.ctrls_dcp_l2a
                 yield ws.ctrls_dcp_l2b
-    if (box := _vup_exchange()) is not None:
-        yield (box,)
+    for box in (_vup_exchange(), _exchange()):
+        if box is not None:
+            yield (box,)
     if (mono := _draft_mono(draft_model)) is not None:
-        yield (mono.persist,) if mono.head is None else (mono.persist, mono.head)
+        yield [p for p in (mono.persist, mono.head, mono.loop) if p is not None]
 
 
 class RankBoard:
@@ -367,10 +411,11 @@ class MonoKernelFaults:
             getattr(kernel_config, flag) for flag in MONOKERNEL_FLAGS
         ):
             return None
-        if _uses_exchange(vllm_config):
+        if _uses_hip_exchange(vllm_config):
             raise ValueError(
                 "The HIP kernel exchange can give up a wait without a word that the fault "
-                "check can read. Take it out of VLLM_K31_HIP_KERNELS, or switch the check "
+                "check can read. Use its FlyDSL version (VLLM_K31_FLYDSL_KERNELS), take it "
+                "out of VLLM_K31_HIP_KERNELS, or switch the check "
                 f'off with additional_config {{"{SWITCH}": false}}.'
             )
         from vllm.distributed import get_tp_group
@@ -389,11 +434,7 @@ class MonoKernelFaults:
             )
         logger.info_once("Fault check of the decode kernels is on.")
         num_layers = vllm_config.model_config.get_total_num_hidden_layers()
-        exchange_seconds = (
-            float(os.environ.get("VLLM_K31_EXCHANGE_LIMIT_S", "120"))
-            if vup_exchange
-            else 0.0
-        )
+        exchange_seconds = _exchange_seconds(parallel)
         faults = MonoKernelFaults(
             device,
             tp.rank_in_group,

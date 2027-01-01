@@ -1421,7 +1421,7 @@ class GroupCoordinator:
     def destroy(self):
         if hasattr(self, "_k31_merge_inbox"):
             inbox = self._k31_merge_inbox
-            torch.cuda.synchronize(inbox.rounds.device)
+            torch.cuda.synchronize(inbox.device)
             torch.distributed.barrier(group=self.cpu_group)
             inbox.pool.close_peer_buffers()
             torch.distributed.barrier(group=self.cpu_group)

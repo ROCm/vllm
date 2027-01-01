@@ -7,6 +7,7 @@ and LSEs to their owners and merges the local heads in this same launch.
 Local products stay FP32, peer messages are BF16 as in the original kernel.
 Managers agree at setup. Launches must be serialized in the same order on all
 ranks. Missing data poisons output and sets the persistent host error flag.
+The HIP kernel is in vupx.hip. flydsl.py has AITER's kernel (see flydsl_kernel).
 """
 
 import ctypes
@@ -14,6 +15,7 @@ import functools
 import hashlib
 import logging
 import os
+import sys
 from pathlib import Path
 
 import torch
@@ -21,12 +23,19 @@ import torch.distributed as dist
 
 logger = logging.getLogger("vllm.k31_hip_kernels")
 
+NAME = "HIP"
 LATENT, DIM = 512, 128
 LAYOUTS = {(4, 24), (4, 12), (8, 12)}
 MAX_SEQS = 8192  # requests whose empty shards the kernel masks itself
 SMALL, LARGE = 8, 256  # blocks of 32 rows per head: per-sender capacity
 VARIANT, LAG = 1, 128  # existing general policy
+# What has to be the same on every rank of a group
+SOURCES = [Path(__file__).with_name(name) for name in ("vupx.py", "libvupx.so")]
 _VP = ctypes.c_void_p
+
+
+def fits(ranks, heads):
+    return (ranks, heads) in LAYOUTS
 
 
 @functools.cache
@@ -67,6 +76,8 @@ def _device(device):
 
 class Exchange:
     """The inboxes of one DCP group. All ranks create and close it together."""
+
+    ALIGN = 16  # bytes, of the result
 
     def __init__(self, group, device, heads):
         self.ranks, self.heads = group.world_size, heads
@@ -149,12 +160,16 @@ class Exchange:
         self._gather(None)
         self._release()
 
-    def run(self, o, lse, w_uv, out, seq_lens, query_start_loc):
+    def check(self):
+        """Raise if an earlier call has given up."""
         if ctypes.c_uint32.from_address(self.host.value).value:
             raise RuntimeError(
                 "DCP exchange: a message from another rank did not arrive within "
                 f"{self.ticks / 1e8:.0f} s"
             )
+
+    def run(self, o, lse, w_uv, out, seq_lens, query_start_loc):
+        self.check()
         # Nothing below may leave this call out: the other ranks count on it.
         if (
             any(t.device != o.device for t in (lse, w_uv, out))
@@ -199,10 +214,15 @@ class Exchange:
         }
         if (
             not out.is_contiguous()
-            or out.data_ptr() % 16
+            or out.data_ptr() % self.ALIGN
             or out.untyped_storage().data_ptr() in used
         ):
             dst = torch.empty_like(out, memory_format=torch.contiguous_format)
+        self.launch(o, w_uv, lse, dst, seq_lens, query_start_loc)
+        if dst is not out:
+            out.copy_(dst)
+
+    def launch(self, o, w_uv, lse, dst, seq_lens, query_start_loc):
         size = SMALL if o.shape[0] <= SMALL * 32 else LARGE
         ptr = [None if t is None else t.data_ptr() for t in (seq_lens, query_start_loc)]
         ptr = [*(t.data_ptr() for t in (o, w_uv, lse, dst)), *ptr]
@@ -225,8 +245,6 @@ class Exchange:
             load().vx_run_ex(stream, ptr, val, VARIANT, self.ranks, self.heads),
             "launch",
         )
-        if dst is not out:
-            out.copy_(dst)
 
 
 def merge(manager, o, lse, w_uv, out, seq_lens=None, query_start_loc=None):
@@ -262,15 +280,25 @@ def _gather(cpu, n, data):
     return out
 
 
+def _engine():
+    """The module with the Exchange to use: this one or flydsl."""
+    from vllm.models.kimi_k3.amd.hip_kernels import flydsl_kernel
+
+    if flydsl_kernel("vup_exchange"):
+        from vllm.models.kimi_k3.amd.hip_kernels.vup_exchange import flydsl
+
+        return flydsl
+    return sys.modules[__name__]
+
+
 @functools.cache
-def _identity():
-    root = Path(__file__).parent
+def _identity(engine):
     boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
     if not boot:
         raise RuntimeError("Missing host boot ID")
     key = hashlib.sha256(boot.encode())
-    for f in ("vupx.py", "libvupx.so"):
-        key.update((root / f).read_bytes())
+    for f in engine.SOURCES:
+        key.update(Path(f).read_bytes())
     return key.digest()
 
 
@@ -296,12 +324,13 @@ def attach(manager, heads, latent, dtype, base_e):
         if existing is not None
         else "failed"
     )
-    vote = None
+    vote = engine = None
     try:
+        engine = _engine()
         if (
             ranks == group.world_size
             and dist.get_rank(cpu) == group.rank_in_group
-            and (ranks, heads) in LAYOUTS
+            and engine.fits(ranks, heads)
             and latent == LATENT
             and dtype == torch.bfloat16
             and base_e
@@ -314,7 +343,7 @@ def attach(manager, heads, latent, dtype, base_e):
                 )
             )
         ):
-            vote = (state, ranks, heads, _identity())
+            vote = (state, ranks, heads, _identity(engine))
     except Exception as error:
         logger.warning("DCP projection veto: %s", error)
     votes = _gather(cpu, ranks, vote)
@@ -323,8 +352,8 @@ def attach(manager, heads, latent, dtype, base_e):
     if state == "new":
         group._k31_vupx = None
         try:
-            group._k31_vupx = Exchange(group, manager.device, heads)
-            logger.info("HIP kernel vup_exchange is on")
+            group._k31_vupx = engine.Exchange(group, manager.device, heads)
+            logger.info("%s kernel vup_exchange is on", engine.NAME)
         except Exception as error:
-            logger.warning("HIP kernel vup_exchange is not used: %s", error)
+            logger.warning("%s kernel vup_exchange is not used: %s", engine.NAME, error)
     return None if group._k31_vupx is None else functools.partial(merge, manager)

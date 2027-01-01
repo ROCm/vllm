@@ -45,6 +45,7 @@ from flydsl.expr.typing import Vector as Vec
 from .common import (
     BLOCKS,
     CPOL_DEV,
+    CPOL_HT,
     CPOL_NT,
     CTRL_EPOCH,
     CTRL_REF_EPOCH,
@@ -80,6 +81,8 @@ from .common import (
     raw_barrier,
     rsrc,
     sort_key_to_fp32,
+    tdm_gather_vnop,
+    tdm_load_2d_vnop,
     traced,
     wave_ballot_scan,
     wave_max_f32,
@@ -1095,13 +1098,7 @@ def stage_sparse_mla_dcp(
                     pad_amount=16,
                     index_size=32,
                 )
-                rocdl.tensor_load_to_lds(
-                    desc.dgroup0,
-                    desc.dgroup1,
-                    desc.dgroup2,
-                    desc.dgroup3,
-                    _zero_dgroup_v8i32(),
-                )
+                tdm_gather_vnop(desc, _zero_dgroup_v8i32())
 
             # Overlapped prologue: Wave 0 loads 24 Q heads via 1 TDM; waves 0..3 fire tiles 0..2; waves 4..7 zero Q_LDS[24..31] & precompute slots!
             if wave < fx.Int32(4):
@@ -1121,7 +1118,7 @@ def stage_sparse_mla_dcp(
                             fx.make_layout((N_HEADS, 640), (_MLA_ROW_LDS, 1)),
                         )
                     )
-                    tdm_ops.tensor_load_2d(
+                    tdm_load_2d_vnop(
                         tdm_ops.make_tensor_descriptor_2d(
                             global_ptr=g_q,
                             lds_memref=l_q,
@@ -2029,7 +2026,7 @@ def stage_dcp_vup_gate(
             sa = lds_base + fx.Int32(s * stage_bytes)
             sb = sa + fx.Int32(a_stage_bytes)
             a_gaddr = a_h_ptr + fx.Int64(k_off * 2)
-            tdm_ops.tensor_load_2d(
+            tdm_load_2d_vnop(
                 tdm_ops.make_tensor_descriptor_2d(
                     global_ptr=fx.Tensor(
                         fx.make_view(
@@ -2052,12 +2049,13 @@ def stage_dcp_vup_gate(
                     pad_amount=lds_pad,
                     num_warps=8,
                     oob_outer_bound=m_rows,
-                )
+                ),
+                cache_policy=CPOL_HT,
             )
             b_gaddr = w_h_ptr + (
                 fx.Int64(n_start) * fx.Int64(KV_LORA) + fx.Int64(k_off)
             ) * fx.Int64(2)
-            tdm_ops.tensor_load_2d(
+            tdm_load_2d_vnop(
                 tdm_ops.make_tensor_descriptor_2d(
                     global_ptr=fx.Tensor(
                         fx.make_view(
@@ -2079,9 +2077,9 @@ def stage_dcp_vup_gate(
                     pad_interval=BK,
                     pad_amount=lds_pad,
                     num_warps=8,
-                    cache_policy=CPOL_NT,
                     oob_outer_bound=fx.Int32(BN),
-                )
+                ),
+                cache_policy=CPOL_NT,
             )
 
         # Fire BOTH K-tiles (0 and 256) immediately back-to-back with all 8 waves!

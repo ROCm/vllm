@@ -896,6 +896,8 @@ class MambaSpecDecodeGPUContext:
     # persistent output for the once-per-step, all-group aligned-index launch.
     # shape: [num_groups, max_num_reqs, 1 + num_speculative_blocks].
     aligned_state_indices: torch.Tensor | None = None
+    # What the last result depends on, None if that is not certain.
+    aligned_state_key: tuple[int, int] | None = None
 
     # Flag to track if metadata has been populated
     is_initialized: bool = False
@@ -1246,8 +1248,12 @@ class MambaSpecDecodeGPUContext:
         self,
         seq_lens: torch.Tensor,
         num_reqs: int,
+        key: tuple[int, int] | None = None,
     ) -> torch.Tensor:
-        """Compute every Mamba group's aligned physical state IDs in one launch."""
+        """Compute every Mamba group's aligned physical state IDs in one launch.
+
+        The last result is kept if it had the same key.
+        """
         assert self.is_initialized
         assert seq_lens.is_cuda or seq_lens.is_xpu
         assert 0 <= num_reqs <= seq_lens.shape[0]
@@ -1255,6 +1261,9 @@ class MambaSpecDecodeGPUContext:
         assert num_reqs <= self.aligned_state_indices.shape[1]
         if num_reqs == 0:
             return self.aligned_state_indices[:, :0]
+        if key is not None and key == self.aligned_state_key:
+            return self.aligned_state_indices[:, :num_reqs]
+        self.aligned_state_key = key
 
         num_state_slots = self.aligned_state_indices.shape[2]
         block_rows = 32

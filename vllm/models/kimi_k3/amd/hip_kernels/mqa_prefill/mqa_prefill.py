@@ -21,6 +21,10 @@ from aiter.ops.triton.utils._triton import arch_info
 
 MIN_ROWS = 32  # with fewer rows (SMALL_ROWS) the installed kernel adds in FP32
 BLOCK_ROWS, TILE_KEYS = 8, 256  # rows of a workgroup, keys of a tile
+# AITER's kernel can take up to 3% longer than ours with more rows of several prompts.
+# From about 33 M logits on, a GPU under steady load can lower its clock for that kernel
+# and not for ours: up to 8% longer. The limit is well below that.
+FLYDSL_ROWS, FLYDSL_LOGITS = 4096, 24_000_000
 
 
 class _Args(ctypes.Structure):
@@ -37,7 +41,22 @@ class _Args(ctypes.Structure):
 
 
 @functools.cache
+def _flydsl():
+    """AITER's module, with its kernel loaded, if it runs from there, else None."""
+    from vllm.models.kimi_k3.amd.hip_kernels import flydsl_kernel
+
+    if not flydsl_kernel("mqa_prefill"):
+        return None
+    from aiter.ops.flydsl import mxfp4_mqa_logits_gfx1250
+
+    mxfp4_mqa_logits_gfx1250.preload_mxfp4_mqa_logits()
+    return mxfp4_mqa_logits_gfx1250
+
+
+@functools.cache
 def load():
+    """Load the kernels during warm-up."""
+    _flydsl()
     here = os.path.dirname(os.path.abspath(__file__))
     launch = ctypes.CDLL(os.path.join(here, "libmqa_prefill.so")).launch_pf
     launch.argtypes = [ctypes.POINTER(_Args), ctypes.c_void_p]
@@ -53,11 +72,10 @@ def _on_gpu(x):
     )
 
 
-def _fits(q, q_scale, kv, kv_scale, weights, starts, ends, out):
+def _fits(rows, keys, q, q_scale, kv, kv_scale, weights, starts, ends, out):
     """The kernel can use these tensors. out None: a new tensor, which always fits."""
     if q.dim() != 3 or kv.dim() != 2:
         return False
-    rows, keys = q.shape[0], kv.shape[0]
     # above: groups * blocks and key offsets no longer fit the 32 bits of the kernel
     if not (MIN_ROWS <= rows < 1 << 18 and 0 < keys < 1 << 28):
         return False
@@ -162,9 +180,14 @@ def mxfp4_mqa_logits(
     prompts: how many prompts the rows belong to, if known. Only the speed depends on it.
     """
     tensors = (q, q_scale, kv, kv_scale, weights, cu_starts, cu_ends)
-    if clean_logits or not (_fits(*tensors, out) and _on_gpu(q)):
-        return _installed(*tensors, clean_logits, out, max_window)
     rows, keys = q.shape[0], kv.shape[0]
+    fits = (rows <= FLYDSL_ROWS or prompts == 1) and rows * keys <= FLYDSL_LOGITS
+    if fits and (fly := _flydsl()) is not None:
+        call = *tensors, clean_logits, out, max_window, prompts
+        if (plan := fly.plan_mxfp4_mqa_logits(*call)) is not None:
+            return fly.mxfp4_mqa_logits(*call, plan=plan)
+    if clean_logits or not (_fits(rows, keys, *tensors, out) and _on_gpu(q)):
+        return _installed(*tensors, clean_logits, out, max_window)
     if out is None:
         cols = triton.cdiv(keys, 256) * 256
         out = torch.empty(rows, cols, dtype=torch.float32, device=q.device)[:, :keys]

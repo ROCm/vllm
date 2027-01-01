@@ -10,6 +10,7 @@ import torch
 from vllm.triton_utils import tl, triton
 from vllm.utils import random_uuid
 from vllm.utils.math_utils import cdiv
+from vllm.v1.worker.gpu.step_reuse import InputReuse, StepBounds
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.attn_utils import FastPrefillBatchMetadata
@@ -37,6 +38,7 @@ class InputBuffers:
         self.dcp_local_seq_lens = torch.zeros(
             max_num_reqs, dtype=torch.int32, device=device
         )
+        self.reuse = InputReuse(device)
 
 
 @dataclass(slots=True)
@@ -135,6 +137,9 @@ class InputBatch:
     # group_id -> {row_idx: (checkpoint_offset, checkpoint_block_id)}.
     mamba_prefill_checkpoints: dict[int, dict[int, tuple[int, int]]] | None = None
 
+    # Lets the step skip launches that would change nothing.
+    bounds: StepBounds | None = None
+
     @classmethod
     def make_dummy(
         cls,
@@ -146,6 +151,7 @@ class InputBatch:
         uniform_token_count: int | None = None,
     ) -> "InputBatch":
         assert 0 < num_reqs <= num_tokens
+        input_buffers.reuse.reset()
         device = input_buffers.device
         num_reqs_after_padding = num_reqs
         num_tokens_after_padding = num_tokens
@@ -778,3 +784,56 @@ def expand_idx_mapping(
         BLOCK_SIZE=triton.next_power_of_2(max_expand_len),
     )
     return expanded_idx_mapping, expanded_local_pos
+
+
+@triton.jit
+def _count_drafts_kernel(
+    num_drafted_ptr,
+    num_verified_ptr,
+    draft_tokens_ptr,
+    draft_tokens_stride,
+    idx_mapping_ptr,
+    cu_num_logits_ptr,
+    num_bonus_tokens,
+    NUM_DRAFTS: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    row = tl.program_id(0)
+    req_state_idx = tl.load(idx_mapping_ptr + row)
+    block = tl.arange(0, BLOCK_SIZE)
+    draft_tokens = tl.load(
+        draft_tokens_ptr + req_state_idx * draft_tokens_stride + block,
+        mask=block < NUM_DRAFTS,
+        other=-1,
+    )
+    num_drafted = tl.sum((draft_tokens != -1).to(tl.int64))
+    num_logits = tl.load(cu_num_logits_ptr + row + 1) - tl.load(cu_num_logits_ptr + row)
+    tl.store(num_drafted_ptr + row, num_drafted)
+    tl.store(
+        num_verified_ptr + row, tl.minimum(num_logits - num_bonus_tokens, num_drafted)
+    )
+
+
+def count_drafts(
+    draft_tokens: torch.Tensor,
+    idx_mapping: torch.Tensor,
+    cu_num_logits: torch.Tensor,
+    num_bonus_tokens: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per batch row: draft tokens (-1 marks an empty slot), and those verified."""
+    num_reqs = idx_mapping.shape[0]
+    num_drafted, num_verified = idx_mapping.new_empty(2, num_reqs)
+    num_drafts = draft_tokens.shape[1]
+    _count_drafts_kernel[(num_reqs,)](
+        num_drafted,
+        num_verified,
+        draft_tokens,
+        draft_tokens.stride(0),
+        idx_mapping,
+        cu_num_logits,
+        num_bonus_tokens,
+        NUM_DRAFTS=num_drafts,
+        BLOCK_SIZE=triton.next_power_of_2(num_drafts),
+        num_warps=1,
+    )
+    return num_drafted, num_verified

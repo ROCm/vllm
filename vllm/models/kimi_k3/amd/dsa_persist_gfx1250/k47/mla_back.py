@@ -29,10 +29,11 @@ from flydsl.expr import math as fmath
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from . import pairs
+from . import front_async, pairs
 from .common import (
     BLOCKS,
     CPOL_DEV,
+    CPOL_HT,
     CPOL_NT,
     CTRL_BAR0,
     CTRL_EPOCH,
@@ -79,6 +80,8 @@ from .common import (
     probe,
     raw_barrier,
     rsrc,
+    tdm_gather_vnop,
+    tdm_load_2d_vnop,
     traced,
     wave_max_f32,
     wave_sum_f32,
@@ -307,13 +310,7 @@ def stage_sparse_mla(
                     pad_amount=16,
                     index_size=32,
                 )
-                rocdl.tensor_load_to_lds(
-                    desc.dgroup0,
-                    desc.dgroup1,
-                    desc.dgroup2,
-                    desc.dgroup3,
-                    _zero_dgroup_v8i32(),
-                )
+                tdm_gather_vnop(desc, _zero_dgroup_v8i32())
 
             def slot_of(pos, tile_idx):
                 in_rng = (tile_idx * fx.Int32(_MLA_TILE_KEYS) + lane) < kv_len
@@ -390,7 +387,7 @@ def stage_sparse_mla(
                                 fx.make_layout((N_HEADS, 640), (_MLA_ROW_LDS, 1)),
                             )
                         )
-                        tdm_ops.tensor_load_2d(
+                        tdm_load_2d_vnop(
                             tdm_ops.make_tensor_descriptor_2d(
                                 global_ptr=g_q,
                                 lds_memref=l_q,
@@ -650,6 +647,407 @@ def stage_sparse_mla(
 
             probe(4)
             ti = fx.Int32(0)
+            if const_expr(TWO and early is not None):
+                if n_my == fx.Int32(2):
+                    # Exchange area and scales of the second tile: the end of ring stage 3, which is free with two tiles. The partial
+                    # rows (PART_LDS, 24 of them from stage 2 on) end in front of it, a fast wave may write them while others still read here.
+                    assert (
+                        2 * _MLA_TILE_BYTES + N_HEADS * _L2_PART_PITCH
+                        <= 4 * _MLA_TILE_BYTES - 18432
+                    )
+                    qk_two = (
+                        QK_RED_LDS,
+                        KV_RING + fx.Int32(4 * _MLA_TILE_BYTES - 18432),
+                    )
+                    sc_two = (
+                        sc_wave_lds,
+                        KV_RING
+                        + fx.Int32(4 * _MLA_TILE_BYTES - 2048)
+                        + wave * fx.Int32(256),
+                    )
+                    two_kv, two_vm, two_s, two_p, two_a = [], [], [], [], []
+                    if wave < fx.Int32(4):
+                        tdm_ops.tensor_wait(0)
+                    raw_barrier()
+                    for tt in range_constexpr(2):
+                        st_idx = fx.Int32(tt)
+                        kv_st = KV_RING + st_idx * fx.Int32(_MLA_TILE_BYTES)
+                        vmask = lds_ld_i32(VAL_MASK, fx.Int32(tt * 4))
+
+                        # Pre-unpack all 32 keys' PV scales (jl=0 & jl=1) in 1 LDS load + 2 LDS stores!
+                        sdw_k = lds_ld_i32(
+                            kv_st,
+                            lane * fx.Int32(_MLA_ROW_LDS)
+                            + fx.Int32(640)
+                            + vw * fx.Int32(4),
+                        )
+                        lds_st_f32(
+                            sc_two[tt],
+                            lane * fx.Int32(4),
+                            ((sdw_k & fx.Int32(0xFF)) << fx.Int32(23)).bitcast(
+                                fx.Float32
+                            ),
+                        )
+                        lds_st_f32(
+                            sc_two[tt],
+                            fx.Int32(128) + lane * fx.Int32(4),
+                            (
+                                ((sdw_k >> fx.Int32(16)) & fx.Int32(0xFF))
+                                << fx.Int32(23)
+                            ).bitcast(fx.Float32),
+                        )
+
+                        # ---- QK (4-Way Cooperative K-Split across vw=0..3: 3.3x fewer WMMAs & 4x fewer Q/K LDS loads!) ----
+                        k_row0 = kv_st + lane16 * fx.Int32(_MLA_ROW_LDS)
+                        k_row1 = kv_st + (fx.Int32(16) + lane16) * fx.Int32(
+                            _MLA_ROW_LDS
+                        )
+                        acc_s0 = Vec.filled(8, 0.0, fx.Float32)
+                        acc_s1 = Vec.filled(8, 0.0, fx.Float32)
+
+                        c_off = vw * fx.Int32(144) + half * fx.Int32(16)
+                        sc_off = fx.Int32(640) + vw * fx.Int32(4)
+                        q0 = lds_ld_v4i32(q_hb_row, c_off)
+                        q1 = lds_ld_v4i32(q_hb_row, c_off + fx.Int32(32))
+                        q2 = lds_ld_v4i32(q_hb_row, c_off + fx.Int32(64))
+                        q3 = lds_ld_v4i32(q_hb_row, c_off + fx.Int32(96))
+                        qv16 = q0.shuffle(q1, list(range(8))).shuffle(
+                            q2.shuffle(q3, list(range(8))), list(range(16))
+                        )
+                        sq = lds_ld_i32(q_hb_row, sc_off)
+
+                        k0 = lds_ld_v4i32(k_row0, c_off)
+                        k1 = lds_ld_v4i32(k_row0, c_off + fx.Int32(32))
+                        k2 = lds_ld_v4i32(k_row0, c_off + fx.Int32(64))
+                        k3 = lds_ld_v4i32(k_row0, c_off + fx.Int32(96))
+                        kv16_0 = k0.shuffle(k1, list(range(8))).shuffle(
+                            k2.shuffle(k3, list(range(8))), list(range(16))
+                        )
+                        sk0 = lds_ld_i32(k_row0, sc_off)
+                        acc_s0 = Vec(
+                            rocdl.wmma_scale_f32_16x16x128_f8f6f4(
+                                T.vec(8, T.f32),
+                                kv16_0.ir_value(),
+                                qv16.ir_value(),
+                                acc_s0.ir_value(),
+                                sk0.ir_value(),
+                                sq.ir_value(),
+                                fmtA=0,
+                                fmtB=0,
+                            )
+                        )
+
+                        k4 = lds_ld_v4i32(k_row1, c_off)
+                        k5 = lds_ld_v4i32(k_row1, c_off + fx.Int32(32))
+                        k6 = lds_ld_v4i32(k_row1, c_off + fx.Int32(64))
+                        k7 = lds_ld_v4i32(k_row1, c_off + fx.Int32(96))
+                        kv16_1 = k4.shuffle(k5, list(range(8))).shuffle(
+                            k6.shuffle(k7, list(range(8))), list(range(16))
+                        )
+                        sk1 = lds_ld_i32(k_row1, sc_off)
+                        acc_s1 = Vec(
+                            rocdl.wmma_scale_f32_16x16x128_f8f6f4(
+                                T.vec(8, T.f32),
+                                kv16_1.ir_value(),
+                                qv16.ir_value(),
+                                acc_s1.ir_value(),
+                                sk1.ir_value(),
+                                sq.ir_value(),
+                                fmtA=0,
+                                fmtB=0,
+                            )
+                        )
+
+                        # RoPE chunk 4 split across vw==0 (kb=0) & vw==1 (kb=1) -> MAX 3 WMMAs/wave (vs 10 before!)
+                        if vw < fx.Int32(2):
+                            r_off = fx.Int32(576) + half * fx.Int32(16)
+                            qp0 = lds_ld_v4i32(q_hb_row, r_off)
+                            qp1 = lds_ld_v4i32(q_hb_row, r_off + fx.Int32(32))
+                            qpv = qp0.shuffle(qp1, list(range(8))).shuffle(
+                                z8_i32, list(range(16))
+                            )
+                            sqp = lds_ld_i32(q_hb_row, fx.Int32(656))
+                            k_r = (vw == fx.Int32(0)).select(k_row0, k_row1)
+                            kp0 = lds_ld_v4i32(k_r, r_off)
+                            kp1 = lds_ld_v4i32(k_r, r_off + fx.Int32(32))
+                            kpv = kp0.shuffle(kp1, list(range(8))).shuffle(
+                                z8_i32, list(range(16))
+                            )
+                            skp = lds_ld_i32(k_r, fx.Int32(656))
+                            acc_in = (vw == fx.Int32(0)).select(acc_s0, acc_s1)
+                            acc_rp = Vec(
+                                rocdl.wmma_scale_f32_16x16x128_f8f6f4(
+                                    T.vec(8, T.f32),
+                                    kpv.ir_value(),
+                                    qpv.ir_value(),
+                                    acc_in.ir_value(),
+                                    skp.ir_value(),
+                                    sqp.ir_value(),
+                                    fmtA=0,
+                                    fmtB=0,
+                                )
+                            )
+                            acc_s0 = (vw == fx.Int32(0)).select(acc_rp, acc_s0)
+                            acc_s1 = (vw == fx.Int32(1)).select(acc_rp, acc_s1)
+
+                        # Bank-conflict-free 4-plane partial QK reduction across vw=0..3 (16 KB LDS, 1 barrier!)
+                        qk_my = qk_two[tt] + wave * fx.Int32(2048) + lane * fx.Int32(16)
+                        lds_st_v4i32(
+                            qk_my,
+                            fx.Int32(0),
+                            Vec.from_elements(
+                                [acc_s0[0], acc_s0[1], acc_s0[2], acc_s0[3]], fx.Float32
+                            ).bitcast(fx.Int32),
+                        )
+                        lds_st_v4i32(
+                            qk_my,
+                            fx.Int32(512),
+                            Vec.from_elements(
+                                [acc_s0[4], acc_s0[5], acc_s0[6], acc_s0[7]], fx.Float32
+                            ).bitcast(fx.Int32),
+                        )
+                        lds_st_v4i32(
+                            qk_my,
+                            fx.Int32(1024),
+                            Vec.from_elements(
+                                [acc_s1[0], acc_s1[1], acc_s1[2], acc_s1[3]], fx.Float32
+                            ).bitcast(fx.Int32),
+                        )
+                        lds_st_v4i32(
+                            qk_my,
+                            fx.Int32(1536),
+                            Vec.from_elements(
+                                [acc_s1[4], acc_s1[5], acc_s1[6], acc_s1[7]], fx.Float32
+                            ).bitcast(fx.Int32),
+                        )
+                        two_kv.append(kv_st)
+                        two_vm.append(vmask)
+                    raw_barrier()
+                    for tt in range_constexpr(2):
+                        qk_hb = qk_two[tt] + hb * fx.Int32(8192) + lane * fx.Int32(16)
+                        s0a = lds_ld_v4i32(qk_hb, fx.Int32(0)).bitcast(fx.Float32)
+                        s0b = lds_ld_v4i32(qk_hb, fx.Int32(512)).bitcast(fx.Float32)
+                        s1a = lds_ld_v4i32(qk_hb, fx.Int32(1024)).bitcast(fx.Float32)
+                        s1b = lds_ld_v4i32(qk_hb, fx.Int32(1536)).bitcast(fx.Float32)
+                        for wk_q in range_constexpr(1, 4):
+                            qb = qk_hb + fx.Int32(wk_q * 2048)
+                            s0a = s0a + lds_ld_v4i32(qb, fx.Int32(0)).bitcast(
+                                fx.Float32
+                            )
+                            s0b = s0b + lds_ld_v4i32(qb, fx.Int32(512)).bitcast(
+                                fx.Float32
+                            )
+                            s1a = s1a + lds_ld_v4i32(qb, fx.Int32(1024)).bitcast(
+                                fx.Float32
+                            )
+                            s1b = s1b + lds_ld_v4i32(qb, fx.Int32(1536)).bitcast(
+                                fx.Float32
+                            )
+                        acc_s0 = s0a.shuffle(s0b, list(range(8)))
+                        acc_s1 = s1a.shuffle(s1b, list(range(8)))
+
+                        two_s.append((acc_s0, acc_s1))
+                    for tt in range_constexpr(2):
+                        # ---- Online Base-2 Softmax (directly from acc_s0/acc_s1 -> -16 VGPRs!) ----
+                        t_max = fx.Float32(-1.0e30)
+                        s_pair = two_s[tt]
+                        for kb in range_constexpr(2):
+                            for ii in range_constexpr(8):
+                                k_bit = fx.Int32(kb * 16 + ii) + half * fx.Int32(8)
+                                is_v = (
+                                    (two_vm[tt] >> k_bit) & fx.Int32(1)
+                                ) != fx.Int32(0)
+                                sv = is_v.select(
+                                    fx.Float32(s_pair[kb][ii]), fx.Float32(-1.0e30)
+                                )
+                                t_max = t_max.maximumf(sv)
+                        t_max = t_max.maximumf(xor16_f32(t_max))
+                        m_new = m_cur.maximumf(t_max)
+
+                        has_any = m_new > fx.Float32(-1.0e29)
+                        alpha = has_any.select(
+                            hw_exp2((m_cur - m_new) * sm_log2), fx.Float32(0.0)
+                        )
+                        alpha_v = Vec.filled(8, alpha, fx.Float32)
+                        l_cur = l_cur * alpha
+
+                        p_vals = []
+                        p_sum = fx.Float32(0.0)
+                        for idx16 in range_constexpr(16):
+                            kb = idx16 // 8
+                            ii = idx16 % 8
+                            k_bit = fx.Int32(kb * 16 + ii) + half * fx.Int32(8)
+                            is_v = ((two_vm[tt] >> k_bit) & fx.Int32(1)) != fx.Int32(0)
+                            sv = fx.Float32(s_pair[kb][ii])
+                            pv = (has_any & is_v).select(
+                                hw_exp2((sv - m_new) * sm_log2), fx.Float32(0.0)
+                            )
+                            p_vals.append(pv)
+                            p_sum = p_sum + pv
+                        p_sum = p_sum + xor16_f32(p_sum)
+                        l_cur = l_cur + p_sum
+                        m_cur = m_new
+
+                        two_p.append(p_vals)
+                        two_a.append(alpha_v)
+                    for tt in range_constexpr(2):
+                        for cf in o_accs:
+                            cf.store(Vec(cf.load()) * two_a[tt])
+                        # ---- PV: 2 scale blocks J in {2*vw, 2*vw+1} x 4 sub-blocks of 16 V-cols (1-step pipelined ds_load_tr8_b64!) ----
+                        for jl in range_constexpr(2):
+                            rocdl.sched_barrier(0)
+                            v_chunk_off = vw * fx.Int32(144) + fx.Int32(jl * 64)
+                            # Prefetch cs=0 V transpose loads BEFORE packing p_frag to hide LDS latency!
+                            col_off0 = v_chunk_off + half * fx.Int32(8)
+                            tr0_cur = Vec(
+                                rocdl.ds_load_tr8_b64(
+                                    T.vec(2, T.i32),
+                                    mlir_llvm.inttoptr(
+                                        mlir_llvm.PointerType.get(3),
+                                        (
+                                            two_kv[tt]
+                                            + r_sw * fx.Int32(_MLA_ROW_LDS)
+                                            + col_off0
+                                        ).ir_value(),
+                                    ),
+                                )
+                            )
+                            tr1_cur = Vec(
+                                rocdl.ds_load_tr8_b64(
+                                    T.vec(2, T.i32),
+                                    mlir_llvm.inttoptr(
+                                        mlir_llvm.PointerType.get(3),
+                                        (
+                                            two_kv[tt]
+                                            + (fx.Int32(16) + r_sw)
+                                            * fx.Int32(_MLA_ROW_LDS)
+                                            + col_off0
+                                        ).ir_value(),
+                                    ),
+                                )
+                            )
+
+                            # 4 vector ds_load_b128 reads of pre-unpacked f32 scales
+                            sc_jl_base = (
+                                sc_two[tt] + fx.Int32(jl * 128) + half * fx.Int32(32)
+                            )
+                            sv0 = lds_ld_v4i32(sc_jl_base, fx.Int32(0)).bitcast(
+                                fx.Float32
+                            )
+                            sv1 = lds_ld_v4i32(sc_jl_base, fx.Int32(16)).bitcast(
+                                fx.Float32
+                            )
+                            sv2 = lds_ld_v4i32(sc_jl_base, fx.Int32(64)).bitcast(
+                                fx.Float32
+                            )
+                            sv3 = lds_ld_v4i32(sc_jl_base, fx.Int32(80)).bitcast(
+                                fx.Float32
+                            )
+                            sc_vecs = (sv0, sv1, sv2, sv3)
+                            p_bf_elems = []
+                            for g4 in range_constexpr(4):
+                                sv_g = sc_vecs[g4]
+                                for jj in range_constexpr(4):
+                                    p_bf_elems.append(
+                                        (
+                                            two_p[tt][g4 * 4 + jj]
+                                            * fx.Float32(sv_g[jj])
+                                        ).to(fx.BFloat16)
+                                    )
+                            p_frag = fx.make_rmem_tensor(16, fx.BFloat16)
+                            p_frag.store(Vec.from_elements(p_bf_elems, fx.BFloat16))
+
+                            for cs in range_constexpr(4):
+                                if const_expr(cs + 1 < 4):
+                                    col_nxt = (
+                                        v_chunk_off
+                                        + fx.Int32((cs + 1) * 16)
+                                        + half * fx.Int32(8)
+                                    )
+                                    tr0_nxt = Vec(
+                                        rocdl.ds_load_tr8_b64(
+                                            T.vec(2, T.i32),
+                                            mlir_llvm.inttoptr(
+                                                mlir_llvm.PointerType.get(3),
+                                                (
+                                                    two_kv[tt]
+                                                    + r_sw * fx.Int32(_MLA_ROW_LDS)
+                                                    + col_nxt
+                                                ).ir_value(),
+                                            ),
+                                        )
+                                    )
+                                    tr1_nxt = Vec(
+                                        rocdl.ds_load_tr8_b64(
+                                            T.vec(2, T.i32),
+                                            mlir_llvm.inttoptr(
+                                                mlir_llvm.PointerType.get(3),
+                                                (
+                                                    two_kv[tt]
+                                                    + (fx.Int32(16) + r_sw)
+                                                    * fx.Int32(_MLA_ROW_LDS)
+                                                    + col_nxt
+                                                ).ir_value(),
+                                            ),
+                                        )
+                                    )
+                                d0 = fx.Int32(
+                                    rocdl.ds_bpermute(
+                                        T.i32,
+                                        src_tr_l * fx.Int32(4),
+                                        tr0_cur[0].ir_value(),
+                                    )
+                                )
+                                d1 = fx.Int32(
+                                    rocdl.ds_bpermute(
+                                        T.i32,
+                                        src_tr_l * fx.Int32(4),
+                                        tr0_cur[1].ir_value(),
+                                    )
+                                )
+                                d2 = fx.Int32(
+                                    rocdl.ds_bpermute(
+                                        T.i32,
+                                        src_tr_l * fx.Int32(4),
+                                        tr1_cur[0].ir_value(),
+                                    )
+                                )
+                                d3 = fx.Int32(
+                                    rocdl.ds_bpermute(
+                                        T.i32,
+                                        src_tr_l * fx.Int32(4),
+                                        tr1_cur[1].ir_value(),
+                                    )
+                                )
+                                bf0 = Vec(
+                                    rocdl.cvt_scale_pk8_bf16_fp8(
+                                        T.vec(8, T.bf16),
+                                        Vec.from_elements(
+                                            [d0, d1], fx.Int32
+                                        ).ir_value(),
+                                        sc1_i32.ir_value(),
+                                        0,
+                                    )
+                                )
+                                bf1 = Vec(
+                                    rocdl.cvt_scale_pk8_bf16_fp8(
+                                        T.vec(8, T.bf16),
+                                        Vec.from_elements(
+                                            [d2, d3], fx.Int32
+                                        ).ir_value(),
+                                        sc1_i32.ir_value(),
+                                        0,
+                                    )
+                                )
+                                v_frag = fx.make_rmem_tensor(16, fx.BFloat16)
+                                v_frag.store(bf0.shuffle(bf1, list(range(16))))
+                                cf = o_accs[jl * 4 + cs]
+                                fx.gemm(mma_pv, cf, v_frag, p_frag, cf)
+                                if const_expr(cs + 1 < 4):
+                                    tr0_cur = tr0_nxt
+                                    tr1_cur = tr1_nxt
+
+                    ti = fx.Int32(2)
             while ti < n_my:
                 if ti + fx.Int32(2) < n_my:
                     if wave < fx.Int32(4):
@@ -1211,7 +1609,7 @@ def stage_reduce_vup_gate(
                         fx.make_layout((V_DIM, 128), (B_PITCH, 1)),
                     )
                 )
-                tdm_ops.tensor_load_2d(
+                tdm_load_2d_vnop(
                     tdm_ops.make_tensor_descriptor_2d(
                         global_ptr=g_w,
                         lds_memref=l_w,
@@ -1223,8 +1621,8 @@ def stage_reduce_vup_gate(
                         pad_interval=128,
                         pad_amount=8,
                         num_warps=1,
-                        cache_policy=CPOL_NT,
-                    )
+                    ),
+                    cache_policy=CPOL_NT,
                 )
 
         # ---- Step 1A: Fire W_UV tiles 0, 1, 2 (75% of W_UV!) overlapped with LSE weights! ----
@@ -1692,7 +2090,7 @@ def load_w_uv(w_uv_kn_ptr, WUV, h, wave):
                 fx.make_layout((V_DIM, 128), (136, 1)),
             )
         )
-        tdm_ops.tensor_load_2d(
+        tdm_load_2d_vnop(
             tdm_ops.make_tensor_descriptor_2d(
                 global_ptr=g_w,
                 lds_memref=l_w,
@@ -1704,9 +2102,13 @@ def load_w_uv(w_uv_kn_ptr, WUV, h, wave):
                 pad_interval=128,
                 pad_amount=8,
                 num_warps=1,
-                cache_policy=CPOL_NT,
-            )
+            ),
+            cache_policy=CPOL_NT,
         )
+
+
+D1 = 1
+TWO = 1
 
 
 @traced
@@ -1831,9 +2233,20 @@ def run_mla_rows(
                     )
             elif wave == fx.Int32(0):
                 if const_expr(bool(ROLE)):
-                    pairs.wait_background(
-                        mail_ptr, pairs.MAIL_QKV, m_rows, ctrl_ptr, lane
-                    )
+                    if const_expr(pairs.QKV_COPIES):
+                        pairs.wait_background(
+                            mail_ptr,
+                            fx.Int32(pairs.MAIL_QKVC)
+                            + (bid & fx.Int32(pairs.QKV_COPIES - 1)) * fx.Int32(32),
+                            m_rows,
+                            ctrl_ptr,
+                            lane,
+                        )
+                    else:
+                        pairs.wait_background(
+                            mail_ptr, pairs.MAIL_QKV, m_rows, ctrl_ptr, lane
+                        )
+                    probe(113)
                 u8_g_ty = fx.PointerType.get(
                     fx.Int8.ir_type, fx.AddressSpace.Global, 16
                 )
@@ -1855,7 +2268,7 @@ def run_mla_rows(
                         fx.make_layout((N_HEADS, 640), (_MLA_ROW_LDS, 1)),
                     )
                 )
-                tdm_ops.tensor_load_2d(
+                tdm_load_2d_vnop(
                     tdm_ops.make_tensor_descriptor_2d(
                         global_ptr=g_q,
                         lds_memref=l_q,
@@ -1928,7 +2341,8 @@ def run_mla_rows(
 
     if const_expr(pro):
         rocdl.s_wait_loadcnt(0)
-        raw_barrier()
+        if const_expr(not (D1 and split and left_lds is not None)):
+            raw_barrier()
         if const_expr(not ROLE):
             # Every wave of this workgroup has read the epoch, so it can arrive. The last workgroup to arrive
             # advances the epoch.
@@ -2090,7 +2504,14 @@ def run_mla_rows(
                 b_frags.append(ld_frag(b_row, (i // 4) * _L2_WUV_TILE + (i % 4) * 64))
         if wave == fx.Int32(0):
             if const_expr(bool(ROLE)):
-                pairs.wait_background(mail_ptr, pairs.MAIL_COL, m_rows, ctrl_ptr, lane)
+                pairs.wait_background(
+                    mail_ptr,
+                    pairs.MAIL_COL,
+                    m_rows,
+                    ctrl_ptr,
+                    lane,
+                    front_async.GATE_LATE,
+                )
             dw = fx.Int32(0)
             while dw < n_t:
                 wait_split_tags(ctrl_ptr, row0 + dw * row_step, s_tok, tag, lane)
@@ -2386,7 +2807,7 @@ def stage_o_proj(
         def issue_o(s, k_off):
             sa = lds_base + fx.Int32(s) * fx.Int32(sb)
             sbp = sa + fx.Int32(a_sb)
-            tdm_ops.tensor_load_2d(
+            tdm_load_2d_vnop(
                 tdm_ops.make_tensor_descriptor_2d(
                     global_ptr=fx.Tensor(
                         fx.make_view(
@@ -2412,9 +2833,10 @@ def stage_o_proj(
                     pad_amount=lds_pad,
                     num_warps=8,
                     oob_outer_bound=m_rows,
-                )
+                ),
+                cache_policy=CPOL_HT,
             )
-            tdm_ops.tensor_load_2d(
+            tdm_load_2d_vnop(
                 tdm_ops.make_tensor_descriptor_2d(
                     global_ptr=fx.Tensor(
                         fx.make_view(
@@ -2444,9 +2866,9 @@ def stage_o_proj(
                     pad_interval=BK_O,
                     pad_amount=lds_pad,
                     num_warps=8,
-                    cache_policy=CPOL_NT,
                     oob_outer_bound=fx.Int32(HIDDEN) - n_start,
-                )
+                ),
+                cache_policy=CPOL_NT,
             )
 
         lane16 = lane % fx.Int32(16)

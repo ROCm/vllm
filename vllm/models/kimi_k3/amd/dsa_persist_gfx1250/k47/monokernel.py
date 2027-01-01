@@ -40,6 +40,7 @@ from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import gpu, rocdl
 from flydsl.expr.typing import Int32, Int64, T
 
+from . import common as _cm
 from .common import (
     back_to_back_wmma,
     CPOL_DEV,
@@ -165,6 +166,9 @@ class _PersistDsaWorkspace:
         self.tie_buf = torch.empty(
             (MAX_PERSIST_M, TOPK), dtype=torch.int32, device=device
         )
+        self.smp_keys = torch.empty(
+            (_fa.ROWS, _fi.SMP_WORDS), dtype=torch.int32, device=device
+        )  # see front_idx.store_sample_keys
         self.hist_buf = torch.empty(
             (MAX_PERSIST_M, H_BINS), dtype=torch.int32, device=device
         )
@@ -986,6 +990,11 @@ def build_persist_dsa_l1a_async(
         eps_idx: fx.Float32,
         weight_scale: fx.Float32,
         idx_softmax_scale: fx.Float32,
+        idx_bt_ptr: Int64,
+        smp_ptr: Int64,
+        stride_idx_bt: Int32,
+        max_idx_blocks: Int32,
+        num_idx_blocks: Int32,
     ):
         i = fx.Int32
         tid = i(fx.thread_idx.x)
@@ -1024,6 +1033,26 @@ def build_persist_dsa_l1a_async(
                     lane,
                     GRID_BLOCKS=_fa.L1B_FIRST if _fa.BG_IN_L1B else plan_grid,
                 )
+        spare = bid - i(
+            _fa.B_REC + _fa.ROWS
+        )  # workgroups without W_MID and records: waves 3..6 have nothing to do
+        if (spare >= i(0)) & (bid < i(_fa.B_QB)) & (wave >= i(3)) & (wave < i(7)):
+            part = uni(spare + (wave - i(3)) * i(_fa.B_QB - _fa.B_REC - _fa.ROWS))
+            _fi.store_sample_keys(
+                smp_ptr,
+                idx_cache_ptr,
+                idx_bt_ptr,
+                seq_lens_ptr,
+                stride_idx_blk,
+                stride_idx_bt,
+                max_idx_blocks,
+                num_idx_blocks,
+                batch_size,
+                next_n,
+                part >> i(3),
+                part & i(7),
+                lane,
+            )
         if mid & (wave >= i(3)) & (wave < i(6)):
             _fa.mid_weights(lds, w_mid_ptr, ctrl_ptr, bid, uni(wave - i(3)), lane)
         if mid & (wave == i(6)):
@@ -1185,6 +1214,11 @@ def build_persist_dsa_l1a_async(
         eps_idx: fx.Float32,
         weight_scale: fx.Float32,
         idx_softmax_scale: fx.Float32,
+        idx_bt_ptr: Int64,
+        smp_ptr: Int64,
+        stride_idx_bt: Int32,
+        max_idx_blocks: Int32,
+        num_idx_blocks: Int32,
         stream: fx.Stream = fx.Stream(None),
     ):
         kernel(
@@ -1223,12 +1257,21 @@ def build_persist_dsa_l1a_async(
             eps_idx,
             weight_scale,
             idx_softmax_scale,
+            idx_bt_ptr,
+            smp_ptr,
+            stride_idx_bt,
+            max_idx_blocks,
+            num_idx_blocks,
         ).launch(grid=(256,), block=(THREADS,), stream=stream)
 
     compiled = compile_launch(
         0,
         launch,
-        *([0] * 25 + [1] * 5 + [1e-6, 1e-6, 1e-6, 0.1, 0.1, fx.Stream(None)]),
+        *(
+            [0] * 25
+            + [1] * 5
+            + [1e-6, 1e-6, 1e-6, 0.1, 0.1, 0, 0, 1, 1, 1, fx.Stream(None)]
+        ),
     )
     info = check_residency_and_spills(compiled, kname, THREADS)
     assert info["occ"] >= 1 and info["spill"] == 0, f"{kname}: {info}"
@@ -1258,7 +1301,11 @@ def build_persist_dsa_l1b(
     with_l2 = bg and bool(
         L2_IN_L1B if with_l2 is None else with_l2
     )  # the attention too (see mla_back.run_mla_rows)
-    kname = f"k3_dsa_l1b_mp{m_pad}_g{grid_blocks}_{idx_mode}_hv{int(has_vals)}{f'_bg{bg_block_size}' if bg else ''}{'_l2' if with_l2 else ''}_gfx1250"
+    CUT = _cm.CUT
+    kname = (
+        f"k3_dsa_l1b_mp{m_pad}_g{grid_blocks}_{idx_mode}_hv{int(has_vals)}{f'_bg{bg_block_size}' if bg else ''}{'_l2' if with_l2 else ''}_gfx1250"
+        + ("" if CUT == 255 else f"_cut{CUT}")
+    )
 
     @flyc.kernel(name=kname, known_block_size=[THREADS, 1, 1])
     def kernel(
@@ -1310,6 +1357,7 @@ def build_persist_dsa_l1b(
         num_mla_blocks: Int32,
         mla_blk_stride_rows: Int32,
         mla_sm_scale: fx.Float32,
+        smp_ptr: Int64,
     ):
         tid = fx.Int32(fx.thread_idx.x)
         bid = fx.Int32(fx.block_idx.x)
@@ -1328,6 +1376,13 @@ def build_persist_dsa_l1b(
 
         gen_e = None
         any_e = None
+        if fx.const_expr(CUT == 0):
+            if m_rows > fx.Int32(1000):  # never: keeps the LDS in the empty launch
+                lds_st_i32(lds_base, tid * fx.Int32(4), bid)
+                raw_barrier()
+                if lds_ld_i32(lds_base, fx.Int32(4)) != fx.Int32(0):
+                    bo.buffer_store(bid, rsrc(ctrl_ptr), fx.Int32(0))
+            return
         if fx.const_expr(early):
             gen_e, any_e, expect = _fi.stage_early_sweep(
                 lds_base,
@@ -1361,6 +1416,7 @@ def build_persist_dsa_l1b(
                 M_PAD=m_pad,
                 GROUP_MIN_CTX=262144,
                 UK_FIRST=grid_blocks - 192 if bg else 64,
+                smp_ptr=smp_ptr if bg else None,
             )
         else:
             stage_sample_thresh(
@@ -1386,6 +1442,7 @@ def build_persist_dsa_l1b(
                 HAS_VALS=has_vals,
                 topk_vals_ptr=topk_vals_ptr,
                 GROUP_MIN_CTX=(262144 if sampler_only else 0x7FFFFFFF),
+                FROM_PREV_LAUNCH=True,
             )
             probe(1)
             stage_w_uk(
@@ -1454,6 +1511,8 @@ def build_persist_dsa_l1b(
         if fx.const_expr(early):
             fin = fx.Int32(1)
             long_row = (bid < m_rows) & (expect > fx.Int32(0)) & (any_e != fx.Int32(0))
+            if fx.const_expr(not CUT & 8):
+                long_row = fx.Int32(0) != fx.Int32(0)
             if long_row:
                 fin = _pairs.select_row(
                     lds_base,
@@ -1477,28 +1536,29 @@ def build_persist_dsa_l1b(
                         lds_st_i32(lds_base, fx.Int32(_fa.L1B_CNT), fx.Int32(0))
                         lds_st_i32(left_lds, fx.Int32(0), fx.Int32(0))
                     raw_barrier()
-                    _fa.l1b_background(
-                        lds_base,
-                        hidden_ptr,
-                        w_front_ptr,
-                        front_out_ptr,
-                        xq_ptr,
-                        ctrl_l1a_ptr,
-                        ctrl_ptr,
-                        kv_nw_ptr,
-                        mla_cache_ptr,
-                        mla_slots_ptr,
-                        idx_tab_ptr,
-                        stride_mla_blk,
-                        eps_kv,
-                        m_rows,
-                        bid,
-                        wave,
-                        lane,
-                        GRID=grid_blocks,
-                        MLA_BLOCK_SIZE=bg_block_size,
-                        mail_ptr=ovf_buf_ptr if with_l2 else None,
-                    )
+                    if fx.const_expr(bool(CUT & 16)):
+                        _fa.l1b_background(
+                            lds_base,
+                            hidden_ptr,
+                            w_front_ptr,
+                            front_out_ptr,
+                            xq_ptr,
+                            ctrl_l1a_ptr,
+                            ctrl_ptr,
+                            kv_nw_ptr,
+                            mla_cache_ptr,
+                            mla_slots_ptr,
+                            idx_tab_ptr,
+                            stride_mla_blk,
+                            eps_kv,
+                            m_rows,
+                            bid,
+                            wave,
+                            lane,
+                            GRID=grid_blocks,
+                            MLA_BLOCK_SIZE=bg_block_size,
+                            mail_ptr=ovf_buf_ptr if with_l2 else None,
+                        )
                 if fx.const_expr(with_l2):
                     # Everything of the attention that needs no result of this launch, before the wait for the verdicts.
                     red_bid = bid - fx.Int32(L2_RED_FIRST)
@@ -1506,13 +1566,29 @@ def build_persist_dsa_l1b(
                         red_bid < m_rows * fx.Int32(N_HEADS)
                     )
                     l_wuv = lds_base + fx.Int32(mla_back.L2_RED_WUV)
-                    if reducer:
+                    if fx.const_expr(bool(_fa.GATE_LATE and CUT & 32)):
+                        if (bid >= fx.Int32(_fa.GATE_FIRST)) & (
+                            bid < fx.Int32(_fa.L1B_FIRST)
+                        ):
+                            _fa.l1b_gates(
+                                lds_base,
+                                hidden_ptr,
+                                w_front_ptr,
+                                front_out_ptr,
+                                xq_ptr,
+                                m_rows,
+                                bid,
+                                wave,
+                                lane,
+                                ovf_buf_ptr,
+                            )
+                    if reducer if CUT & 128 else fx.Boolean(False):
                         raw_barrier()  # the other waves are done with the pages
                         prefetch_code_range("l2red", wave)
                         mla_back.load_w_uv(w_uv_kn_ptr, l_wuv, red_bid // m_rows, wave)
                     elif bid >= fx.Int32(_fa.L1B_FIRST):
                         prefetch_code_range("l2att", wave)
-                        if fx.const_expr(SPLIT_AHEAD):
+                        if fx.const_expr(bool(SPLIT_AHEAD and CUT & 64)):
                             # A split only needs the tokens of its own row. It looks at the verdicts of the others afterwards.
                             split_done = attention(
                                 "split",
@@ -1772,9 +1848,13 @@ def build_persist_dsa_l1b(
                 mla_back.load_w_uv(w_uv_kn_ptr, l_wuv, red_bid // m_rows, wave)
             if long_row & (fin == fx.Int32(0)):
                 _pairs.send_ids(topk_out_ptr, ovf_buf_ptr, bid, tid)
-            if reducer:
+            if reducer if CUT & 128 else fx.Boolean(False):
                 attention("reduce", "l2red", red_bid)
-            elif (bid >= fx.Int32(_fa.L1B_FIRST)) & (split_done == fx.Int32(0)):
+            elif (
+                (bid >= fx.Int32(_fa.L1B_FIRST)) & (split_done == fx.Int32(0))
+                if CUT & 64
+                else fx.Boolean(False)
+            ):
                 attention(
                     "split",
                     "l2late" if SPLIT_AHEAD else "l2att",
@@ -1832,6 +1912,7 @@ def build_persist_dsa_l1b(
         num_mla_blocks: Int32,
         mla_blk_stride_rows: Int32,
         mla_sm_scale: fx.Float32,
+        smp_ptr: Int64,
         stream: fx.Stream = fx.Stream(None),
     ):
         kernel(
@@ -1883,6 +1964,7 @@ def build_persist_dsa_l1b(
             num_mla_blocks,
             mla_blk_stride_rows,
             mla_sm_scale,
+            smp_ptr,
         ).launch(grid=(grid_blocks,), block=(THREADS,), stream=stream)
 
     compiled = compile_launch(
@@ -1895,7 +1977,7 @@ def build_persist_dsa_l1b(
             + [1, 1e-6]
             + [0] * 5
             + [1] * 6
-            + [0.1, fx.Stream(None)]
+            + [0.1, 0, fx.Stream(None)]
         ),
     )
     info = check_residency_and_spills(compiled, kname, THREADS)
@@ -2926,7 +3008,8 @@ def run_persist_dsa_decode(
     two_launch: bool = True,
     three_launch: bool = True,
     idx_weight_scale: Optional[float] = None,
-) -> torch.Tensor:
+    merged_front=None,
+) -> Optional[torch.Tensor]:
     """Execute the persistent FlyDSL gfx1250 DSA DCP1 decode monokernel.
 
     Default `two_launch=True` runs `L1 + L2` (2 launches vs 14 baseline launches; ABBA-proven
@@ -2942,6 +3025,22 @@ def run_persist_dsa_decode(
     )
     assert 1 <= batch_size <= MAX_PERSIST_BATCH and batch_size * next_n == m_rows
     assert idx_slots.dtype in (torch.int32, torch.int64) and idx_slots.numel() >= m_rows
+    if merged_front is not None and not (
+        two_launch
+        and three_launch
+        and skip_o_proj
+        and core_out is not None
+        and grid_blocks_override is None
+        and batch_size == 1
+        and next_n == m_rows
+        and idx_slots.dtype == torch.int64
+        and m_rows <= _fa.ROWS
+        and L1A_ASYNC
+        and _fa.BG_IN_L1B
+        and L2_IN_L1B
+        and 4 <= int(mla_bt.shape[1]) <= mla_back.L2_BT_MAX
+    ):
+        return None
     if idx_slots.dtype == torch.int64 and not (two_launch and three_launch):
         idx_slots = idx_slots.to(torch.int32)
 
@@ -3049,7 +3148,10 @@ def run_persist_dsa_decode(
         bg_l1b = front_async and bool(_fa.BG_IN_L1B)
         if bg_l1b:
             grid_l1b = 512
-        if front_async:
+        if merged_front is not None:
+            # Same argument list, scratch and stream. Only the caller of L1a changes.
+            c_l1a = merged_front
+        elif front_async:
             c_l1a, _ = build_persist_dsa_l1a_async(mla_block_size, grid_l1b, slot_words)
         else:
             c_l1a, _ = build_persist_dsa_l1a(
@@ -3111,6 +3213,17 @@ def run_persist_dsa_decode(
             float(eps_idx),
             w_scale,
             float(idx_softmax_scale),
+            *(
+                (
+                    idx_bt.data_ptr(),
+                    ws.smp_keys.data_ptr(),
+                    int(idx_bt.stride(0)),
+                    int(idx_bt.shape[1]),
+                    int(idx_cache.shape[0]),
+                )
+                if front_async
+                else ()
+            ),
             stream,
         )
         c_l1b(
@@ -3161,6 +3274,7 @@ def run_persist_dsa_decode(
             int(mla_cache.shape[0]),
             mla_blk_stride_rows,
             float(mla_sm_scale),
+            ws.smp_keys.data_ptr(),
             stream,
         )
         if not l2_in_l1b:
@@ -3756,6 +3870,7 @@ def run_persist_dsa_dcp_front(
         0.0,
         *[0] * 11,
         0.0,
+        0,
         stream,
     )
     return topk_buf, scores_buf, q_loc_buf

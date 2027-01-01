@@ -537,10 +537,19 @@ class KimiK3DSADecodeMono:
         hidden: torch.Tensor,
         *,
         o_proj_weight: torch.Tensor | None = None,
+        merged_front=None,
+        merged_core: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor | None, bool]:
         w = self.wrapper
         attn, idx = w.mla_attn, w.indexer
         rows = hidden.shape[0]
+        if merged_front is not None and (
+            o_proj_weight is not None
+            or merged_core is None
+            or attn.impl.dcp_world_size != 1
+            or not 1 <= rows <= 8
+        ):
+            return None, False
         attn_metadata, _, kv_cache, slot_mapping = get_attention_context(
             attn.layer_name
         )
@@ -569,6 +578,7 @@ class KimiK3DSADecodeMono:
             or m.slot_mapping.numel() != rows
             or slot_mapping.numel() != rows
             or decode.seq_lens.numel() != rows
+            or decode.decode_lens.shape[0] == 0
             or rows % decode.decode_lens.shape[0] != 0
         ):
             return None, False
@@ -689,6 +699,22 @@ class KimiK3DSADecodeMono:
                     )
                 )
             ):
+                if merged_front is not None:
+                    # Only k47 has the matching L1a and L1b ABI. Stable addresses
+                    # are required in a descriptor shared by warmup and capture.
+                    if (
+                        p_batch != 1
+                        or p_next_n != rows
+                        or m.slot_mapping.dtype != torch.int64
+                        or slot_mapping.dtype != torch.int64
+                        or decode.seq_lens.dtype != torch.int32
+                        or p_bt_idx.dtype != torch.int32
+                        or mla_bt.dtype != torch.int32
+                        or not m.slot_mapping.is_contiguous()
+                        or not slot_mapping.is_contiguous()
+                        or not decode.seq_lens.is_contiguous()
+                    ):
+                        return None, False
                 if self.w_front is None:
                     self.build_weights()
                 assert self.w_front is not None and self.w_mid is not None
@@ -724,6 +750,11 @@ class KimiK3DSADecodeMono:
                 if dcp_ws == 1:
                     out = run_persist_dsa_decode(
                         hidden_states=hidden,
+                        **(
+                            dict(merged_front=merged_front, core_out=merged_core)
+                            if merged_front is not None
+                            else {}
+                        ),
                         w_front=self.w_front,
                         q_norm_w=w.q_a_layernorm.weight,
                         kv_norm_w=w.kv_a_layernorm.weight,
@@ -900,6 +931,9 @@ class KimiK3DSADecodeMono:
                         att_is_hm=att_is_hm,
                     )
                     return out, fuse_o
+        if merged_front is not None:
+            # No K2 has run yet. Never run the separate chain on unwritten x.
+            return None, False
         if use_merged:
             from aiter.ops.triton.gemm.basic.gemm_a16w16 import gemm_a16w16
 

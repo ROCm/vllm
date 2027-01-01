@@ -157,8 +157,12 @@ class MonoQwen3DSparkModel(Qwen3DSparkModel):
             and positions.is_contiguous()
             and positions.shape[0] >= rows
         )
+        pair = getattr(self, "_tp4_pair", None)
+        ar = pair.draft_reduce(rows) if pair is not None else None
         metas = self._mono_attention(rows) if ok else None
         if metas is None:
+            if ar is not None:
+                raise RuntimeError("Invalid DSpark metadata during TP4 capture")
             return super().forward(input_ids, positions, input_embeds)
 
         mono, res, h = self.mono, input_embeds, None
@@ -172,18 +176,19 @@ class MonoQwen3DSparkModel(Qwen3DSparkModel):
         for i, (layer, meta) in enumerate(zip(self.layers, metas, strict=True)):
             res_out = mono.res[flip][:rows] if h is not None else None
             if fused:
-                h = tensor_model_parallel_all_reduce(
-                    mono.attention_half(
-                        self._mono_layers[i],
-                        self._mono_cos_sin,
-                        res,
-                        h,
-                        res_out,
-                        positions,
-                        meta,
-                        self._rms_norm_eps,
-                    )
+                h = mono.attention_half(
+                    self._mono_layers[i],
+                    self._mono_cos_sin,
+                    res,
+                    h,
+                    res_out,
+                    positions,
+                    meta,
+                    self._rms_norm_eps,
                 )
+                # With `ar` the next kernel sums over the ranks.
+                if ar is None:
+                    h = tensor_model_parallel_all_reduce(h)
             else:
                 mono.qkv(
                     self._mono_layers[i],
@@ -196,6 +201,7 @@ class MonoQwen3DSparkModel(Qwen3DSparkModel):
                     meta["value_cache"],
                     meta["slot_mapping"],
                     self._rms_norm_eps,
+                    ar=ar,
                 )
                 attn_out = mono.attn_out[:rows]
                 self._mono_attention_stock(
@@ -203,24 +209,39 @@ class MonoQwen3DSparkModel(Qwen3DSparkModel):
                     meta,
                     attn_out.view(rows, rt.Q_HEADS, rt.HEAD_DIM),
                 )
-                h, _ = layer.self_attn.o_proj(attn_out)
+                if ar is None:
+                    h, _ = layer.self_attn.o_proj(attn_out)
+                else:
+                    proj = layer.self_attn.o_proj
+                    h = proj.quant_method.apply(proj, attn_out, bias=None)
             if res_out is not None:
                 res, flip = res_out, flip ^ 1
 
             if "gate_up" in self.mono_stages:
                 res_out = mono.res[flip][:rows]
                 act = mono.gate_up(
-                    self._mono_layers[i], res, h, res_out, self._rms_norm_eps
+                    self._mono_layers[i], res, h, res_out, self._rms_norm_eps, ar=ar
                 )
                 res, flip = res_out, flip ^ 1
-                h, _ = layer.mlp.down_proj(act)
+                # The attention launch adds an already summed input. The other
+                # kernels behind this projection sum over the ranks themselves.
+                if ar is None or (fused and i + 1 < len(metas)):
+                    h, _ = layer.mlp.down_proj(act)
+                else:
+                    proj = layer.mlp.down_proj
+                    h = proj.quant_method.apply(proj, act, bias=None)
             else:
                 hidden, res = layer.post_attention_layernorm(h, res)
                 h = layer.mlp(hidden)
 
         if "final_norm" in self.mono_stages:
             return mono.final_norm(
-                res, h, self.norm.weight, self._rms_norm_eps, out=torch.empty_like(h)
+                res,
+                h,
+                self.norm.weight,
+                self._rms_norm_eps,
+                out=torch.empty_like(h),
+                ar=ar,
             )
         out, _ = self.norm(h, res)
         return out
@@ -307,8 +328,16 @@ class MonoQwen3DSparkForCausalLM(Qwen3DSparkForCausalLM):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         self._mono_max_seqs = vllm_config.scheduler_config.max_num_seqs
+        spec = vllm_config.speculative_config
+        self._mono_n_spec = (
+            spec.num_speculative_tokens
+            if spec is not None and vllm_config.kernel_config.rocm_dspark_markov_loop
+            else None
+        )
 
     def process_weights_after_loading(self) -> None:
+        if getattr(self, "_tp4_pair", None) is not None:
+            raise RuntimeError("Reloading the TP4 draft requires fresh graphs")
         super().process_weights_after_loading()
         model = self.model
         layers = [
@@ -375,10 +404,23 @@ class MonoQwen3DSparkForCausalLM(Qwen3DSparkForCausalLM):
         tp = get_tp_group()
         if tp.world_size == RANKS:
             model.mono.connect_head(tp.cpu_group, tp.rank_in_group)
+        if self._mono_n_spec is not None:
+            group = tp.cpu_group if tp.world_size > 1 else None
+            model.mono.prewarm_loop(self._mono_n_spec, group)
         model.do_not_compile = True
         logger.info(
             "DSpark draft Gluon TDM monokernel enabled (gfx1250, %d-row cap).", MAX_ROWS
         )
+
+    def bind_tp4_collectives(self, target, cfg):
+        from .tp4_pair import bind
+
+        bind(target, self, cfg)
+
+    def refresh_derived_weights(self):
+        from .tp4_pair import refresh
+
+        refresh(self)
 
     def sample_sequential(
         self, speculator, num_reqs: int, head_hidden: torch.Tensor
@@ -450,6 +492,7 @@ class MonoQwen3DSparkForCausalLM(Qwen3DSparkForCausalLM):
             sharded
             and mono.head is not None
             and mono.head.bucket(num_reqs, n_spec) is not None
+            and not mono.prefers_loop(num_reqs, n_spec)
             and weight.dtype == head_hidden.dtype == torch.bfloat16
             and weight.shape == (OWN, rt.HIDDEN)
             and weight.is_contiguous()
@@ -478,7 +521,13 @@ class MonoQwen3DSparkForCausalLM(Qwen3DSparkForCausalLM):
         hidden = head_hidden[speculator.sample_indices[:num_sample]]
         rank_major = sharded and 2 <= num_reqs <= 8 and n_spec in (4, 5, 7)
         base_tp = 4 if rank_major else 1
-        if rank_major:
+        pair = getattr(self, "_tp4_pair", None)
+        gathered = None
+        if pair is not None and num_reqs == 1 and not rank_major:
+            gathered = pair.logits(self, hidden, draft=True)
+        if gathered is not None:
+            base_logits = gathered
+        elif rank_major:
             local_logits = self.compute_draft_logits_local(hidden)
             base_logits = tensor_model_parallel_all_gather(local_logits, dim=0)
         else:

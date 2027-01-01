@@ -373,7 +373,7 @@ class KernelConfig:
     AITER GEMM launch for steps above the MoE monokernel's limit and up to
     rocm_moe_front_gemm_max_tokens. Takes the place of rocm_merged_moe_front."""
 
-    rocm_moe_front_gemm_max_tokens: int = Field(default=7168, ge=1, le=7168)
+    rocm_moe_front_gemm_max_tokens: int = Field(default=7168, ge=1, le=8192)
     """Largest step that runs rocm_moe_front_gemm; larger ones run three GEMMs."""
 
     rocm_fast_situ_and_mul: bool = False
@@ -451,6 +451,15 @@ class KernelConfig:
     swa_split_attention and row-parallel projections) for up to 128 draft rows.
     Same BF16 precision and exact Markov tokens as production. Other shapes and
     models automatically fall back to the stock path."""
+
+    rocm_dspark_markov_loop: bool = False
+    """Run the Markov loop of the DSpark draft monokernel as one launch behind
+    the logits gather, for 1 to 8 requests. Same tokens and logits. It replaces
+    the shared head kernel, which waits for the other GPUs in every step."""
+
+    rocm_dspark_tp4_pair: bool = False
+    """Use the reviewed TP4 communication kernels for small DSpark draft
+    monokernel batches on gfx1250. Disable for the original collectives."""
 
     rocm_sparse_mla_fused_q: bool = False
     """If True, on gfx1250 the Kimi-K3 sparse MLA (fp8_k3_mla_640 cache) passes

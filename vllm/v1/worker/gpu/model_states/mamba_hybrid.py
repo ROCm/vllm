@@ -136,6 +136,8 @@ class MambaHybridModelState(DefaultModelState):
         self.recoverssm = (
             RecoverSSMState() if self.cache_config.use_kda_recoverssm else None
         )
+        # Whether no row can reach a block boundary in the current step.
+        self._inside_block = False
         if self.prefix_caching or self._use_replayssm_trackers:
             self._mamba_ctx: MambaSpecDecodeGPUContext | None = None
             self._mamba_state_copy_funcs: MambaStateCopyFuncsByType | None = None
@@ -193,6 +195,7 @@ class MambaHybridModelState(DefaultModelState):
             forward_context=self.vllm_config.compilation_config.static_forward_context,
             device=self.device,
         )
+        self._block_tables = block_tables
         mamba_group_ids = self._mamba_ctx.mamba_group_ids
         # Under PP a step's postprocess runs after later steps re-gathered the
         # batch-ordered input tables, so state copies read the per-request-slot
@@ -226,6 +229,19 @@ class MambaHybridModelState(DefaultModelState):
         assert ctx is not None
 
         replayssm = ctx.replayssm
+        bounds = input_batch.bounds
+        self._inside_block = (
+            replayssm is None
+            and bounds is not None
+            and bounds.inside_block(
+                ctx.block_size,
+                # Whether a row keeps its state depends on the next drafts, too.
+                input_batch.num_scheduled_tokens
+                + self.vllm_config.num_speculative_tokens,
+            )
+        )
+        if self._inside_block:
+            return
         # This decision kernel fast-exits per request when no block boundary is
         # crossed. Avoiding the launch would require a CPU sync under async
         # scheduling.
@@ -475,7 +491,11 @@ class MambaHybridModelState(DefaultModelState):
                         aligned_index_builders.append((group_idx, builder))
             if aligned_index_builders:
                 all_group_indices = ctx.compute_aligned_state_indices(
-                    input_batch.seq_lens, num_reqs
+                    input_batch.seq_lens,
+                    num_reqs,
+                    (self._block_tables.num_gathers, num_reqs)
+                    if self._inside_block
+                    else None,
                 )
                 assert ctx.aligned_state_indices is not None
                 for group_idx, builder in aligned_index_builders:
@@ -548,6 +568,7 @@ class MambaHybridModelState(DefaultModelState):
         # Chunked prefill does not sample a token, so num_sampled can be 0.
         # Mamba treats num_accepted_tokens=1 as the neutral non-spec value.
         num_reqs = idx_mapping.shape[0]
+        inside_block, self._inside_block = self._inside_block, False
         if num_reqs:
             if not isinstance(num_sampled, int):
                 # idx_mapping may contain -1 sentinels (filtered rows) under PP; the
@@ -585,6 +606,7 @@ class MambaHybridModelState(DefaultModelState):
             self.prefix_caching
             and num_computed_tokens is not None
             and self._mamba_ctx is not None
+            and not inside_block
         ):
             self._mamba_ctx.run_kda_replay_commit_align(
                 num_reqs,

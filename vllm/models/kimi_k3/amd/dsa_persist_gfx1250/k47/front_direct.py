@@ -20,6 +20,8 @@ from flydsl.expr.typing import Vector as Vec
 
 from .common import (
     CPOL_DEV,
+    CPOL_HT,
+    CPOL_NT,
     CTRL_BAR0,
     CTRL_REFINE,
     FRONT_N,
@@ -51,6 +53,7 @@ from .common import (
     quant_mxfp4_pair_e2m1,
     raw_barrier,
     rsrc,
+    tdm_load_2d_vnop,
     traced,
     uni,
     wave_sum_f32,
@@ -139,7 +142,7 @@ def front_tile16(
         g_ty = fx.PointerType.get(fx.BFloat16.ir_type, fx.AddressSpace.Global, 16)
         l_ty = fx.PointerType.get(fx.BFloat16.ir_type, fx.AddressSpace.Shared, 16)
 
-        def load(addr, dst, rows):
+        def load(addr, dst, rows, cpol: int = 0):
             g = fx.Tensor(
                 fx.make_view(
                     fx.inttoptr(g_ty, addr), fx.make_layout((16, BK_F), (HIDDEN, 1))
@@ -150,7 +153,7 @@ def front_tile16(
                     fx.inttoptr(l_ty, dst), fx.make_layout((16, BK_F), (PITCH_F, 1))
                 )
             )
-            tdm_ops.tensor_load_2d(
+            tdm_load_2d_vnop(
                 tdm_ops.make_tensor_descriptor_2d(
                     global_ptr=g,
                     lds_memref=l,
@@ -163,14 +166,20 @@ def front_tile16(
                     pad_amount=PITCH_F - BK_F,
                     num_warps=1,
                     oob_outer_bound=rows,
-                )
+                ),
+                cache_policy=cpol,
             )
 
         def issue(kt):
             dst = ring + fx.Int32((kt % SLOTS) * STAGE_F)
-            load(b_addr + fx.Int64(kt * BK_F * 2), dst, None)
+            load(b_addr + fx.Int64(kt * BK_F * 2), dst, None, cpol=CPOL_NT)
             if const_expr(not NO_A):
-                load(a_addr + fx.Int64(kt * BK_F * 2), dst + fx.Int32(A_TILE), m_rows)
+                load(
+                    a_addr + fx.Int64(kt * BK_F * 2),
+                    dst + fx.Int32(A_TILE),
+                    m_rows,
+                    cpol=CPOL_HT,
+                )
 
         def frag(base, off):
             lo = lds_ld_v4i32(base + row_off, fx.Int32(off))

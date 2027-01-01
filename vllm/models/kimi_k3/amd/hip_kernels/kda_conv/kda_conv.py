@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Causal convolution of the KDA prefill, with the HIP kernel in kda_conv.hip.
+"""Causal convolution of the KDA prefill, with AITER's FlyDSL kernel or the HIP kernel
+in kda_conv.hip (see flydsl_kernel).
 
 causal_conv1d_split_qkv has the call, the result bits and the state update of the
-installed causal_conv1d_split_qkv_triton_tile_fn. The HIP kernel does steps of
-MIN_TOKENS tokens or more in the layout of Kimi K3.1: BF16 with a BF16 or FP32
-weight, width 4, SiLU, and for
-q, k and v each 128 contiguous channels per head, with 24 heads per rank (TP4) or 12
-(TP8). The installed function does the rest.
+installed causal_conv1d_split_qkv_triton_tile_fn. The kernels do steps of MIN_TOKENS
+tokens or more in the layout of Kimi K3.1: BF16 with a BF16 or FP32
+weight (FP32: HIP only), width 4, SiLU, and for q, k and v each 128 contiguous channels
+per head, with 24 heads per rank (TP4) or 12 (TP8). The installed function does the rest.
 """
 
 import ctypes
@@ -19,12 +19,17 @@ from aiter.ops.triton.gated_delta_net import (
     causal_conv1d_split_qkv_triton_tile_fn as _installed,
 )
 from aiter.ops.triton.utils._triton import arch_info
+from vllm.models.kimi_k3.amd.hip_kernels import flydsl_kernel
 
 # Channels of q, k and v each (24 or 12 heads) and the fewest tokens for the HIP kernel.
 # With other kernels in between the installed one is up to 1 us faster below that.
 MIN_TOKENS = {3072: 1472, 1536: 2049}
 TILES = 85  # one workgroup per CU has q, k or v of one tile: 3 * 85 of 256 CUs
 MAX_ROWS = 256  # largest tile of the kernel
+# HIP also for so many tokens of 24 heads in so many sequences. Input and output fill the
+# cache at one of these sizes, which one depends on where the memory of the process lies.
+# Up to 200 tokens around it the FlyDSL kernel can be 8% slower, else it is 2 to 7% faster.
+EDGE_TOKENS, EDGE_SEQS = range(3900, 5500), range(17, 90)
 
 
 class _Args(ctypes.Structure):
@@ -39,7 +44,19 @@ class _Args(ctypes.Structure):
 
 
 @functools.cache
+def _flydsl():
+    """AITER's kernels, compiled and loaded: a graph capture must not compile."""
+    from aiter.ops.flydsl import causal_conv1d_split_qkv_gfx1250 as flydsl
+
+    for k_dim in flydsl.MIN_TOKENS:
+        flydsl.preload_causal_conv1d_split_qkv(k_dim)
+    return flydsl
+
+
+@functools.cache
 def load():
+    if flydsl_kernel("kda_conv"):
+        _flydsl()
     here = os.path.dirname(os.path.abspath(__file__))
     launch = ctypes.CDLL(os.path.join(here, "libkda_conv.so")).kda_conv_launch
     launch.argtypes = [ctypes.POINTER(_Args), ctypes.c_int, ctypes.c_void_p]
@@ -140,6 +157,31 @@ def causal_conv1d_split_qkv(
     preserve_input_dtype=False,
 ):
     """Turn x [dim, tokens] into q, k, v [tokens, dim]. Updates conv_states in place."""
+    at_edge = (
+        k_dim == 3072
+        and x.size(-1) in EDGE_TOKENS
+        and query_start_loc.numel() - 1 in EDGE_SEQS
+    )
+    bf16 = weight.dtype == torch.bfloat16
+    if flydsl_kernel("kda_conv") and bf16 and not at_edge:
+        return _flydsl().causal_conv1d_split_qkv(
+            x,
+            weight,
+            bias,
+            conv_states,
+            query_start_loc,
+            k_dim,
+            v_dim,
+            cache_indices=cache_indices,
+            has_initial_state=has_initial_state,
+            activation=activation,
+            pad_slot_id=pad_slot_id,
+            block_m=block_m,
+            block_n=block_n,
+            num_warps=num_warps,
+            metadata=metadata,
+            preserve_input_dtype=preserve_input_dtype,
+        )
     if not _fits(
         x,
         weight,

@@ -41,6 +41,18 @@ class _Args(ctypes.Structure):
 
 
 @functools.cache
+def _flydsl():
+    """AITER's module if the kernel runs from there, else None."""
+    from vllm.models.kimi_k3.amd.hip_kernels import flydsl_kernel
+
+    if not flydsl_kernel("topk_pack"):
+        return None
+    from aiter.ops.flydsl import topk_prefill_gfx1250
+
+    return topk_prefill_gfx1250
+
+
+@functools.cache
 def _launcher(waves, planar=False):
     here = os.path.dirname(os.path.abspath(__file__))
     name = f"libtopk_pack_{'planar_' if planar else ''}w{waves}.so"
@@ -53,6 +65,8 @@ def _launcher(waves, planar=False):
 @functools.cache
 def load():
     # Resolve both functions during warm-up, before any graph capture.
+    if (fly := _flydsl()) is not None:
+        return fly.preload_topk_prefill(("packed", "planar"))
     _launcher(8)
     return _launcher(4)
 
@@ -90,6 +104,10 @@ def _fits(logits, starts, ends):
 
 def takes(logits, row_starts, row_ends, k, rank, world_size, interleave):
     """This kernel does the call. It is faster than the installed kernels at any size."""
+    if (fly := _flydsl()) is not None:
+        return fly.takes_topk_prefill_pack(
+            logits, row_starts, row_ends, k, rank, world_size, interleave
+        )
     return (
         k == K
         and interleave == 1
@@ -109,6 +127,10 @@ def top_k_and_pack(
 
     Callers must supply 0 <= start <= end <= width for every row, as for the top-k.
     """
+    if (fly := _flydsl()) is not None:
+        return fly.try_topk_prefill_pack(
+            logits, row_starts, row_ends, k, rank, world_size, interleave, planar
+        )
     if not takes(logits, row_starts, row_ends, k, rank, world_size, interleave):
         return None
     rows, width = logits.shape

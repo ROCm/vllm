@@ -41,6 +41,39 @@ KERNELS = {
 }
 
 
+# Kernels whose FlyDSL version in AITER replaces the library here.
+# kda_prefill, lse_correction and sparse_prefill stay with their library.
+# VLLM_K31_FLYDSL_KERNELS overrides the set: 0 = none, all, or names separated by commas.
+FLYDSL: set[str] = {
+    "dcp_merge",
+    "exchange",
+    "kda_conv",
+    "kda_decode",
+    "mqa_decode",
+    "mqa_prefill",
+    "own_select",
+    "q_pack",
+    "sparse_decode",
+    "topk_decode",
+    "topk_pack",
+    "topk_prefill",
+    "vup_exchange",
+}
+
+
+@functools.cache
+def flydsl_kernel(name: str) -> bool:
+    """True if the kernel runs from AITER, False if from the library here."""
+    value = os.environ.get("VLLM_K31_FLYDSL_KERNELS", "").strip()
+    if not value:
+        return name in FLYDSL
+    if value in ("0", "none"):
+        return False
+    return name in FLYDSL and (
+        value == "all" or name in {n.strip() for n in value.split(",")}
+    )
+
+
 def picked() -> set[str]:
     """Names that the environment asks for."""
     value = os.environ.get("VLLM_K31_HIP_KERNELS", "").strip()

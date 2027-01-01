@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""DCP score selection and local sparse attention for 2, 4 or 8 ranks.
+"""DCP score selection and local sparse attention for 2, 4 or 8 ranks, with AITER's
+FlyDSL kernels for 4 and 8 ranks or the HIP kernels here (see flydsl_kernel).
 
 Any number of rows, any number of rows per request, any KV page. A row is the
 work of three independent workgroups of 32 heads (few rows) or of one workgroup
@@ -17,12 +18,15 @@ import math
 from pathlib import Path
 
 import torch
+from vllm.distributed.parallel_state import get_dcp_world_size_and_rank
+from vllm.models.kimi_k3.amd.hip_kernels import flydsl_kernel
 
 _P = c.c_void_p
 MAX_ROWS = 512  # two rounds on 256 compute units; with a third one the merge and the sparse kernel of the prefill are as fast
 SPLIT_ROWS = (
     256 // 3
 )  # up to here three workgroups per row fit the 256 compute units at once
+FLYDSL_RANKS = (4, 8)
 
 
 class _Args(c.Structure):
@@ -65,7 +69,21 @@ class _Args(c.Structure):
 
 
 @functools.cache
+def _flydsl(ranks, packed):
+    """AITER's kernels, compiled and loaded: a graph capture must not compile."""
+    from aiter.ops.flydsl import sparse_mla_decode_gfx1250 as flydsl
+
+    flydsl.preload_sparse_mla_decode(ranks, packed=packed)
+    return flydsl
+
+
+@functools.cache
 def load(*, small=False):
+    ranks, _ = get_dcp_world_size_and_rank()
+    if ranks in FLYDSL_RANKS and flydsl_kernel("sparse_decode"):
+        for packed in (False, True):
+            _flydsl(ranks, packed)
+        return None
     root = Path(__file__).parent
     if small:
         root = root / "small"
@@ -103,6 +121,13 @@ def run(
         or page < 2
     ):
         return None
+    if ranks in FLYDSL_RANKS and flydsl_kernel("sparse_decode"):
+        flydsl = _flydsl(ranks, bool(prod))
+        args = (q, kv, scores, local, req, pages, rank, page, phys, scale)
+        if not flydsl.takes_sparse_mla_decode(*args):
+            return None
+        # Only the persistent stage leaves out keys without a page.
+        return flydsl.sparse_mla_decode(*args, drop=next_n is not None, checked=True)
     i32, u8, bf16 = torch.int32, torch.uint8, torch.bfloat16
     if (
         not isinstance(scale, (int, float))

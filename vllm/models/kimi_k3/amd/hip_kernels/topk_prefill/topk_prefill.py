@@ -40,6 +40,18 @@ class _Args(ctypes.Structure):
 
 
 @functools.cache
+def _flydsl():
+    """AITER's module if the kernel runs from there, else None."""
+    from vllm.models.kimi_k3.amd.hip_kernels import flydsl_kernel
+
+    if not flydsl_kernel("topk_prefill"):
+        return None
+    from aiter.ops.flydsl import topk_prefill_gfx1250
+
+    return topk_prefill_gfx1250
+
+
+@functools.cache
 def _launcher(wide):
     here = os.path.dirname(os.path.abspath(__file__))
     name = "libtopk_prefill_wide.so" if wide else "libtopk_prefill.so"
@@ -52,6 +64,8 @@ def _launcher(wide):
 @functools.cache
 def load():
     # Resolve both functions during warm-up, before any graph capture.
+    if (fly := _flydsl()) is not None:
+        return fly.preload_topk_prefill(("indices",))
     _launcher(True)
     return _launcher(False)
 
@@ -117,6 +131,8 @@ def takes(logits, row_starts, row_ends, indices, k):
 
     The radix kernel spreads a row over the GPU, so it wins with few very long rows.
     """
+    if (fly := _flydsl()) is not None:
+        return fly.takes_topk_prefill(logits, row_starts, row_ends, indices, k)
     return (
         k == K
         and _fits(logits, row_starts, row_ends, indices)
@@ -143,6 +159,10 @@ def top_k_per_row_prefill(
     tensors = (logits, row_starts, row_ends, indices)
     flags = (short_rows_classify, route_few, zero_agg)
     default = k == K and flags == (True, True, False)
+    if (fly := _flydsl()) is not None:
+        if default and fly.try_topk_prefill(*tensors):
+            return indices
+        return _installed(*tensors, k, *flags)
     if not (default and _fits(*tensors) and _on_gpu(logits)):
         return _installed(*tensors, k, *flags)
     rows, width = logits.shape

@@ -11,7 +11,7 @@ from torch import nn
 from vllm import _custom_ops as ops
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import VllmConfig
+from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed import divide, tensor_model_parallel_all_reduce
 from vllm.forward_context import get_forward_context, in_piecewise_cudagraph
 from vllm.logger import init_logger
@@ -545,43 +545,10 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             return core_attn_out.contiguous()
         return self.o_proj(core_attn_out)[0]
 
-    @eager_break_during_capture
-    def _forward_persist(
-        self,
-        hidden_states: torch.Tensor,
-        skip_o_proj: bool = False,
-    ) -> torch.Tensor | None:
-        """Run the 1-launch persistent FlyDSL KDA monokernel (in_proj+kda_core+o_proj).
-
-        Returns None to fall back to the multi-launch path (e.g. prefill, M > 48,
-        non-BF16 weights, or non-matching strides).
-        """
-        forward_context = get_forward_context()
-        attn_metadata_raw = forward_context.attn_metadata
-        if attn_metadata_raw is None or not isinstance(attn_metadata_raw, dict):
-            return None
-        m = attn_metadata_raw.get(self.prefix)
-        if not isinstance(m, GDNAttentionMetadata):
-            return None
-
-        n = m.num_actual_tokens
+    def _persist_inputs(self, m: GDNAttentionMetadata, n: int) -> dict | None:
+        """Weights, states and step metadata for the persistent kernels, or None if
+        one of them does not fit."""
         spec = m.spec_sequence_masks is not None
-        if (
-            n <= 0
-            or n > self._kda_persist_max_m
-            or m.num_prefills != 0
-            or (spec and (m.num_decodes != 0 or m.num_spec_decodes <= 0))
-            or (not spec and m.num_decodes <= 0)
-            or not hidden_states.is_cuda
-            or hidden_states.dtype != torch.bfloat16
-            or not hidden_states.is_contiguous()
-            or hidden_states.dim() != 2
-            or hidden_states.shape[0] < n
-            or hidden_states.shape[1] != self.hidden_size
-            or (hidden_states.data_ptr() & 15) != 0
-        ):
-            return None
-
         w_in = getattr(self.in_proj_qkvgfab, "weight", None)
         w_fb = getattr(self.f_b_proj, "weight", None)
         w_o = getattr(self.o_proj, "weight", None)
@@ -692,14 +659,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                 return None
             rec, rec_rows = r, rr
 
-        out_cols = self.local_projection_size if skip_o_proj else self.hidden_size
-        out = torch.empty(
-            (hidden_states.shape[0], out_cols),
-            dtype=hidden_states.dtype,
-            device=hidden_states.device,
-        )
-        self._kda_persist.run_kda_persist(
-            x=hidden_states[:n],
+        return dict(
             w_in=w_in,
             w_fb=w_fb,
             a_log=self.A_log,
@@ -711,8 +671,6 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             cu_seqlens=cu,
             num_acc=acc,
             norm_w=self.o_norm.weight,
-            w_o=w_o,
-            out=out[:n],
             num_seqs=num_seqs,
             num_slots=num_slots,
             lower_bound=self.gate_lower_bound,
@@ -720,8 +678,92 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             cache_updates=cache_updates,
             replay_records=rec,
             replay_record_rows=rec_rows,
+        )
+
+    def merged_decode_inputs(self, rows: int) -> dict | None:
+        """Arguments of pack_kda_desc if this layer's KDA can run in the MoE launch
+        of the layer before it: one request whose verify step fills all rows, and
+        replay records outside the KV slots. Otherwise None."""
+        if self._kda_persist is None or not 1 <= rows <= self._kda_mono_max_t:
+            return None
+        context = get_forward_context()
+        metadata = context.attn_metadata
+        m = metadata.get(self.prefix) if isinstance(metadata, dict) else None
+        if (
+            context.cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE
+            or not isinstance(m, GDNAttentionMetadata)
+            or m.num_actual_tokens != rows
+            or m.num_prefills != 0
+            or m.num_decodes != 0
+            or m.spec_sequence_masks is None
+            or m.num_spec_decodes != 1
+            or m.num_spec_decode_tokens != rows
+        ):
+            return None
+        kda = self._persist_inputs(m, rows)
+        if (
+            kda is None
+            or kda["num_slots"] != rows
+            or not kda.pop("cache_updates")
+            or kda["replay_records"] is None
+        ):
+            return None
+        return kda
+
+    @eager_break_during_capture
+    def _forward_persist(
+        self,
+        hidden_states: torch.Tensor,
+        skip_o_proj: bool = False,
+    ) -> torch.Tensor | None:
+        """Run the 1-launch persistent FlyDSL KDA monokernel (in_proj+kda_core+o_proj).
+
+        Returns None to fall back to the multi-launch path (e.g. prefill, M > 48,
+        non-BF16 weights, or non-matching strides).
+        """
+        forward_context = get_forward_context()
+        attn_metadata_raw = forward_context.attn_metadata
+        if attn_metadata_raw is None or not isinstance(attn_metadata_raw, dict):
+            return None
+        m = attn_metadata_raw.get(self.prefix)
+        if not isinstance(m, GDNAttentionMetadata):
+            return None
+
+        n = m.num_actual_tokens
+        spec = m.spec_sequence_masks is not None
+        if (
+            n <= 0
+            or n > self._kda_persist_max_m
+            or m.num_prefills != 0
+            or (spec and (m.num_decodes != 0 or m.num_spec_decodes <= 0))
+            or (not spec and m.num_decodes <= 0)
+            or not hidden_states.is_cuda
+            or hidden_states.dtype != torch.bfloat16
+            or not hidden_states.is_contiguous()
+            or hidden_states.dim() != 2
+            or hidden_states.shape[0] < n
+            or hidden_states.shape[1] != self.hidden_size
+            or (hidden_states.data_ptr() & 15) != 0
+        ):
+            return None
+
+        kda = self._persist_inputs(m, n)
+        if kda is None:
+            return None
+        w_o = self.o_proj.weight
+        out_cols = self.local_projection_size if skip_o_proj else self.hidden_size
+        out = torch.empty(
+            (hidden_states.shape[0], out_cols),
+            dtype=hidden_states.dtype,
+            device=hidden_states.device,
+        )
+        self._kda_persist.run_kda_persist(
+            x=hidden_states[:n],
+            w_o=w_o,
+            out=out[:n],
             stage_mode="k1_pre" if skip_o_proj else "full",
             gate_rows=hidden_states.shape[0],
+            **kda,
         )
         if n < hidden_states.shape[0]:
             out[n:].zero_()

@@ -47,10 +47,12 @@ def _cat_features(features: list[torch.Tensor]) -> torch.Tensor:
     first = features[0]
     if WIDE_FEATURE_CAT and all(
         t.dtype == first.dtype
-        and t.is_contiguous()
         and t.numel()
-        and t.shape[-1] * t.element_size() % 16 == 0
-        and t.storage_offset() * t.element_size() % 16 == 0
+        and t.stride(-1) == 1
+        and all(
+            n * t.element_size() % 16 == 0
+            for n in (t.shape[-1], t.storage_offset(), *t.stride()[:-1])
+        )
         for t in features
     ):
         wide = [t.view(torch.complex128) for t in features]

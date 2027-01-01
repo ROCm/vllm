@@ -85,6 +85,7 @@ from .common import (
     raw_barrier,
     rsrc,
     sort_key_to_fp32,
+    tdm_load_2d_vnop,
     traced,
     uni,
     wave_ballot_scan,
@@ -2194,7 +2195,7 @@ def _issue_idx_page_1tdm(idx_cache_ptr, stride_idx_blk, phys, slot_addr):
     l_pg = fx.Tensor(
         fx.make_view(fx.inttoptr(u8_l_ty, slot_addr), fx.make_layout((68, 64), (80, 1)))
     )
-    tdm_ops.tensor_load_2d(
+    tdm_load_2d_vnop(
         tdm_ops.make_tensor_descriptor_2d(
             global_ptr=g_pg,
             lds_memref=l_pg,
@@ -2702,17 +2703,20 @@ def _lds_fast_select_keys(
         wmin = wave_min_u32(lmin)
         wmax = wave_max_u32(lmax)
         if lane == fx.Int32(0):
-            lds_st_i32(tmp_lds_off, wave * fx.Int32(4), wmin.bitcast(fx.Int32))
             lds_st_i32(
-                tmp_lds_off, fx.Int32(32) + wave * fx.Int32(4), wmax.bitcast(fx.Int32)
+                tmp_lds_off, fx.Int32(192) + wave * fx.Int32(4), wmin.bitcast(fx.Int32)
+            )
+            lds_st_i32(
+                tmp_lds_off, fx.Int32(224) + wave * fx.Int32(4), wmax.bitcast(fx.Int32)
             )
         raw_barrier()
 
-        lo = fx.Uint32(lds_ld_i32(tmp_lds_off, fx.Int32(0)))
-        hi = fx.Uint32(lds_ld_i32(tmp_lds_off, fx.Int32(32)))
+        # Not at +0 to +63: slow waves may still read a pick's result there.
+        lo = fx.Uint32(lds_ld_i32(tmp_lds_off, fx.Int32(192)))
+        hi = fx.Uint32(lds_ld_i32(tmp_lds_off, fx.Int32(224)))
         for w in range_constexpr(1, WAVES):
-            a = fx.Uint32(lds_ld_i32(tmp_lds_off, fx.Int32(w * 4)))
-            b = fx.Uint32(lds_ld_i32(tmp_lds_off, fx.Int32(32 + w * 4)))
+            a = fx.Uint32(lds_ld_i32(tmp_lds_off, fx.Int32(192 + w * 4)))
+            b = fx.Uint32(lds_ld_i32(tmp_lds_off, fx.Int32(224 + w * 4)))
             lo = (a < lo).select(a, lo)
             hi = (b > hi).select(b, hi)
 
@@ -2968,7 +2972,7 @@ def _score_64_keys_regs(kb, sb, q_av, q_sa, ws):
     return sc
 
 
-def _sample_spread_keys(
+def _sample_fetch(
     n_rnds,
     n_keys,
     bt_rs,
@@ -2977,15 +2981,12 @@ def _sample_spread_keys(
     num_blocks,
     idx_cache_ptr,
     stride_idx_blk,
-    q_av,
-    q_sa,
-    ws,
     wave,
     lane,
 ):
-    """Sort keys of n_rnds * 256 pairs of adjacent keys at even spacing over the n_keys keys of the full pages, two
-    keys per lane and round. Scores are clustered in real text: whole pages would hold few independent samples,
-    and the threshold would often miss. A pair fills one 128 B cache line, so it costs no more than one key."""
+    """n_rnds * 256 pairs of adjacent keys at even spacing over the n_keys keys of the full pages, two keys per lane
+    and round. Scores are clustered in real text: whole pages would hold few independent samples, and the threshold
+    would often miss. A pair fills one 128 B cache line, so it costs no more than one key."""
     lane16 = lane % fx.Int32(16)
     half = lane // fx.Int32(16)
     n = n_rnds * 4
@@ -3030,6 +3031,155 @@ def _sample_spread_keys(
                 fx.ptr_load(gptr_i32(page + fx.Int64(fx.Int32(4096) + o * fx.Int32(4))))
             )
         )
+    return ka, kb, sb
+
+
+# Sample keys of a request, gathered in L1a for L1b: SMP_LOADS pairs of 16-byte halves per lane, then their scales.
+SMP_LOADS = 16
+SMP_SCALES = SMP_LOADS * THREADS * 8
+SMP_WORDS = SMP_SCALES + SMP_LOADS * THREADS
+
+
+@traced
+def store_sample_keys(
+    smp_ptr,
+    idx_cache_ptr,
+    idx_bt_ptr,
+    seq_lens_ptr,
+    stride_idx_blk,
+    stride_bt,
+    max_blocks,
+    num_blocks,
+    batch_size,
+    next_n,
+    b,
+    w,
+    lane,
+):
+    """L1a, one wave: part w of the sample of request b. Only keys of earlier steps: this launch writes the new ones."""
+    if b < batch_size:
+        L0 = uni(
+            fx.Int32(
+                bo.buffer_load(rsrc(seq_lens_ptr), b * next_n, vec_width=1, dtype=T.i32)
+            )
+        )
+        if L0 > fx.Int32(
+            IDX_PAGE
+        ):  # at least one full page of earlier steps; L1b samples from 4097 tokens on
+            n_keys = ((L0 - fx.Int32(1)) // fx.Int32(IDX_PAGE)) * fx.Int32(IDX_PAGE)
+            rs = rsrc(smp_ptr)
+
+            def put(n_rnds):
+                ka, kb, sb = _sample_fetch(
+                    n_rnds,
+                    n_keys,
+                    rsrc(idx_bt_ptr),
+                    b * stride_bt,
+                    max_blocks,
+                    num_blocks,
+                    idx_cache_ptr,
+                    stride_idx_blk,
+                    w,
+                    lane,
+                )
+                for k in range_constexpr(n_rnds * 4):
+                    at = fx.Int32(k * THREADS) + w * fx.Int32(WAVE) + lane
+                    bo.buffer_store(
+                        ka[k], rs, b * fx.Int32(SMP_WORDS) + at * fx.Int32(8)
+                    )
+                    bo.buffer_store(
+                        kb[k],
+                        rs,
+                        b * fx.Int32(SMP_WORDS) + at * fx.Int32(8) + fx.Int32(4),
+                    )
+                    bo.buffer_store(
+                        sb[k], rs, b * fx.Int32(SMP_WORDS) + fx.Int32(SMP_SCALES) + at
+                    )
+
+            if L0 > fx.Int32(SAMPLE_LONG_CTX):
+                put(4)
+            else:
+                put(2)
+
+
+def _sample_load(smp_ptr, b, first, tid):
+    """Loads first..first + 7 of this lane."""
+    rs, ka, kb, sb = rsrc(smp_ptr), [], [], []
+    for k in range_constexpr(8):
+        at = fx.Int32((first + k) * THREADS) + tid
+        ka.append(
+            Vec(
+                bo.buffer_load(
+                    rs,
+                    b * fx.Int32(SMP_WORDS) + at * fx.Int32(8),
+                    vec_width=4,
+                    dtype=T.i32,
+                )
+            )
+        )
+        kb.append(
+            Vec(
+                bo.buffer_load(
+                    rs,
+                    b * fx.Int32(SMP_WORDS) + at * fx.Int32(8) + fx.Int32(4),
+                    vec_width=4,
+                    dtype=T.i32,
+                )
+            )
+        )
+        sb.append(
+            fx.Int32(
+                bo.buffer_load(
+                    rs,
+                    b * fx.Int32(SMP_WORDS) + fx.Int32(SMP_SCALES) + at,
+                    vec_width=1,
+                    dtype=T.i32,
+                )
+            )
+        )
+    return ka, kb, sb
+
+
+def _sample_spread_keys(
+    n_rnds,
+    n_keys,
+    bt_rs,
+    bt_row,
+    max_blocks,
+    num_blocks,
+    idx_cache_ptr,
+    stride_idx_blk,
+    q_av,
+    q_sa,
+    ws,
+    wave,
+    lane,
+):
+    return _sample_score(
+        _sample_fetch(
+            n_rnds,
+            n_keys,
+            bt_rs,
+            bt_row,
+            max_blocks,
+            num_blocks,
+            idx_cache_ptr,
+            stride_idx_blk,
+            wave,
+            lane,
+        ),
+        q_av,
+        q_sa,
+        ws,
+        lane,
+    )
+
+
+def _sample_score(keys, q_av, q_sa, ws, lane):
+    """Sort keys of the sample, two per lane and round of four loads."""
+    ka, kb, sb = keys
+    n_rnds = len(sb) // 4
+    half = lane // fx.Int32(16)
     out = []
     for rd in range_constexpr(n_rnds):
         k = range(rd * 4, rd * 4 + 4)
@@ -3081,18 +3231,32 @@ def stage_sample_thresh(
     pub_ctrl_ptr=None,
     own_lds=None,
     row_len=None,
+    FROM_PREV_LAUNCH: bool = False,
+    smp_ptr=None,
+    lens=None,
 ):
+    lens = fx.Int32(0) if lens is None else lens
     if bid < m_rows:
         r = bid
         b = r // next_n
+        if const_expr(smp_ptr is not None):
+            # Everything the score needs is in L2 since L1a. These loads leave before the first wait of the launch.
+            q0 = _load_q_mxfp4_for_row(
+                q_payload_ptr, q_scales_ptr, weights_ptr, r, lane, FROM_PREV_LAUNCH=True
+            )
+            smp0 = _sample_load(smp_ptr, b, 0, tid)
+            rocdl.sched_barrier(0)
         sl_rs = rsrc(seq_lens_ptr)
         tab_rs = rsrc(idx_tab_ptr)
         tk_rs = rsrc(topk_out_ptr)
-        L = (
-            row_len
-            if const_expr(row_len is not None)
-            else fx.Int32(bo.buffer_load(sl_rs, r, vec_width=1, dtype=T.i32))
-        )
+        if const_expr(smp_ptr is not None):
+            L = fx.Int32(rocdl.readlane(T.i32, lens.ir_value(), r.ir_value()))
+        else:
+            L = (
+                row_len
+                if const_expr(row_len is not None)
+                else fx.Int32(bo.buffer_load(sl_rs, r, vec_width=1, dtype=T.i32))
+            )
 
         if L <= fx.Int32(0 if HAS_VALS else TOPK):
             for rep in range_constexpr(TOPK // THREADS):
@@ -3147,10 +3311,25 @@ def stage_sample_thresh(
             stripe = HIST_OFF + (wave & fx.Int32(3)) * fx.Int32(4096)
 
             is_long = L > fx.Int32(SAMPLE_LONG_CTX)
+            if const_expr(
+                smp_ptr is not None
+            ):  # as in L1a: the first row decides for its request
+                is_long = fx.Int32(
+                    rocdl.readlane(T.i32, lens.ir_value(), (b * next_n).ir_value())
+                ) > fx.Int32(SAMPLE_LONG_CTX)
             s_keys_i = is_long.select(fx.Int32(2048), fx.Int32(1024))
 
-            q_av, q_sa, ws = _load_q_mxfp4_for_row(
-                q_payload_ptr, q_scales_ptr, weights_ptr, r, lane
+            q_av, q_sa, ws = (
+                q0
+                if const_expr(smp_ptr is not None)
+                else _load_q_mxfp4_for_row(
+                    q_payload_ptr,
+                    q_scales_ptr,
+                    weights_ptr,
+                    r,
+                    lane,
+                    FROM_PREV_LAUNCH=FROM_PREV_LAUNCH,
+                )
             )
             bt_rs = rsrc(idx_bt_ptr)
             n_full = L // fx.Int32(IDX_PAGE)
@@ -3164,41 +3343,56 @@ def stage_sample_thresh(
             sk6 = fx.Int32(0)
             sk7 = fx.Int32(0)
             if is_long:
-                sk6, sk7, sk4, sk5, sk2, sk3, sk0, sk1 = _sample_spread_keys(
-                    4,
-                    n_keys,
-                    bt_rs,
-                    b * stride_bt,
-                    max_blocks,
-                    num_blocks,
-                    idx_cache_ptr,
-                    stride_idx_blk,
-                    q_av,
-                    q_sa,
-                    ws,
-                    wave,
-                    lane,
-                )
+                if const_expr(smp_ptr is not None):
+                    # Two halves: all 16 pairs at once would need more than 256 registers.
+                    sk6, sk7, sk4, sk5 = _sample_score(smp0, q_av, q_sa, ws, lane)
+                    sk2, sk3, sk0, sk1 = _sample_score(
+                        _sample_load(smp_ptr, b, 8, tid), q_av, q_sa, ws, lane
+                    )
+                else:
+                    sk6, sk7, sk4, sk5, sk2, sk3, sk0, sk1 = _sample_spread_keys(
+                        4,
+                        n_keys,
+                        bt_rs,
+                        b * stride_bt,
+                        max_blocks,
+                        num_blocks,
+                        idx_cache_ptr,
+                        stride_idx_blk,
+                        q_av,
+                        q_sa,
+                        ws,
+                        wave,
+                        lane,
+                    )
             else:
-                sk2, sk3, sk0, sk1 = _sample_spread_keys(
-                    2,
-                    n_keys,
-                    bt_rs,
-                    b * stride_bt,
-                    max_blocks,
-                    num_blocks,
-                    idx_cache_ptr,
-                    stride_idx_blk,
-                    q_av,
-                    q_sa,
-                    ws,
-                    wave,
-                    lane,
-                )
+                if const_expr(smp_ptr is not None):
+                    sk2, sk3, sk0, sk1 = _sample_score(smp0, q_av, q_sa, ws, lane)
+                else:
+                    sk2, sk3, sk0, sk1 = _sample_spread_keys(
+                        2,
+                        n_keys,
+                        bt_rs,
+                        b * stride_bt,
+                        max_blocks,
+                        num_blocks,
+                        idx_cache_ptr,
+                        stride_idx_blk,
+                        q_av,
+                        q_sa,
+                        ws,
+                        wave,
+                        lane,
+                    )
 
             probe(8)
             do_hist = fx.Int32(1)
-            if (L > fx.Int32(GROUP_MIN_CTX)) & (L <= fx.Int32(524288)):
+            grouped = (L > fx.Int32(GROUP_MIN_CTX)) & (L <= fx.Int32(524288))
+            if const_expr(
+                smp_ptr is not None
+            ):  # a later row can be the first above the limit, then it has the small sample
+                grouped = grouped & is_long
+            if grouped:
                 # A 2048-key sample covers 32 pages. Partition by offset,
                 # rotating every wave to vary which physical lanes meet.
                 # At these lengths the true top-k contains 8..16 samples
@@ -3488,11 +3682,13 @@ def stage_sample_thresh(
                         wm2_hi = wave_max_u32(l2max)
                         if lane == fx.Int32(0):
                             lds_st_i32(
-                                TMP_OFF, wave * fx.Int32(4), wm2_lo.bitcast(fx.Int32)
+                                TMP_OFF,
+                                fx.Int32(128) + wave * fx.Int32(4),
+                                wm2_lo.bitcast(fx.Int32),
                             )
                             lds_st_i32(
                                 TMP_OFF,
-                                fx.Int32(32) + wave * fx.Int32(4),
+                                fx.Int32(160) + wave * fx.Int32(4),
                                 wm2_hi.bitcast(fx.Int32),
                             )
                         for st in range_constexpr(4):
@@ -3500,11 +3696,12 @@ def stage_sample_thresh(
                                 HIST_OFF + fx.Int32(st * 4096), tid * fx.Int32(16), z4_s
                             )
                         raw_barrier()
-                        lo2 = fx.Uint32(lds_ld_i32(TMP_OFF, fx.Int32(0)))
-                        hi2 = fx.Uint32(lds_ld_i32(TMP_OFF, fx.Int32(32)))
+                        # Not at +0 to +63: slow waves may still read a pick's result there.
+                        lo2 = fx.Uint32(lds_ld_i32(TMP_OFF, fx.Int32(128)))
+                        hi2 = fx.Uint32(lds_ld_i32(TMP_OFF, fx.Int32(160)))
                         for w in range_constexpr(1, WAVES):
-                            a2 = fx.Uint32(lds_ld_i32(TMP_OFF, fx.Int32(w * 4)))
-                            b2 = fx.Uint32(lds_ld_i32(TMP_OFF, fx.Int32(32 + w * 4)))
+                            a2 = fx.Uint32(lds_ld_i32(TMP_OFF, fx.Int32(128 + w * 4)))
+                            b2 = fx.Uint32(lds_ld_i32(TMP_OFF, fx.Int32(160 + w * 4)))
                             lo2 = (a2 < lo2).select(a2, lo2)
                             hi2 = (b2 > hi2).select(b2, hi2)
                         if lo2 == hi2:
@@ -4318,6 +4515,7 @@ def stage_early_sweep(
     M_PAD: int,
     GROUP_MIN_CTX: int,
     UK_FIRST: int = 64,
+    smp_ptr=None,
 ):
     """Sampler (CTAs 0..M-1), W_UK (CTAs 64..255) and the BM1 page sweep, overlapped.
 
@@ -4329,6 +4527,9 @@ def stage_early_sweep(
     scores [102144, 159488) = 8 waves x 28 pages x 64 keys fp32, thresholds [162000, 162064), own threshold [162064, 162072).
     W_UK uses the score range, which is free until its CTA starts scoring."""
     from . import pairs, sweep  # they import this module
+    from . import common as _cm
+
+    CUT = _cm.CUT
 
     SLOT_STRIDE = 5440
     BANK_BYTES = 4 * SLOT_STRIDE
@@ -4440,6 +4641,41 @@ def stage_early_sweep(
                     dtype=T.i32,
                 )
             )
+    if const_expr(smp_ptr is not None and bool(CUT & 1)):
+        if bid < m_rows:
+            stage_sample_thresh(
+                lds_base,
+                q_payload_ptr,
+                q_scales_ptr,
+                weights_ptr,
+                idx_cache_ptr,
+                idx_bt_ptr,
+                seq_lens_ptr,
+                idx_tab_ptr,
+                topk_out_ptr,
+                stride_idx_blk,
+                stride_bt,
+                max_blocks,
+                num_blocks,
+                m_rows,
+                next_n,
+                bid,
+                tid,
+                wave,
+                lane,
+                GROUP_MIN_CTX=GROUP_MIN_CTX,
+                pub_ctrl_ptr=ctrl_ptr,
+                own_lds=lds_base + fx.Int32(OWN_LDS),
+                row_len=fx.Int32(rocdl.readlane(T.i32, sl_v.ir_value(), bid.ir_value()))
+                if const_expr(ROW_LEN)
+                else None,
+                FROM_PREV_LAUNCH=True,
+                smp_ptr=smp_ptr,
+                lens=sl_v,
+            )
+            # Another wave may still be reading the sample pages.
+            raw_barrier()
+            prefetch_code_range("pairs", wave)  # `pairs.select_row`
     gen = uni(gen_v)
     any_long = uni(any_v)
 
@@ -4470,40 +4706,42 @@ def stage_early_sweep(
             n_chunks = (n_pages - fx.Int32(1) - split_s) // (
                 G_b * fx.Int32(4)
             ) + fx.Int32(1)
-    has_work = n_chunks > fx.Int32(0)
+    has_work = n_chunks > fx.Int32(0) if CUT & 2 else fx.Int32(0) != fx.Int32(0)
     probe(14)
 
-    if bid < m_rows:
-        stage_sample_thresh(
-            lds_base,
-            q_payload_ptr,
-            q_scales_ptr,
-            weights_ptr,
-            idx_cache_ptr,
-            idx_bt_ptr,
-            seq_lens_ptr,
-            idx_tab_ptr,
-            topk_out_ptr,
-            stride_idx_blk,
-            stride_bt,
-            max_blocks,
-            num_blocks,
-            m_rows,
-            next_n,
-            bid,
-            tid,
-            wave,
-            lane,
-            GROUP_MIN_CTX=GROUP_MIN_CTX,
-            pub_ctrl_ptr=ctrl_ptr,
-            own_lds=lds_base + fx.Int32(OWN_LDS),
-            row_len=fx.Int32(rocdl.readlane(T.i32, sl_v.ir_value(), bid.ir_value()))
-            if const_expr(ROW_LEN)
-            else None,
-        )
-        # Another wave may still be reading the sample pages.
-        raw_barrier()
-        prefetch_code_range("pairs", wave)  # `pairs.select_row`
+    if const_expr(smp_ptr is None):
+        if bid < m_rows:
+            stage_sample_thresh(
+                lds_base,
+                q_payload_ptr,
+                q_scales_ptr,
+                weights_ptr,
+                idx_cache_ptr,
+                idx_bt_ptr,
+                seq_lens_ptr,
+                idx_tab_ptr,
+                topk_out_ptr,
+                stride_idx_blk,
+                stride_bt,
+                max_blocks,
+                num_blocks,
+                m_rows,
+                next_n,
+                bid,
+                tid,
+                wave,
+                lane,
+                GROUP_MIN_CTX=GROUP_MIN_CTX,
+                pub_ctrl_ptr=ctrl_ptr,
+                own_lds=lds_base + fx.Int32(OWN_LDS),
+                row_len=fx.Int32(rocdl.readlane(T.i32, sl_v.ir_value(), bid.ir_value()))
+                if const_expr(ROW_LEN)
+                else None,
+                FROM_PREV_LAUNCH=True,
+            )
+            # Another wave may still be reading the sample pages.
+            raw_barrier()
+            prefetch_code_range("pairs", wave)  # `pairs.select_row`
     probe(1)
 
     dual_wg = next_n <= fx.Int32(4)
@@ -4591,7 +4829,7 @@ def stage_early_sweep(
         WRITE_Q_PACKED_BF16=False,
         q_pe_ptr=q_pe_ptr,
         q_fp8_ptr=q_out_ptr,
-        FIRST=UK_FIRST,
+        FIRST=UK_FIRST if CUT & 4 else 1 << 20,
     )
     probe(2)
 
@@ -5941,7 +6179,7 @@ def _stage_select_pass1_body(
                         fx.make_layout((64, 256), (256, 1)),
                     )
                 )
-                tdm_ops.tensor_load_2d(
+                tdm_load_2d_vnop(
                     tdm_ops.make_tensor_descriptor_2d(
                         global_ptr=g_tile,
                         lds_memref=l_tile,

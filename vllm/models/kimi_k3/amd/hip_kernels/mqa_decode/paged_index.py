@@ -1,13 +1,35 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import functools
+
 import torch
 from aiter.ops.triton.attention import mqa_logits_mxfp4 as aiter_mqa
 
-from .paged_index_lib import BY_PAGES, BY_REQUEST, NOT_TAKEN, UNEVEN, Args, load
+from .paged_index_lib import BY_PAGES, BY_REQUEST, NOT_TAKEN, UNEVEN, Args
+from .paged_index_lib import load as _library
 
 MAX_ROWS = 8  # per request, one kernel for each number
 MOST = 128  # requests in a launch that finds its pages with a prefix sum (BY_PAGES, UNEVEN)
 installed = aiter_mqa.mxfp4_paged_mqa_logits
+
+
+@functools.cache
+def _flydsl():
+    """AITER's module, with its kernels loaded, if they run from there, else None."""
+    from vllm.models.kimi_k3.amd.hip_kernels import flydsl_kernel
+
+    if not flydsl_kernel("mqa_decode"):
+        return None
+    from aiter.ops.flydsl import mxfp4_paged_mqa_logits_gfx1250
+
+    mxfp4_paged_mqa_logits_gfx1250.preload_mxfp4_paged_mqa_logits()
+    return mxfp4_paged_mqa_logits_gfx1250
+
+
+def load():
+    """Load the kernels during warm-up, before any graph capture."""
+    _flydsl()
+    return _library()
 
 
 def parts(requests: int) -> list[tuple[int, int]]:
@@ -118,6 +140,10 @@ def mxfp4_paged_mqa_logits(
         out = torch.empty(
             batch * n, max_model_len, dtype=torch.float32, device=q.device
         )
+    if (fly := _flydsl()) is not None:
+        call = *args, out, starts, rows_per_request
+        if (plan := fly.plan_mxfp4_paged_mqa_logits(*call)) is not None:
+            return fly.mxfp4_paged_mqa_logits(*call, plan=plan)
     mixed = starts is not None  # requests with different numbers of rows
     if mixed:
         requests = starts.numel() - 1

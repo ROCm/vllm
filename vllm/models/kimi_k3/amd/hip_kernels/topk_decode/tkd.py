@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Decode top-2048 per row on gfx1250, one workgroup per row (tkd.hip).
+"""Decode top-2048 per row on gfx1250, one workgroup per row, with AITER's FlyDSL kernel
+or the HIP kernel in tkd.hip (see flydsl_kernel and HIP_WIDTH).
 
 Contract of aiter's top_k_per_row_decode(stable=True): ids ascending, equal scores by smallest id,
 every NaN above +inf, -0 < +0, padding -1 and -inf, values keep their exact bits.
@@ -16,6 +17,10 @@ import torch
 K = 2048
 MAX_WIDTH = 524287  # the bitmap over the row needs 128 KB of the 320 KB LDS there, twice that above
 MIN_ROWS, MAX_ROWS = 1, 1024
+# Rows of at most this many scores always run from tkd.hip. AITER's kernel is slower
+# there: 240 rows of 1,000 scores take 2.56 us, 2.34 us here, 1,000 rows of 1,500
+# scores 5.71 us and 5.45 us.
+HIP_WIDTH = 2048
 
 _PTRS = ("x", "seq", "out", "val")
 _INTS = ("stride", "ostride", "vstride", "width", "nn", "rows")
@@ -28,6 +33,23 @@ class Args(ctypes.Structure):
         ("zs", ctypes.c_float),
         ("zl", ctypes.c_float),
     ]
+
+
+@functools.cache
+def _flydsl():
+    """AITER's module if the kernel runs from there, else None."""
+    from vllm.models.kimi_k3.amd.hip_kernels import flydsl_kernel
+
+    if not flydsl_kernel("topk_decode"):
+        return None
+    from aiter.ops.flydsl import topk_decode_gfx1250
+
+    return topk_decode_gfx1250
+
+
+def _aiter(logits):
+    """AITER's module if this call runs from there, else None."""
+    return _flydsl() if logits.dim() == 2 and logits.shape[1] > HIP_WIDTH else None
 
 
 _libs = {}
@@ -78,6 +100,8 @@ def _matrix(t, cols):
 
 def takes(logits, next_n, seq_lens, indices, k=K, values=None):
     """True if the kernel can do this call."""
+    if (fly := _aiter(logits)) is not None:
+        return fly.takes_topk_decode(logits, next_n, seq_lens, indices, k, values)
     dev = logits.device
     if (
         k != K
@@ -143,6 +167,9 @@ def top_k_per_row_decode(
 
     zs, zl: safety margin of the sampled threshold in sigma, short and long rows. They change the time only.
     """
+    if (fly := _aiter(logits)) is not None:
+        done = fly.try_topk_decode(logits, next_n, seq_lens, indices, k, values)
+        return indices if done else False
     if not takes(logits, next_n, seq_lens, indices, k, values):
         return False
     zs, zl = (min(max(z, 0.0), 64.0) if math.isfinite(z) else 8.0 for z in (zs, zl))
@@ -179,4 +206,8 @@ def try_top_k_decode(logits, next_n, seq_lens, indices, k=K, values=None):
     )
 
 
-load = lib
+def load():
+    # Before any graph capture: neither can be done there.
+    if (fly := _flydsl()) is not None:
+        fly.preload_topk_decode()
+    return lib()

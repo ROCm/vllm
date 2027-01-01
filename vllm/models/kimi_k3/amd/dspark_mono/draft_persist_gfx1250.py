@@ -23,9 +23,10 @@ from aiter.ops.flydsl.kernels import buffer_ops as bo
 from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import prefetch_kernel_code
 from aiter.ops.flydsl.kernels.mega_moe_gfx1250.tdm_prims import (
     tdm_group0,
-    tdm_load,
     tdm_wait,
 )
+from flydsl._mlir import ir as _ir
+from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import Int32, Int64, T
 from flydsl.expr.typing import Vector as Vec
@@ -81,6 +82,47 @@ GEN_STRIDE = 128  # bytes between the generation words of two workgroups
 
 # Requests up to: query head groups per key head, key segments of the window.
 ATTENTION_PLAN = {1: (2, 4), 2: (1, 4), 4: (1, 2), 8: (1, 1)}
+
+
+_LOAD_POLICY = {0: "", CPOL_NT: " th:TH_LOAD_NT"}
+
+
+def tdm_load(group0, group1, cache_policy=0):
+    """Tensor load (global to LDS) that survives a queue stop.
+
+    A context save can drop a tensor load that was already issued: no counter shows it,
+    and the LDS slot keeps its old bytes. The wave sees the stop as a gap in the 64-bit
+    shader clock around the load (2^18 cycles, about 0.1 ms) and issues the same load
+    again, at most 4 times. Nobody reads the slot before the wait behind the load, so a
+    repeat is harmless. The rest of a cut load runs as compares that write VCC, the v_nop
+    behind the load takes them.
+    """
+    rocdl.sched_barrier(0)
+    llvm.InlineAsmOp(
+        res=_ir.Type.parse("!llvm.struct<(i64, i32)>"),
+        operands_=[group0, group1],
+        asm_string="""s_wait_tensorcnt 10
+s_mov_b32 $1, 4
+s_get_shader_cycles_u64 $0
+.Ltdm_again${:uid}:
+tensor_load_to_lds $2, $3"""
+        + _LOAD_POLICY[int(cache_policy)]
+        + """
+v_nop
+s_get_shader_cycles_u64 vcc
+s_sub_nc_u64 $0, vcc, $0
+s_lshr_b64 $0, $0, 18
+s_cbranch_scc0 .Ltdm_done${:uid}
+s_wait_tensorcnt 0
+s_mov_b64 $0, vcc
+s_sub_co_i32 $1, $1, 1
+s_cmp_lg_u32 $1, 0
+s_cbranch_scc1 .Ltdm_again${:uid}
+.Ltdm_done${:uid}:""",
+        constraints="=&s,=&s,s,s,~{vcc},~{scc},~{memory}",
+        has_side_effects=True,
+    )
+    rocdl.sched_barrier(0)
 
 
 @dataclass(frozen=True)
@@ -552,15 +594,19 @@ def _build(key: DraftKey):
 
             def load_a(i):
                 row, c8 = place_a(i)
-                row = (row < live).select(row, fx.Int32(0))
-                return _load_v4(r_att, row * (Q_SIZE // 2) + c8 * 4, CPOL_DEV)
+                live_row = row < live
+                v = _load_v4(
+                    r_att,
+                    live_row.select(row, fx.Int32(0)) * (Q_SIZE // 2) + c8 * 4,
+                    CPOL_DEV,
+                )
+                # A padded row counts as complete: without any query row nobody writes row 0.
+                return Vec.from_elements(
+                    [live_row.select(v[e], fx.Int32(0)) for e in range(4)], fx.Int32
+                )
 
             def keep_a(i, v):
                 row, c8 = place_a(i)
-                live_row = row < live
-                v = Vec.from_elements(
-                    [live_row.select(v[e], fx.Int32(0)) for e in range(4)], fx.Int32
-                )
                 fx.ptr_store(
                     v.bitcast(fx.BFloat16),
                     a_ptr + ((c8 // 48) * rows + row) * a_row + (c8 % 48) * 8,

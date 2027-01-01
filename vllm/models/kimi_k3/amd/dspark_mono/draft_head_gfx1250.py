@@ -28,7 +28,6 @@ from aiter.ops.flydsl.kernels import buffer_ops as bo
 from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import prefetch_kernel_code
 from aiter.ops.flydsl.kernels.mega_moe_gfx1250.tdm_prims import (
     tdm_group0,
-    tdm_load,
     tdm_wait,
 )
 from flydsl._mlir.dialects import llvm
@@ -52,6 +51,7 @@ from vllm.models.kimi_k3.amd.dspark_mono.draft_persist_gfx1250 import (
     _load_v4,
     _pack,
     _unpack,
+    tdm_load,
 )
 from vllm.models.kimi_k3.amd.kda_mono.kda_persist_gfx1250 import dpp_xshfl_f32
 from vllm.models.kimi_k3.amd.ops.latent_moe_persist_gfx1250 import (
@@ -205,7 +205,6 @@ def _build(key: HeadKey):
     class HeadLds:
         weights: fx.Array[fx.BFloat16, GEMM_WAVES * RING * TILE_ROWS * PITCH, 16]
         inputs: fx.Array[fx.BFloat16, RING * in_rows * PITCH, 16]
-        spare: fx.Array[fx.BFloat16, TILE_ROWS * PITCH, 16]
         base: fx.Array[fx.BFloat16, 16 * tiles * COLS, 16]
         emb: fx.Array[fx.BFloat16, MAX_REQS * (RANK + 8), 16]
         best: fx.Array[fx.Int32, GEMM_WAVES * MAX_REQS * 2, 16]
@@ -326,10 +325,11 @@ def _build(key: HeadKey):
         token = _load_1(rsrc(ids_ptr), anchor * ids_words)
 
         # ---------------------------------------------------- LM head and w2 stream
-        # Every wave has one tensor load per tile: 32 vocabulary columns, or 32 input rows, or a spare row.
+        # A wave has one tensor load per tile: 32 vocabulary columns, or 32 input rows. The other waves have none.
         rows = num_reqs * n_spec
         helper = wave - GEMM_WAVES
         feeds = (helper >= 0) & (helper * TILE_ROWS < 16 * tiles)
+        loads = is_gemm | feeds
         first_row = uniform(
             is_gemm.select(
                 bid * COLS + wave * TILE_ROWS,
@@ -343,55 +343,52 @@ def _build(key: HeadKey):
             is_gemm.select(first_own + first_row, fx.Int32(0))
         ) * fx.Int64(RANK * 2)
         input_rows = fx.min(rows - helper * TILE_ROWS, fx.Int32(TILE_ROWS))
-        height = is_gemm.select(
-            fx.Int32(TILE_ROWS), feeds.select(input_rows, fx.Int32(1))
-        )
+        height = is_gemm.select(fx.Int32(TILE_ROWS), input_rows)
         height2 = is_gemm.select(fx.Int32(TILE_ROWS), fx.Int32(1))
         tile_bytes = TILE_ROWS * PITCH * 2
         at_weights = fx.Int32(fx.ptrtoint(h.weights.ptr)) + wave * (RING * tile_bytes)
         at_inputs = fx.Int32(fx.ptrtoint(h.inputs.ptr)) + helper * tile_bytes
-        at_spare = fx.Int32(fx.ptrtoint(h.spare.ptr))
-        lds_at = uniform(is_gemm.select(at_weights, feeds.select(at_inputs, at_spare)))
+        lds_at = uniform(is_gemm.select(at_weights, at_inputs))
         lds_step = uniform(
-            is_gemm.select(
-                fx.Int32(tile_bytes),
-                feeds.select(fx.Int32(in_rows * PITCH * 2), fx.Int32(0)),
-            )
+            is_gemm.select(fx.Int32(tile_bytes), fx.Int32(in_rows * PITCH * 2))
         )
 
         def request(first, j: int):
             """Tile first + j of the LM head and of the input rows, into slot j % RING."""
-            tdm_load(
-                tdm_group0(
-                    lds_at + (j % RING) * lds_step,
-                    source + fx.Int64((first + j) * (RUN * 2)),
-                ),
-                tdm_group1_padded(
-                    RUN,
-                    TILE_ROWS,
-                    2,
-                    HIDDEN,
-                    pad_interval=RUN,
-                    pad_amount=PITCH - RUN,
-                    oob_outer=height,
-                ),
-                cache_policy=CPOL_NT,
-            )
+            if loads:
+                tdm_load(
+                    tdm_group0(
+                        lds_at + (j % RING) * lds_step,
+                        source + fx.Int64((first + j) * (RUN * 2)),
+                    ),
+                    tdm_group1_padded(
+                        RUN,
+                        TILE_ROWS,
+                        2,
+                        HIDDEN,
+                        pad_interval=RUN,
+                        pad_amount=PITCH - RUN,
+                        oob_outer=height,
+                    ),
+                    cache_policy=CPOL_NT,
+                )
 
         def request_w2(j: int):
-            tdm_load(
-                tdm_group0(lds_at + j * lds_step, source2 + fx.Int64(j * RUN * 2)),
-                tdm_group1_padded(
-                    RUN,
-                    TILE_ROWS,
-                    2,
-                    RANK,
-                    pad_interval=RUN,
-                    pad_amount=PITCH - RUN,
-                    oob_outer=height2,
-                ),
-                cache_policy=CPOL_NT,
-            )
+            """Tile j of w2. An input wave loads one unused row, so that its waits count like before."""
+            if loads:
+                tdm_load(
+                    tdm_group0(lds_at + j * lds_step, source2 + fx.Int64(j * RUN * 2)),
+                    tdm_group1_padded(
+                        RUN,
+                        TILE_ROWS,
+                        2,
+                        RANK,
+                        pad_interval=RUN,
+                        pad_amount=PITCH - RUN,
+                        oob_outer=height2,
+                    ),
+                    cache_policy=CPOL_NT,
+                )
 
         def tile_operand(j: int, c: int, ks: int):
             """16 of the 32 columns of this wave from slot j."""
@@ -646,6 +643,16 @@ def _build(key: HeadKey):
                 low = fx.max(low, (x == high).select(y, fx.Uint32(0)))
             return TOP_ID - fx.Int32(_wave_max(low))
 
+        def put_token(step, token, failed):
+            """Hand out the token of a step. Not after a timeout, and never an id outside of the vocabulary."""
+            if (bid == 0) & (lane == 0) & (failed == 0):
+                if fx.Uint32(token) < fx.Uint32(VOCAB):
+                    pair = Vec.from_elements([token, fx.Int32(0)], fx.Int32)
+                    bo.buffer_store(
+                        pair, rsrc(tokens_ptr), (wave * s_tokens + step) * 2
+                    )
+
+        failed = fx.Int32(0)
         words = Vec.filled(4, 0, fx.Int32)
         sampled = temp != fx.Float32(0.0)
         reqs = [fx.Int32(-1)] * 3
@@ -653,6 +660,8 @@ def _build(key: HeadKey):
         while step < n_spec:
             if has_req:
                 markov_row(token)
+                if step > 0:
+                    put_token(step - 1, token, failed)
             if (wave == WAVES - 1) & (step == n_spec - 1):
                 rocdl.s_wait_storecnt(
                     0
@@ -685,13 +694,13 @@ def _build(key: HeadKey):
             stamp(5 + step * 4)
             if has_req:
                 token = take_keys(step)
-                if (bid == 0) & (lane == 0):
-                    pair = Vec.from_elements([token, fx.Int32(0)], fx.Int32)
-                    bo.buffer_store(
-                        pair, rsrc(tokens_ptr), (wave * s_tokens + step) * 2
-                    )
+                # Behind the keys: a workgroup that gave up has set the flag before it sent any key.
+                if bid == 0:
+                    failed = _load_1(rsrc(health_ptr), 0, CPOL_DEV)
             stamp(6 + step * 4)
             step = step + 1
+        if has_req:
+            put_token(n_spec - 1, token, failed)
         take_logits(n_spec - 1, reqs)
         stamp(fx.Int32(40))
 
