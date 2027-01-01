@@ -952,6 +952,30 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             )
             kv_c_normed = kv_c_normed[:num_rows]
             k_pe = k_pe[:num_rows]
+        # A deferred write must stay in the same decode graph as its consumer.
+        # HiSparse finalizes its write before forward. PCP and ShardQ can write twice.
+        if (
+            getattr(self.impl, "keys_in_gather", False)
+            and cache is None
+            and not self.use_pcp
+            and not in_piecewise_cudagraph()
+            and kv_cache_dtype == "fp8_k3_mla_640"
+            and kv_cache.numel() > 0
+            and attn_metadata is not None
+            and attn_metadata.num_prefills == 0
+            and getattr(attn_metadata, "shardq", None) is None
+            and getattr(attn_metadata, "dcp_gathered_context", None) is None
+            and self.dcp_manager is not None
+            and self.dcp_manager.direct_query_gather_max_tokens == 0
+            and self.dcp_manager.query_storage_heads is None
+            and attn_metadata.num_decode_tokens == attn_metadata.num_actual_tokens
+            and attn_metadata.num_actual_tokens == kv_c_normed.shape[0] > 0
+            and slot_mapping.numel() == kv_c_normed.shape[0]
+        ):
+            self.impl.hold_decode_keys(  # type: ignore[attr-defined]
+                kv_c_normed, k_pe, kv_cache, slot_mapping
+            )
+            return
         self.impl.do_kv_cache_update(  # type: ignore[attr-defined]
             kv_c_normed,
             k_pe,
@@ -1267,6 +1291,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     qrep_decode=False,
                     fused_q_heads=self._fused_decode_query_heads(attn_metadata),
                     gather_query=gathered_context is None,
+                    decode_only=not attn_metadata.num_prefills,
                 )
             mqa_metadata = attn_metadata
             mqa_kv_cache = kv_cache
@@ -1471,6 +1496,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         qrep_decode: bool,
         fused_q_heads: int | None = None,
         gather_query: bool = True,
+        decode_only: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Absorb the MQA query (and, with `gather_query`, DCP-gather it)."""
         fp8_attention = is_quantized_kv_cache(self.kv_cache_dtype)
@@ -1592,6 +1618,10 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                         and self.dcp_manager.direct_query_gather_max_tokens == 0
                         and self.dcp_manager.query_storage_heads is None
                     ):
+                        if decode_only:
+                            gathered = self.impl.gather_query_and_scores(*mqa_q)  # type: ignore[attr-defined]
+                            if gathered is not None:
+                                return gathered
                         from vllm.models.kimi_k3.amd.hip_kernels import (
                             hip_kernel,
                             picked,

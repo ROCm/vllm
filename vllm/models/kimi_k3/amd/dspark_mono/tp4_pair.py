@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """TP4 small-batch head gather and DSpark AR/RMS, one ordered stream."""
 
 from __future__ import annotations

@@ -105,6 +105,8 @@ _PACK_PLANS = LaunchPlans(_pack_valid_rows)
 # True: the index filter of a DCP prefill step already writes each row's valid slots
 # to its front and counts them, so the packing needs no second count. Same CSR.
 PACK_IN_FILTER = os.environ.get("VLLM_ROCM_DCP_PACK_IN_FILTER", "0") == "1"
+# One launch for the query pack and both DCP gathers of a sparse decode layer.
+QUERY_GATHER = os.environ.get("VLLM_K31_QUERY_GATHER", "0") == "1"
 
 
 def _compact_dcp_indices(
@@ -1309,6 +1311,13 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         vllm_config = get_current_vllm_config()
         self.owns_indexer: bool = indexer is not None
         self.dcp_scores = getattr(indexer, "dcp_scores", None)
+        self._gathered_scores: torch.Tensor | None = None
+        self.keys_in_gather = (
+            QUERY_GATHER
+            and os.getenv("VLLM_K31_KEYS_IN_GATHER") == "1"
+            and self.dcp_scores is not None
+        )
+        self._held_keys: tuple[torch.Tensor, ...] | None = None
         self.index_epoch: int = _index_epoch(
             self.topk_indices_buffer, self.owns_indexer
         )
@@ -1432,6 +1441,15 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
             "elements"
         )
         store_mxfp4_mla(kv_c_normed, slot_mapping.flatten(), kv_cache)
+
+    def hold_decode_keys(self, kv_c, k_pe, kv_cache, slots) -> None:
+        if self._held_keys is not None:
+            raise RuntimeError("previous MLA decode write still pending")
+        self._held_keys = kv_c, k_pe.squeeze(1), kv_cache, slots.flatten()
+
+    def _take_held_keys(self) -> tuple[torch.Tensor, ...] | None:
+        keys, self._held_keys = self._held_keys, None
+        return keys
 
     def record_logical_topk_ready(self) -> None:
         # Only the HiSparse top-k conversion waits on this event.
@@ -1719,6 +1737,31 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         )
         return output
 
+    def gather_query_and_scores(
+        self, ql_nope: torch.Tensor, q_pe: torch.Tensor
+    ) -> torch.Tensor | None:
+        """The packed queries of all DCP ranks, and for `forward_mqa` their top-k
+        scores, in one launch. None: not done. Shapes decide, so all ranks agree."""
+        from vllm.distributed import get_dcp_group
+
+        if not QUERY_GATHER or self.dcp_scores is None:
+            return None
+        comm = getattr(get_dcp_group().device_communicator, "aiter_ar_comm", None)
+        if comm is None or comm.disabled:
+            return None
+        args = ql_nope, q_pe, self.dcp_scores[: ql_nope.shape[0]]
+        if not comm.aiter_ca.should_query_score_gather(*args):
+            return None
+        if self._held_keys is None or not getattr(
+            comm.aiter_ca, "_fly_keys_in_gather", False
+        ):
+            q, self._gathered_scores = comm.aiter_ca.query_score_gather(*args)
+        else:
+            q, self._gathered_scores = comm.aiter_ca.query_score_gather(
+                *args, key=self._take_held_keys()
+            )
+        return q
+
     def forward_mqa(
         self,
         q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
@@ -1729,6 +1772,10 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         # NOTE(lucas): for the sparse FlashMLA kernels the kernels want to use
         # MQA 576/512 approach for both prefill and decode
 
+        if self._held_keys is not None:
+            keys = self._take_held_keys()
+            assert keys is not None
+            rocm_aiter_ops.k3_mla_640().k3_mla_640_concat_and_cache(*keys)
         if self.use_hisparse:
             # The common path resolves top-k into the hot buffer and calls
             # _forward_mqa_kernel.
@@ -1810,13 +1857,15 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
 
                 assert self.dcp_scores is not None
 
-                scores = (
-                    get_dcp_group()
-                    .all_gather(
-                        self.dcp_scores[:num_actual_toks].view(torch.int32), dim=1
+                scores, self._gathered_scores = self._gathered_scores, None
+                if scores is None:
+                    scores = (
+                        get_dcp_group()
+                        .all_gather(
+                            self.dcp_scores[:num_actual_toks].view(torch.int32), dim=1
+                        )
+                        .view(torch.float32)
                     )
-                    .view(torch.float32)
-                )
                 if (
                     self.dcp_world_size in (2, 4, 8)
                     and self.kv_cache_dtype == "fp8_k3_mla_640"

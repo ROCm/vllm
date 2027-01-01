@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 from collections.abc import Callable
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 
@@ -12,14 +13,20 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_reduce,
 )
+from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fused_moe.experts.aiter_gluon_mxfp4_moe import (
+    AiterGluonMxfp4ExpertsMonolithic,
+    _TailCall,
+)
 from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
     AiterMxfp4Experts,
 )
 from vllm.model_executor.layers.fused_moe.modular_kernel import FusedMoEKernel
 from vllm.model_executor.layers.fused_moe.prepare_finalize.no_dp_ep import (
     MoEPrepareAndFinalizeNoDPEPModular,
+    MoEPrepareAndFinalizeNoDPEPMonolithic,
 )
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import (
     MoERunner,
@@ -28,6 +35,7 @@ from vllm.model_executor.layers.fused_moe.runner.moe_runner import (
     _resolve_layer_name,
     get_layer_from_name,
 )
+from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.quantization.online.fp8 import Fp8PtpcOnlineLinearMethod
 from vllm.model_executor.layers.quantization.online.mxfp4 import Mxfp4OnlineLinearMethod
 from vllm.utils.torch_utils import direct_register_custom_op, is_plain_eager
@@ -36,6 +44,52 @@ if TYPE_CHECKING:
     from vllm.models.kimi_k3.amd.linear import KimiRoutedInputLinear
 
 logger = init_logger(__name__)
+
+# 1: the all-reduce and the norm in one launch, 2: with the sum over the experts too.
+_mode = os.environ.get("VLLM_K31_TAIL_NORM", "0")
+FUSE_TAIL = 2 if _mode == "2" else int(_mode == "1")
+
+
+def _fused_tail_comm(norm: RMSNorm | None) -> Any:
+    """AITER's communicator of the TP group, None where the tail runs unfused."""
+    comm = get_tp_group().device_communicator
+    aiter_ar = getattr(comm, "aiter_ar_comm", None)
+    if (
+        FUSE_TAIL
+        and norm is not None
+        and norm.has_weight
+        and norm.variance_size_override is None
+        and aiter_ar is not None
+        and getattr(comm, "use_aiter_allreduce", False)
+        and not aiter_ar.disabled
+    ):
+        return aiter_ar.aiter_ca
+    return None
+
+
+def _reduce_and_norm(partial: torch.Tensor, norm: RMSNorm | None) -> torch.Tensor:
+    """The TP all-reduce of this rank's partial, then norm: one launch for the
+    row counts aiter has it for. That depends on shapes only, so all ranks agree."""
+    # Declined mode 2 must use the original three-launch math.
+    comm = _fused_tail_comm(norm) if FUSE_TAIL == 1 else None
+    if comm is not None and comm.should_lamport_ar_attn_res(partial, 0):
+        assert norm is not None
+        # An attention residual without blocks is its output norm. With no blocks
+        # the kernel reads neither the rows of the blocks nor the first two weights.
+        return comm.lamport_fused_ar_attn_res(
+            partial,
+            None,
+            partial.unsqueeze(1),
+            norm.weight,
+            norm.weight,
+            norm.weight,
+            0,
+            -1,
+            norm.variance_epsilon,
+            norm.variance_epsilon,
+        )[0]
+    reduced = tensor_model_parallel_all_reduce(partial)
+    return reduced if norm is None else norm(reduced)
 
 
 class ROCmLatentMoERunner(MoERunner):
@@ -98,11 +152,44 @@ class ROCmLatentMoERunner(MoERunner):
                 kernel_config.rocm_latent_moe_routed_first
             )
 
+    def _tail_front(self, op, x, *args):
+        """Return the ordinary outputs plus any expert rows held by this call."""
+        if (
+            FUSE_TAIL == 2
+            and is_plain_eager(x)
+            and (op is _moe_forward_shared or op is _kimi_k3_moe_front)
+            and self._tail_shardable
+            and not self._fused_output_is_reduced
+            and self.moe_config.pcp_size == self.moe_config.dp_size == 1
+            and not self.do_naive_dispatch_combine
+            and x.dtype == torch.bfloat16
+            and x.shape[0] > 0
+        ):
+            kernel = getattr(self._quant_method, "moe_kernel", None)
+            experts = getattr(kernel, "fused_experts", None)
+            norm = getattr(self.routed_output_transform, "norm", None)
+            comm = _fused_tail_comm(norm)
+            if (
+                hasattr(comm, "should_expert_reduce_norm_hip")
+                and type(experts) is AiterGluonMxfp4ExpertsMonolithic
+                and type(kernel.prepare_finalize)
+                is MoEPrepareAndFinalizeNoDPEPMonolithic
+                and experts.use_a4w4
+                and experts.topk == 16
+                and norm.weight.shape == (3584,)
+                and norm.weight.dtype == torch.bfloat16
+                and norm.weight.device == x.device
+                and norm.weight.is_contiguous()
+            ):
+                return _TailCall(experts, comm, x).run(op, x, *args)
+        return op(x, *args), None
+
     def _shard_up_proj_tail(
         self,
         fused_output: torch.Tensor,
         shared_output: torch.Tensor,
         trunc_size: int | None,
+        deferred=None,
     ) -> torch.Tensor:
         """Tier 2: column-parallel up-projection folded into the final reduce."""
         if not self._logged_sharded_tail:
@@ -116,9 +203,13 @@ class ROCmLatentMoERunner(MoERunner):
         transform = self.routed_output_transform
         assert transform is not None
 
-        latent = tensor_model_parallel_all_reduce(fused_output)
-        if transform.norm is not None:
-            latent = transform.norm(latent)
+        if deferred is not None:
+            comm, outputs = deferred
+            latent = comm.expert_reduce_norm(
+                *outputs, transform.norm.weight, transform.norm.variance_epsilon
+            )
+        else:
+            latent = _reduce_and_norm(fused_output, transform.norm)
 
         shard_size = self._up_proj_shard_size
         shard_start = get_tensor_model_parallel_rank() * shard_size
@@ -208,7 +299,8 @@ class ROCmLatentMoERunner(MoERunner):
             if is_plain_eager(hidden_states)
             else self._forward_entry
         )
-        result = forward_entry(
+        result, deferred = self._tail_front(
+            forward_entry,
             hidden_states,
             router_logits,
             shared_experts_input,
@@ -225,7 +317,7 @@ class ROCmLatentMoERunner(MoERunner):
             fused_output = fused_output[..., :og_hidden_dim_pre_xform]
 
         result = self._shard_up_proj_tail(
-            fused_output, shared_output, og_hidden_dim_post_xform
+            fused_output, shared_output, og_hidden_dim_post_xform, deferred
         )
 
         return self._maybe_add_zero_expert_output(result)
@@ -236,10 +328,13 @@ class ROCmLatentMoERunner(MoERunner):
             if is_plain_eager(hidden_states)
             else torch.ops.vllm.kimi_k3_moe_front
         )
-        shared_output, fused_output = moe_front(
-            hidden_states, self._encode_layer_name(), self.moe_config.hidden_dim
+        (shared_output, fused_output), deferred = self._tail_front(
+            moe_front,
+            hidden_states,
+            self._encode_layer_name(),
+            self.moe_config.hidden_dim,
         )
-        result = self._shard_up_proj_tail(fused_output, shared_output, None)
+        result = self._shard_up_proj_tail(fused_output, shared_output, None, deferred)
         return self._maybe_add_zero_expert_output(result)
 
     def forward_monokernel(self, hidden_states: torch.Tensor) -> torch.Tensor:

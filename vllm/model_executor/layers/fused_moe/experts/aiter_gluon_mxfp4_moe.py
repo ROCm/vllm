@@ -9,6 +9,9 @@ on gfx1250 the Gluon kernels read the same bytes through zero-copy views, so
 graph capture and small batches run the FlyDSL kernel on the same weights.
 """
 
+import os
+from contextvars import ContextVar
+
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
@@ -31,6 +34,51 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 
 logger = init_logger(__name__)
+
+
+# Only the direct, same-thread NoDPEP path may leave a reduction to the caller.
+# The custom op / fake path must always return actual reduced tensors.
+_TAIL_ENABLED = os.environ.get("VLLM_K31_TAIL_NORM", "0") == "2"
+_tail_call = ContextVar("k31_tail_call", default=None)
+
+
+class _TailCall:
+    def __init__(self, owner, comm, x):
+        self.owner = owner
+        self.comm = comm
+        self.rows = x.shape[0]
+        self.device = x.device
+        self.stream = torch.cuda.current_stream(x.device).cuda_stream
+        self.data = None
+        self.view = None
+
+    def accepts(self, owner, x, logits):
+        if self.owner is not owner or x.shape != (self.rows, 3584):
+            return False
+        if self.data is not None:
+            raise RuntimeError("Multiple expert calls in a single latent MoE front")
+        if x.device != self.device or logits.dtype != torch.float32:
+            return False
+        if torch.cuda.current_stream(x.device).cuda_stream != self.stream:
+            return False
+        return self.comm.should_expert_reduce_norm_hip(self.rows, 3584)
+
+    def run(self, op, x, *args):
+        token = _tail_call.set(self)
+        try:
+            pair = op(x, *args)
+        finally:
+            _tail_call.reset(token)
+            self.owner = None
+        if self.data is None:
+            return pair, None
+        if pair[1] is not self.view or (
+            torch.cuda.current_stream(x.device).cuda_stream != self.stream
+        ):
+            raise RuntimeError(
+                "Unexpected transform or stream on the deferred MoE output"
+            )
+        return pair, (self.comm, self.data)
 
 
 class AiterGluonMxfp4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
@@ -226,7 +274,9 @@ class AiterGluonMxfp4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
             "a4w4 (moe_a4w4_forward)" if self.use_a4w4 else "Gluon a8w4",
             scope="global",
         )
-        return moe_forward(
+        call = _tail_call.get() if _TAIL_ENABLED and self.use_a4w4 else None
+        later = call is not None and call.accepts(self, hidden_states, router_logits)
+        output = moe_forward(
             hidden_states,
             router_logits,
             self.gluon_weights,
@@ -235,4 +285,12 @@ class AiterGluonMxfp4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
             routed_scaling_factor=scale,
             situ_beta=self.moe_config.activation_situ_beta,
             situ_linear_beta=self.moe_config.activation_situ_linear_beta,
+            **({"combine": False} if later else {}),
         )
+        if later:
+            # Only the direct NoDPEP path propagates this view unchanged.
+            assert call is not None
+            call.data = output
+            call.view = output[0][:num_tokens]
+            return call.view
+        return output

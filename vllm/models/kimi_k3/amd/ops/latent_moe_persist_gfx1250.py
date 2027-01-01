@@ -51,6 +51,7 @@ from aiter.ops.flydsl.kernels.quant_utils import (
     emit_mx_e8m0_scale,
 )
 from aiter.utility.mx_types import MxDtypeInt, MxScaleRoundModeInt
+from flydsl._mlir import ir as _ir
 from flydsl._mlir.dialects import llvm
 from flydsl.compiler.ast_rewriter import ASTRewriter
 from flydsl.expr import const_expr, range_constexpr, rocdl, tdm_ops
@@ -80,6 +81,8 @@ NE = 896
 TOPK = 16
 SH_I = 1536
 ROU_I = 768
+# Decode with 17 to 48 rows: "flat" = W2 as one stream of chunks with a shared counter, row-wise up projection, final AttnRes on free workgroups.
+WIDE_FLAT = os.environ.get("VLLM_K31_MOE_WIDE", "stock") == "flat"
 UP_N = 1792
 CORE_K = 3072  # 24 local heads x 128 head_dim (KDA & DSA TP4 o_proj input!)
 TP4 = 4
@@ -201,8 +204,12 @@ WD_EVLO = 140  # smallest tile count for that plan (not below 86)
 TL_W2 = (
     0  # timeline builds: 1 = sums of the times inside the W2 jobs in slots 150 to 157
 )
-WD_FLAT = 0  # 17 to 48 rows: 1 = W2 as one stream of chunks per workgroup: a fixed range first, the last chunks from a shared counter, one flag per chunk
-WD_DMIN = 288  # with WD_FLAT: at least so many chunks on the counter
+WD_FLAT = int(
+    WIDE_FLAT
+)  # 17 to 48 rows: 1 = W2 as one stream of chunks per workgroup: a fixed range first, the last chunks from a shared counter, one flag per chunk
+WD_DMIN = (
+    512 if WIDE_FLAT else 288
+)  # with WD_FLAT: at least so many chunks on the counter
 WD_STRIPE = 0  # with WD_FLAT: 1 = fixed chunks in steps of 256 (every workgroup starts on the tiles that ended W13 first), 0 = one range per workgroup
 WD_XPF = 0  # 9 to 48 rows: 1 = as soon as a row of x is seen, fetch 1/32 of it into the L2 of this chip (32 workgroups per chip, bid % 8)
 WD_HAND = 0  # with WD_FLAT: 1 = the last W13 task of a workgroup already loads four K-steps and the inputs of what it does next
@@ -210,13 +217,25 @@ WD_UG = 0  # 17 to 48 rows: W13 weight K-steps in flight per wave, loaded in str
 UP_ARR = 0  # 9 to 48 rows, bit mask: the up projection takes the rows in groups as they arrive, 1 = at 32 and 48 rows, 2 = at 16 rows
 UP_GRP = 12  # rows per group, two groups are in LDS
 UP_SHP = 0  # 17 to 48 rows: 1 = the up projection waits for the shared shard before its products and loads it then, not after them
-UP_ROW = 0  # 17 to 48 rows, bit mask: 1 = the up projection holds its weights in registers and loads each row of latents when its norm is there, one product pass at the end (with UP_SHP), 2 = its workgroups do not wait for the acknowledge of their latent packets, 4 = the products of 16 rows start as soon as these rows are in LDS
+UP_ROW = int(
+    WIDE_FLAT
+)  # 17 to 48 rows, bit mask: 1 = the up projection holds its weights in registers and loads each row of latents when its norm is there, one product pass at the end (with UP_SHP), 2 = its workgroups do not wait for the acknowledge of their latent packets, 4 = the products of 16 rows start as soon as these rows are in LDS
 UP_PSS = 0  # UP_ROW: 1 = the norm flags of every 8 rows start at their own 256 bytes, so the polls spread over more L2 channels
-UP_POLL = 0  # UP_ROW: 1 = the next poll goes out before the loads of the rows just seen, and a pass without new rows skips the row loop in one branch
-FIN_POLL = 0  # 17 to 48 rows, wait of the final AttnRes: 1 = re-read only the ranks that are still missing, 2 = poll one dword per rank and lane, then the full read with its full check
-FIN_EARLY = 0  # 17 to 48 rows: 1 = the final AttnRes does not wait for the acknowledge of earlier stores before it asks for its inputs, the barrier at the end of the launch still does
-FIN_SKIP = 0  # 17 to 48 rows: 1 = the final AttnRes loads only the residual blocks that exist, not always eight
-FIN_AT = 0  # 17 to 48 rows: 1 = the final AttnRes of 32 rows (rows 32 to 47 in the 48-row build) runs on workgroups 112 and up, which have no latent receiver
+UP_POLL = int(
+    WIDE_FLAT
+)  # UP_ROW: 1 = the next poll goes out before the loads of the rows just seen, and a pass without new rows skips the row loop in one branch
+FIN_POLL = int(
+    WIDE_FLAT
+)  # 17 to 48 rows, wait of the final AttnRes: 1 = re-read only the ranks that are still missing, 2 = poll one dword per rank and lane, then the full read with its full check
+FIN_EARLY = int(
+    WIDE_FLAT
+)  # 17 to 48 rows: 1 = the final AttnRes does not wait for the acknowledge of earlier stores before it asks for its inputs, the barrier at the end of the launch still does
+FIN_SKIP = int(
+    WIDE_FLAT
+)  # 17 to 48 rows: 1 = the final AttnRes loads only the residual blocks that exist, not always eight
+FIN_AT = int(
+    WIDE_FLAT
+)  # 17 to 48 rows: 1 = the final AttnRes of 32 rows (rows 32 to 47 in the 48-row build) runs on workgroups 112 and up, which have no latent receiver
 UP_LEAD = 3  # UP_ROW: LDS reads of the products that run ahead, in products
 WD_BETA = 3  # W2 chunks that take as long as one serial W13 task
 WD_BETA2 = 2  # W2 chunks that take as long as one split W13 task
@@ -255,14 +274,67 @@ FR_PFS = 0  # code pages an o_proj workgroup requests at the start (0: all 14), 
 FR_PFS_N = 5  # code pages from the packet stores on that follow
 FR_XR = 0  # bit mask: one wave does both 16-column halves of a front tile, so every piece of x is read from LDS once. 1 = o_proj, 2 = router, 4 = latents, 8 = shared gate/up. Other order of FP32 additions
 FR_AR = 0  # 33 to 48 rows: AttnRes 1 of rows 32.. requests its inputs during the o_proj tile, 1 = behind the first weight requests, 2 = behind the last ones
-FR_CP = 0  # code pages of the router tile and the top-16 that a router workgroup requests at the end of phase 0 (up to 10), latent and shared workgroups request 4 and 3 pages of their own tile, 0 = none
+FR_CP = (
+    8 if WIDE_FLAT else 0
+)  # code pages of the router tile and the top-16 that a router workgroup requests at the end of phase 0 (up to 10), latent and shared workgroups request 4 and 3 pages of their own tile, 0 = none
 FR_LA = 0  # bit mask: matrix products of a front tile load their pieces of x from LDS ahead. 1 = o_proj, 2 = router, 4 = latents, 8 = shared gate/up
 FR_LA_N = 2  # pieces ahead in the first tile
 FR_LA_G = 2  # more pieces per tile whose held weights are used up
-FR_ID = 0  # 33 to 48 rows: 1 = expert ids and weights travel as [value, generation] pairs as in the 32-row build (no store wait, no row flag, no second load)
+FR_ID = int(
+    WIDE_FLAT
+)  # 33 to 48 rows: 1 = expert ids and weights travel as [value, generation] pairs as in the 32-row build (no store wait, no row flag, no second load)
 FR_LB = 0  # NOT in this merged file (only parts applied), leave 0.  # expert table: 1 = no wave requests expert weights before all waves have read their expert from LDS, 2 = the order list is written before as well
 FR_WM = 0  # NOT in this merged file (only parts applied), leave 0.  # bit mask: workgroups that wait for x touch every 2 MB page of the expert weights once per chiplet, 1 = W13, 2 = W2, 4 = scales of both
 FR_TK = 0  # 33 to 48 rows: 1 = the whole workgroup picks the top-16 of one row at a time as at 32 rows, the second row of workgroups 0..7 follows behind the first
+
+
+_POLICY = {
+    0: "",
+    1: " th:TH_LOAD_NT",
+    2: " th:TH_LOAD_HT",
+    16: " scope:SCOPE_DEV",
+    18: " th:TH_LOAD_HT scope:SCOPE_DEV",
+}
+
+
+def _tdm_load_marked(group0, group1, cache_policy=0):
+    """Tensor load (global to LDS) that survives a queue stop.
+
+    A context save can drop a tensor load that was already issued (gfx12.1 erratum): the load never runs, no counter shows it, and the slot
+    keeps its old packet. The wave sees the stop as a gap in the 64-bit shader clock around the load (2^18 cycles, about 0.1 ms; a load is
+    issued in far less, a context save and restore takes far longer) and issues the same load again, at most 4 times. The source never
+    changes and nobody reads the slot before the wait behind the load, so a repeat is harmless. The v_nop is part of the workaround. The rest
+    of a cut load executes as compares that write VCC. The wait for 10 is the depth limit that the compiler puts in front of its own loads."""
+    rocdl.sched_barrier(0)
+    llvm.InlineAsmOp(
+        res=_ir.Type.parse("!llvm.struct<(i64, i32)>"),
+        operands_=[as_ir_value(group0), as_ir_value(group1)],
+        asm_string="""s_wait_tensorcnt 10
+s_mov_b32 $1, 4
+s_get_shader_cycles_u64 $0
+.Ltdm_again${:uid}:
+tensor_load_to_lds $2, $3"""
+        + _POLICY[int(cache_policy)]
+        + """
+v_nop
+s_get_shader_cycles_u64 vcc
+s_sub_nc_u64 $0, vcc, $0
+s_lshr_b64 $0, $0, 18
+s_cbranch_scc0 .Ltdm_done${:uid}
+s_wait_tensorcnt 0
+s_mov_b64 $0, vcc
+s_sub_co_i32 $1, $1, 1
+s_cmp_lg_u32 $1, 0
+s_cbranch_scc1 .Ltdm_again${:uid}
+.Ltdm_done${:uid}:""",
+        constraints="=&s,=&s,s,s,~{vcc},~{scc},~{memory}",
+        has_side_effects=True,
+    )
+    rocdl.sched_barrier(0)
+
+
+if WIDE_FLAT:
+    tdm_load = _tdm_load_marked
 
 
 def traced(fn):

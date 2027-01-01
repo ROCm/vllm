@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """TDM emitter with an LDS epilogue for vocabulary-shard sends."""
 
 from vllm.models.kimi_k3.amd.kda_mono.kda_persist_gfx1250 import (
